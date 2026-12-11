@@ -1,0 +1,90 @@
+// Phát hành bản mới ngay trong Android Studio. Gõ ở Terminal:   .\gradlew phatHanh
+// Việc nó làm: kiểm tra, git push, build APK release đã ký, tạo Release v<versionName> kèm APK.
+// Cần một lần: cài GitHub CLI (gh auth login) và có keystore.properties (không đưa lên git).
+
+import java.security.KeyStore
+import java.security.MessageDigest
+
+// SHA-256 của khóa đã ký các bản đang cài trên điện thoại. Ký khóa khác thì không cài đè được.
+def khoaDung = 'cf50a7e4acd8c036f9624ee903e9d1a2e79cd414213a1adc8a53b74d5ac30b98'
+def repo = 'dhaskhffouf/mocvideo'
+
+def thuMuc = rootProject.projectDir
+def fileKhoa = rootProject.file('keystore.properties')
+def apk = layout.buildDirectory.file('outputs/apk/release/app-release.apk').get().asFile
+def ghiChu = layout.buildDirectory.file('release-notes.txt').get().asFile
+def tag = 'v' + android.defaultConfig.versionName
+
+// Windows: dùng thẳng chỗ cài mặc định, khỏi phụ thuộc PATH
+def ghMacDinh = new File("${System.getenv('ProgramFiles')}\\GitHub CLI\\gh.exe")
+def gh = ghMacDinh.isFile() ? ghMacDinh.path : 'gh'
+
+def chay = { List lenh ->
+    def pb = new ProcessBuilder(lenh.collect { it.toString() }).directory(thuMuc).redirectErrorStream(true)
+    pb.environment().put('GIT_TERMINAL_PROMPT', '0') // thiếu đăng nhập thì báo lỗi, đừng treo
+    pb.environment().put('GH_PROMPT_DISABLED', '1')
+    def p
+    try {
+        p = pb.start()
+    } catch (IOException e) {
+        throw new GradleException("Không chạy được '${lenh[0]}'. Cài xong GitHub CLI / Git thì mở lại Android Studio.")
+    }
+    p.outputStream.close()
+    def ra = p.inputStream.getText('UTF-8').trim()
+    [ma: p.waitFor(), ra: ra]
+}
+
+def batBuoc = { List lenh ->
+    def kq = chay(lenh)
+    if (kq.ma != 0) throw new GradleException("Lỗi khi chạy: ${lenh.join(' ')}\n${kq.ra}")
+    kq.ra
+}
+
+tasks.register('kiemTraPhatHanh') {
+    doLast {
+        if (!fileKhoa.isFile()) {
+            throw new GradleException('Chưa có keystore.properties ở thư mục gốc dự án. Tạo file gồm 4 dòng:\n'
+                    + 'storeFile=D:/duong/dan/khoa.jks\nstorePassword=...\nkeyAlias=...\nkeyPassword=...')
+        }
+        def p = new Properties()
+        fileKhoa.withInputStream { p.load(it) }
+        def kho = rootProject.file(p['storeFile'] ?: '')
+        if (!kho.isFile()) {
+            throw new GradleException("Không thấy file khóa: ${kho}\nTrong keystore.properties hãy viết đường dẫn bằng dấu /")
+        }
+        def cert = KeyStore.getInstance(kho, (p['storePassword'] ?: '').toCharArray()).getCertificate(p['keyAlias'] ?: '')
+        if (cert == null) throw new GradleException("Trong ${kho.name} không có keyAlias '${p['keyAlias']}'")
+        def sha = MessageDigest.getInstance('SHA-256').digest(cert.encoded).encodeHex().toString()
+        if (sha != khoaDung) {
+            throw new GradleException('keystore.properties đang trỏ tới khóa KHÁC khóa của bản đang cài.\n'
+                    + 'Hãy dùng đúng file khóa bạn vẫn chọn trong "Generate Signed APK".')
+        }
+
+        if (chay([gh, 'auth', 'status']).ma != 0) {
+            throw new GradleException('GitHub CLI chưa đăng nhập. Gõ ở Terminal: gh auth login')
+        }
+        def chuaCommit = batBuoc(['git', 'status', '--porcelain'])
+        if (chuaCommit) throw new GradleException("Còn thay đổi chưa commit, hãy commit trước:\n${chuaCommit}")
+        if (chay([gh, 'release', 'view', tag, '--repo', repo]).ma == 0) {
+            throw new GradleException("Release ${tag} đã có. Tăng versionCode và versionName trong app/build.gradle rồi commit.")
+        }
+        batBuoc(['git', 'push', 'origin', 'HEAD'])
+    }
+}
+
+// Kiểm tra xong mới build
+tasks.matching { it.name == 'preReleaseBuild' }.configureEach { mustRunAfter 'kiemTraPhatHanh' }
+
+tasks.register('phatHanh') {
+    group = 'mocvideo'
+    description = 'Build APK đã ký và đưa lên GitHub Releases'
+    dependsOn 'kiemTraPhatHanh', 'assembleRelease'
+    doLast {
+        if (!apk.isFile()) throw new GradleException("Không thấy APK đã ký: ${apk}")
+        ghiChu.setText(batBuoc(['git', 'log', '-1', '--format=%s']), 'UTF-8') // hiện trong hộp thoại cập nhật
+        def sha = batBuoc(['git', 'rev-parse', 'HEAD'])
+        println batBuoc([gh, 'release', 'create', tag, apk.path, '--repo', repo, '--target', sha,
+                         '--title', 'mocvideo', '--notes-file', ghiChu.path])
+        println "Đã phát hành ${tag}"
+    }
+}

@@ -72,3 +72,5 @@ dependencies {
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
 }
+// Lệnh .\gradlew phatHanh: build và đưa APK lên GitHub Releases
+apply from: 'publish.gradle'

@@ -37,14 +37,26 @@ Phát hành bản mới thì tăng `versionCode` và `versionName` trong `app/bu
 
 ## Cập nhật trong app
 
-App đọc `version.json` ở nhánh `main` (kho phải **công khai**). Phát hành bản mới theo đúng thứ tự:
+App hỏi GitHub Releases bản mới nhất (kho phải **công khai**). Phát hành ngay trong Android Studio:
 
+**Cài một lần**
+1. `winget install --id GitHub.cli`, mở lại Android Studio, rồi `gh auth login`.
+2. Tạo `keystore.properties` ở thư mục gốc dự án (git đã bỏ qua file này), đường dẫn viết bằng dấu `/`:
+
+```
+storeFile=D:/duong/dan/khoa.jks
+storePassword=...
+keyAlias=...
+keyPassword=...
+```
+
+**Mỗi bản mới**
 1. Tăng `versionCode`, `versionName` trong `app/build.gradle`.
-2. Build APK **release**, ký bằng **đúng khóa của bản đang cài** trên điện thoại.
-3. Trên GitHub: **Releases > Draft a new release**, tag `v1.7`, đính kèm `MocVideo_v1.7.apk`, **Publish**.
-4. Sửa `version.json` (`versionCode`, `versionName`, `apkUrl`, `notes`), commit và push.
+2. Commit.
+3. Gõ ở Terminal: `.\gradlew phatHanh`
 
-App sẽ thấy bản mới sau vài phút (GitHub có lưu đệm).
+Lệnh này push code, build APK đã ký và tạo Release `v<versionName>` kèm APK. Nó dừng lại nếu khóa ký
+khác khóa của bản đang cài.
 
 ## Khóa ký
 
