@@ -18,8 +18,8 @@ android {
         minSdk 26
         targetSdk 34
         // Mỗi lần phát hành bản mới thì tăng hai số này
-        versionCode 9
-        versionName '1.8'
+        versionCode 10
+        versionName '1.9'
     }
 
     signingConfigs {
