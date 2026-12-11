@@ -67,11 +67,12 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.PrintWriter;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Hai màn hình: Trang chủ (chọn video) và màn xem. */
+/** Hai màn hình: Trang chủ (2 Tab Facebook / YouTube riêng biệt) và màn xem. */
 public class MainActivity extends Activity {
     private static final String STREAM_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
@@ -84,10 +85,11 @@ public class MainActivity extends Activity {
     private Store store;
     private SharedPreferences prefs;
 
-    // Trang chủ
+    // Trang chủ & 2 Tab nền tảng
     private LinearLayout homeScreen, libraryBox;
     private EditText linkInput;
-    private TextView openButton, libraryHeader;
+    private TextView openButton, libraryHeader, tabFbButton, tabYtButton;
+    private String activeTab = "fb"; // "fb" hoặc "yt"
 
     // Màn xem
     private LinearLayout playerScreen, topBar, controls, marksBox, centerOverlay, relatedBox;
@@ -108,13 +110,13 @@ public class MainActivity extends Activity {
     private boolean isSwiping;
 
     // Chất lượng & Tốc độ phát & Tràn viền
-    private String selectedQuality; // null = tự động chọn nét nhất (1080p/HD)
+    private String selectedQuality;
     private float playbackSpeed = 1.0f;
-    private boolean cropToFill = true; // true = Tràn viền (full màn), false = Vừa khung
+    private boolean cropToFill = true;
     private static final float[] SPEEDS = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
     private static final String[] SPEED_LABELS = {"0.5x", "0.75x", "1x", "1.25x", "1.5x", "2x"};
 
-    private String currentId;      // null = đang ở Trang chủ
+    private String currentId;
     private ExoPlayer exoPlayer;
     private DefaultDataSource.Factory dataSourceFactory;
     private boolean ready, autoPlay, playingLocal, fullscreen, dragging;
@@ -281,10 +283,33 @@ public class MainActivity extends Activity {
         LinearLayout screen = column(this);
         screen.setPadding(dp(14), dp(14), dp(14), 0);
 
+        // Thanh tiêu đề + 2 Tab chuyển đổi Facebook / YouTube
+        LinearLayout headerRow = row(this);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView name = label(this, "Mốc Video", 22, TEXT);
         name.setTypeface(Typeface.DEFAULT_BOLD);
-        screen.addView(name);
+        headerRow.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
 
+        tabFbButton = pill(this, "Facebook", ACCENT, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                switchTab("fb");
+            }
+        });
+        tabFbButton.setPadding(dp(14), 0, dp(14), 0);
+        headerRow.addView(tabFbButton, size(this, -2, 34, 0));
+
+        tabYtButton = pill(this, "YouTube", PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                switchTab("yt");
+            }
+        });
+        tabYtButton.setPadding(dp(14), 0, dp(14), 0);
+        headerRow.addView(tabYtButton, size(this, -2, 34, 8));
+        screen.addView(headerRow);
+
+        // Ô dán link theo từng tab
         LinearLayout inputRow = row(this);
         linkInput = new EditText(this);
         linkInput.setHint("Dán link Facebook");
@@ -321,7 +346,7 @@ public class MainActivity extends Activity {
         below.topMargin = dp(12);
         screen.addView(inputRow, below);
 
-        libraryHeader = label(this, "Video đã xem", 13, DIM);
+        libraryHeader = label(this, "Video Facebook đã xem", 13, DIM);
         libraryHeader.setPadding(dp(2), dp(18), 0, 0);
         screen.addView(libraryHeader);
 
@@ -330,7 +355,28 @@ public class MainActivity extends Activity {
         libraryBox.setPadding(0, 0, 0, dp(16));
         scroll.addView(libraryBox);
         screen.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        updateTabVisuals();
         return screen;
+    }
+
+    private void switchTab(String platform) {
+        if (activeTab.equals(platform)) return;
+        activeTab = platform;
+        updateTabVisuals();
+        refreshLibrary();
+    }
+
+    private void updateTabVisuals() {
+        boolean isYt = "yt".equals(activeTab);
+        if (tabFbButton != null && tabYtButton != null) {
+            tabFbButton.setBackground(pressable(this, isYt ? PANEL : ACCENT, 17));
+            tabFbButton.setTextColor(isYt ? DIM : Color.WHITE);
+            tabYtButton.setBackground(pressable(this, isYt ? 0xFFD93025 : PANEL, 17));
+            tabYtButton.setTextColor(isYt ? Color.WHITE : DIM);
+        }
+        if (linkInput != null) {
+            linkInput.setHint(isYt ? "Dán link YouTube (watch, shorts, youtu.be)" : "Dán link Facebook (watch, reel, video)");
+        }
     }
 
     private LinearLayout buildPlayer() {
@@ -363,7 +409,6 @@ public class MainActivity extends Activity {
             exoPlayer.setVideoSurfaceView(videoSurface);
         }
 
-        // Nhãn thông báo Độ sáng / Âm lượng / Quay ngang khi vuốt
         hudLabel = label(this, "", 14, Color.WHITE);
         hudLabel.setTypeface(Typeface.DEFAULT_BOLD);
         hudLabel.setBackground(round(this, 0xaa000000, 16));
@@ -373,7 +418,6 @@ public class MainActivity extends Activity {
         hudParams.topMargin = dp(16);
         stage.addView(hudLabel, hudParams);
 
-        // Cụm nút giữa màn hình: trải đều ra gần 2 mép cho cả màn dọc lẫn ngang
         centerOverlay = row(this);
         centerOverlay.setGravity(Gravity.CENTER_VERTICAL);
         centerOverlay.setVisibility(View.GONE);
@@ -466,7 +510,6 @@ public class MainActivity extends Activity {
         return btn;
     }
 
-    /** Xử lý chạm và vuốt: trái = độ sáng, giữa = phóng ngang/thu nhỏ, phải = âm lượng. */
     private void setupStageTouch() {
         stage.setOnTouchListener(new View.OnTouchListener() {
             @Override
@@ -495,7 +538,6 @@ public class MainActivity extends Activity {
                             float leftZone = width * 0.3f;
                             float rightZone = width * 0.7f;
                             if (touchStartX >= leftZone && touchStartX <= rightZone) {
-                                // Vùng giữa: Vuốt lên = quay ngang, vuốt xuống = thu nhỏ
                                 if (dy > dp(30) && !fullscreen) {
                                     hudLabel.setText("Phóng to toàn màn hình");
                                     hudLabel.setVisibility(View.VISIBLE);
@@ -506,7 +548,6 @@ public class MainActivity extends Activity {
                                     hudLabel.setVisibility(View.GONE);
                                 }
                             } else if (touchStartX < leftZone) {
-                                // Mé trái: Độ sáng
                                 float percent = dy / (height * 0.75f);
                                 float newBright = Math.max(0.01f, Math.min(1.0f, startBrightness + percent));
                                 WindowManager.LayoutParams params = getWindow().getAttributes();
@@ -515,7 +556,6 @@ public class MainActivity extends Activity {
                                 hudLabel.setText("Độ sáng: " + Math.round(newBright * 100) + "%");
                                 hudLabel.setVisibility(View.VISIBLE);
                             } else {
-                                // Mé phải: Âm lượng
                                 float percent = dy / (height * 0.75f);
                                 int maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
                                 int deltaVol = Math.round(percent * maxVol);
@@ -554,7 +594,6 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** Chạm màn hình: bật/tắt đồng bộ cụm nút giữa và thanh điều khiển dưới (cả dọc lẫn ngang). */
     private void handleStageTap() {
         if (!ready) return;
         boolean playing = exoPlayer != null && exoPlayer.getPlayWhenReady();
@@ -643,7 +682,6 @@ public class MainActivity extends Activity {
 
         buttons.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
 
-        // Nút chọn tốc độ phát (hiển thị đúng tốc độ đã lưu)
         speedButton = pill(this, speedLabelFor(playbackSpeed), PANEL, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -653,7 +691,6 @@ public class MainActivity extends Activity {
         speedButton.setPadding(dp(8), 0, dp(8), 0);
         buttons.addView(speedButton, size(this, -2, 38, 4));
 
-        // Nút chọn chất lượng phát
         qualityButton = pill(this, "HD", PANEL, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -663,7 +700,6 @@ public class MainActivity extends Activity {
         qualityButton.setPadding(dp(8), 0, dp(8), 0);
         buttons.addView(qualityButton, size(this, -2, 38, 4));
 
-        // Nút đánh dấu
         TextView mark = pill(this, "Mốc", PANEL, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -674,7 +710,6 @@ public class MainActivity extends Activity {
         mark.setPadding(dp(8), 0, dp(10), 0);
         buttons.addView(mark, size(this, -2, 38, 4));
 
-        // Nút chuyển chế độ Tràn viền / Vừa khung (chỉ hiện khi Fullscreen)
         fitModeButton = pill(this, "Tràn", PANEL, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -689,7 +724,6 @@ public class MainActivity extends Activity {
         fitModeButton.setVisibility(View.GONE);
         buttons.addView(fitModeButton, size(this, -2, 38, 4));
 
-        // Nút toàn màn hình
         buttons.addView(icon(this, R.drawable.ic_expand, PANEL, "Toàn màn hình", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -776,7 +810,7 @@ public class MainActivity extends Activity {
 
     private void askSpeed() {
         showControlsTemporarily(exoPlayer != null && exoPlayer.getPlayWhenReady());
-        int checked = 2; // mặc định 1x
+        int checked = 2;
         for (int i = 0; i < SPEEDS.length; i++) {
             if (Math.abs(SPEEDS[i] - playbackSpeed) < 0.01f) {
                 checked = i;
@@ -807,7 +841,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Khung video vừa đúng tỉ lệ hình ảnh thực tế, và phóng tràn viền khi ở Fullscreen. */
     private void sizeStage() {
         LinearLayout.LayoutParams p = (LinearLayout.LayoutParams) stage.getLayoutParams();
         if (fullscreen) {
@@ -839,7 +872,6 @@ public class MainActivity extends Activity {
                     float videoRatio = (float) videoWidth / videoHeight;
                     float stageRatio = (float) sw / sh;
                     if (fullscreen && cropToFill) {
-                        // Tràn viền: phóng phủ kín toàn bộ stage
                         if (videoRatio < stageRatio) {
                             lp.width = sw;
                             lp.height = Math.round(sw / videoRatio);
@@ -848,7 +880,6 @@ public class MainActivity extends Activity {
                             lp.width = Math.round(sh * videoRatio);
                         }
                     } else {
-                        // Vừa khung: giữ trọn khung hình gốc không cắt xén
                         if (videoRatio > stageRatio) {
                             lp.width = sw;
                             lp.height = Math.round(sw / videoRatio);
@@ -908,7 +939,7 @@ public class MainActivity extends Activity {
         refreshLibrary();
     }
 
-    // ---------------------------------------------------------------- mở video
+    // ---------------------------------------------------------------- mở video (tách riêng Facebook & YouTube)
 
     private void pasteAndOpen() {
         ClipboardManager clip = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
@@ -923,11 +954,19 @@ public class MainActivity extends Activity {
     }
 
     private void openLink(String text) {
-        final String link = FbExtractor.findLink(text);
+        final String ytLink = YtExtractor.findLink(text);
+        final String fbLink = ytLink == null ? FbExtractor.findLink(text) : null;
+        final String link = ytLink != null ? ytLink : fbLink;
+        final boolean isYoutube = ytLink != null;
+
         if (link == null) {
-            toast("Hãy dán link Facebook (facebook.com hoặc fb.watch)");
+            toast("Hãy dán link Facebook hoặc YouTube hợp lệ");
             return;
         }
+        // Tự động chuyển tab ngoài Trang chủ khớp với nền tảng vừa dán
+        activeTab = isYoutube ? "yt" : "fb";
+        updateTabVisuals();
+
         hideKeyboard();
         openButton.setEnabled(false);
         openButton.setText("…");
@@ -939,7 +978,7 @@ public class MainActivity extends Activity {
                 FbExtractor.Video result = null;
                 String error = null;
                 try {
-                    result = FbExtractor.extract(link);
+                    result = isYoutube ? YtExtractor.extract(link) : FbExtractor.extract(link);
                 } catch (Throwable e) {
                     error = message(e);
                 }
@@ -989,7 +1028,7 @@ public class MainActivity extends Activity {
         jobWasRunning = false;
         videoWidth = 0;
         videoHeight = 0;
-        selectedQuality = null; // tự động chọn mức nét nhất (1080p)
+        selectedQuality = null;
         if (speedButton != null) speedButton.setText(speedLabelFor(playbackSpeed));
         titleLabel.setText(FbExtractor.cleanTitle(item.title));
         homeScreen.setVisibility(View.GONE);
@@ -1008,6 +1047,7 @@ public class MainActivity extends Activity {
 
     private void loadSource(final Store.Item item) {
         sourceLabel.setTextColor(DIM);
+        final boolean isYoutube = YtExtractor.isYouTubeUrl(item.url);
         playingLocal = fileExists(item.file);
         if (playingLocal) {
             updateQualityBadge(null);
@@ -1019,6 +1059,7 @@ public class MainActivity extends Activity {
                 loadRelatedVideos(knownLocal);
             } else {
                 FbExtractor.Video stub = new FbExtractor.Video();
+                stub.platform = isYoutube ? "yt" : "fb";
                 stub.id = item.id;
                 stub.title = item.title;
                 stub.sourceUrl = item.url;
@@ -1033,7 +1074,7 @@ public class MainActivity extends Activity {
             return;
         }
         updateQualityBadge(null);
-        sourceLabel.setText("Đang lấy video…");
+        sourceLabel.setText(isYoutube ? "Đang lấy video từ YouTube…" : "Đang lấy video từ Facebook…");
         if (relatedBox != null) relatedBox.removeAllViews();
         if (relatedHeader != null) relatedHeader.setText("");
         final int sequence = sourceSequence;
@@ -1043,7 +1084,7 @@ public class MainActivity extends Activity {
                 FbExtractor.Video result = null;
                 String error = null;
                 try {
-                    result = FbExtractor.extract(item.url);
+                    result = isYoutube ? YtExtractor.extract(item.url) : FbExtractor.extract(item.url);
                 } catch (Throwable e) {
                     error = message(e);
                 }
@@ -1071,12 +1112,15 @@ public class MainActivity extends Activity {
     private void loadRelatedVideos(final FbExtractor.Video found) {
         if (relatedBox == null || relatedHeader == null) return;
         relatedBox.removeAllViews();
-        relatedHeader.setText("Đang tìm các phần tiếp theo…");
+        final boolean isYoutube = "yt".equals(found.platform) || YtExtractor.isYouTubeUrl(found.sourceUrl);
+        relatedHeader.setText(isYoutube ? "Đang tìm video YouTube tiếp theo…" : "Đang tìm các phần Facebook tiếp theo…");
         final int seq = sourceSequence;
         new Thread() {
             @Override
             public void run() {
-                final List<FbExtractor.RelatedItem> list = FbExtractor.findRelatedVideos(found);
+                final List<FbExtractor.RelatedItem> list = isYoutube
+                        ? YtExtractor.findRelatedVideos(found)
+                        : FbExtractor.findRelatedVideos(found);
                 handler.post(new Runnable() {
                     @Override
                     public void run() {
@@ -1099,7 +1143,7 @@ public class MainActivity extends Activity {
                             });
                             TextView badge = label(MainActivity.this,
                                     item.isNextPart ? "Phần tiếp" : "Liên quan",
-                                    11, item.isNextPart ? ACCENT : DIM);
+                                    11, item.isNextPart ? (isYoutube ? 0xFFEA4335 : ACCENT) : DIM);
                             badge.setTypeface(Typeface.DEFAULT_BOLD);
                             badge.setPadding(0, 0, dp(8), 0);
                             card.addView(badge);
@@ -1147,7 +1191,6 @@ public class MainActivity extends Activity {
             return;
         }
 
-        // Dự phòng nếu video không có luồng DASH rời
         if (selectedQuality == null) {
             selectedQuality = found.hdUrl != null ? "HD" : "SD";
         }
@@ -1447,20 +1490,30 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---------------------------------------------------------------- danh sách ở Trang chủ
+    // ---------------------------------------------------------------- danh sách lọc theo từng Tab
 
     private void refreshLibrary() {
         libraryBox.removeAllViews();
         jobLabels.clear();
-        List<Store.Item> items = store.list();
-        libraryHeader.setText(items.isEmpty() ? "Video đã xem" : "Video đã xem (" + items.size() + ")");
-        if (items.isEmpty()) {
-            TextView hint = label(this, "Chưa có video. Dán link ở trên, hoặc trong app Facebook bấm "
-                    + "Chia sẻ rồi chọn Mốc Video.", 14, DIM);
+        boolean isYtTab = "yt".equals(activeTab);
+        List<Store.Item> filtered = new ArrayList<Store.Item>();
+        for (Store.Item item : store.list()) {
+            boolean itemIsYt = YtExtractor.isYouTubeUrl(item.url);
+            if (isYtTab == itemIsYt) {
+                filtered.add(item);
+            }
+        }
+        String platformName = isYtTab ? "YouTube" : "Facebook";
+        libraryHeader.setText(filtered.isEmpty()
+                ? "Video " + platformName + " đã xem"
+                : "Video " + platformName + " đã xem (" + filtered.size() + ")");
+        if (filtered.isEmpty()) {
+            TextView hint = label(this, "Chưa có video " + platformName + ". Dán link ở trên, hoặc trong app "
+                    + platformName + " bấm Chia sẻ rồi chọn Mốc Video.", 14, DIM);
             hint.setPadding(dp(2), dp(10), 0, 0);
             libraryBox.addView(hint);
         }
-        for (Store.Item item : items) libraryBox.addView(libraryCard(item), spaced(8));
+        for (Store.Item item : filtered) libraryBox.addView(libraryCard(item), spaced(8));
         updateHomeJobs();
     }
 
@@ -1504,7 +1557,7 @@ public class MainActivity extends Activity {
         LinearLayout bar = row(this);
         bar.setBackground(round(this, PANEL_HI, 2));
         View done = new View(this);
-        done.setBackground(round(this, ACCENT, 2));
+        done.setBackground(round(this, "yt".equals(activeTab) ? 0xFFEA4335 : ACCENT, 2));
         bar.addView(done, new LinearLayout.LayoutParams(0, -1, watched));
         bar.addView(new View(this), new LinearLayout.LayoutParams(0, -1, 1f - watched));
         LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(-1, dp(3));
