@@ -6,8 +6,6 @@ import android.app.ProgressDialog;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
-import android.content.pm.PackageManager;
-import android.content.pm.ProviderInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -249,13 +247,11 @@ public final class Updater {
 
     private static void installApk(Activity activity, File apkFile) {
         try {
-            Uri uri;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                String authority = findFileProviderAuthority(activity);
-                uri = buildCacheContentUri(authority, apkFile, activity.getCacheDir());
-            } else {
-                uri = Uri.fromFile(apkFile);
-            }
+            Uri uri = new Uri.Builder()
+                    .scheme("content")
+                    .authority(activity.getPackageName() + ".apkprovider")
+                    .appendPath(apkFile.getName())
+                    .build();
             Intent intent = new Intent(Intent.ACTION_VIEW);
             intent.setDataAndType(uri, "application/vnd.android.package-archive");
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -264,35 +260,5 @@ public final class Updater {
         } catch (Exception e) {
             Toast.makeText(activity, "Không mở được bộ cài đặt: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
-    }
-
-    private static Uri buildCacheContentUri(String authority, File file, File cacheDir) {
-        String cachePath = cacheDir.getAbsolutePath();
-        String filePath = file.getAbsolutePath();
-        String relPath = filePath.startsWith(cachePath)
-                ? filePath.substring(cachePath.length())
-                : "/" + file.getName();
-        if (!relPath.startsWith("/")) relPath = "/" + relPath;
-        return new Uri.Builder()
-                .scheme("content")
-                .authority(authority)
-                .encodedPath("/cache" + relPath)
-                .build();
-    }
-
-    private static String findFileProviderAuthority(Activity activity) {
-        try {
-            PackageInfo info = activity.getPackageManager()
-                    .getPackageInfo(activity.getPackageName(), PackageManager.GET_PROVIDERS);
-            if (info.providers != null) {
-                for (ProviderInfo p : info.providers) {
-                    if (p.authority != null && !p.authority.isEmpty()) {
-                        return p.authority.split(";")[0];
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return activity.getPackageName() + ".fileprovider";
     }
 }
