@@ -140,6 +140,8 @@ public class MainActivity extends Activity {
         if (!Downloader.anyRunning()) Downloader.delete(new File(getFilesDir(), "tmp"));
         showLastCrash();
         if (state == null) handleShare(getIntent());
+        // Mở app bình thường thì tự xem có bản mới không (không chen ngang khi mở từ nút Chia sẻ)
+        if (state == null && !Intent.ACTION_SEND.equals(getIntent().getAction())) Updater.check(this, false);
     }
 
     @Override
@@ -281,9 +283,20 @@ public class MainActivity extends Activity {
         LinearLayout screen = column(this);
         screen.setPadding(dp(14), dp(14), dp(14), 0);
 
+        LinearLayout header = row(this);
         TextView name = label(this, "Mốc Video", 22, TEXT);
         name.setTypeface(Typeface.DEFAULT_BOLD);
-        screen.addView(name);
+        header.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView update = pill(this, "v" + Updater.installedName(this) + " · Kiểm tra cập nhật", PANEL,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        Updater.check(MainActivity.this, true);
+                    }
+                });
+        update.setTextSize(12);
+        header.addView(update, size(this, -2, 34, 8));
+        screen.addView(header);
 
         LinearLayout inputRow = row(this);
         linkInput = new EditText(this);

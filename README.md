@@ -35,6 +35,17 @@ git push
 
 Phát hành bản mới thì tăng `versionCode` và `versionName` trong `app/build.gradle`.
 
+## Cập nhật trong app
+
+App đọc `version.json` ở nhánh `main` (kho phải **công khai**). Phát hành bản mới theo đúng thứ tự:
+
+1. Tăng `versionCode`, `versionName` trong `app/build.gradle`.
+2. Build APK **release**, ký bằng **đúng khóa của bản đang cài** trên điện thoại.
+3. Trên GitHub: **Releases > Draft a new release**, tag `v1.7`, đính kèm `MocVideo_v1.7.apk`, **Publish**.
+4. Sửa `version.json` (`versionCode`, `versionName`, `apkUrl`, `notes`), commit và push.
+
+App sẽ thấy bản mới sau vài phút (GitHub có lưu đệm).
+
 ## Khóa ký
 
 `signing.keystore` và `keystore.properties` là khóa đã ký file `MocVideo.apk` bạn nhận trước đó.
