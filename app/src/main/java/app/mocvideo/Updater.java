@@ -15,8 +15,6 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.widget.Toast;
 
-import androidx.core.content.FileProvider;
-
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -254,7 +252,7 @@ public final class Updater {
             Uri uri;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 String authority = findFileProviderAuthority(activity);
-                uri = FileProvider.getUriForFile(activity, authority, apkFile);
+                uri = buildCacheContentUri(authority, apkFile, activity.getCacheDir());
             } else {
                 uri = Uri.fromFile(apkFile);
             }
@@ -266,6 +264,20 @@ public final class Updater {
         } catch (Exception e) {
             Toast.makeText(activity, "Không mở được bộ cài đặt: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
+    }
+
+    private static Uri buildCacheContentUri(String authority, File file, File cacheDir) {
+        String cachePath = cacheDir.getAbsolutePath();
+        String filePath = file.getAbsolutePath();
+        String relPath = filePath.startsWith(cachePath)
+                ? filePath.substring(cachePath.length())
+                : "/" + file.getName();
+        if (!relPath.startsWith("/")) relPath = "/" + relPath;
+        return new Uri.Builder()
+                .scheme("content")
+                .authority(authority)
+                .encodedPath("/cache" + relPath)
+                .build();
     }
 
     private static String findFileProviderAuthority(Activity activity) {
