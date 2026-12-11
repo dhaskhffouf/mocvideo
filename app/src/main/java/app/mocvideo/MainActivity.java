@@ -38,6 +38,15 @@ import android.view.ViewConfiguration;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.ConsoleMessage;
+import android.webkit.CookieManager;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -64,6 +73,10 @@ import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.source.MergingMediaSource;
 import androidx.media3.exoplayer.source.ProgressiveMediaSource;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -74,7 +87,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Hai màn hình: Trang chủ (2 Tab Facebook / YouTube + Chạy nền YT + Cập nhật) và màn xem. */
+/** Hai màn hình: Trang chủ (2 Tab Facebook / YouTube + Đăng nhập YT + Chạy nền) và màn xem. */
 public class MainActivity extends Activity {
     private static final String STREAM_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
@@ -91,7 +104,7 @@ public class MainActivity extends Activity {
     // Trang chủ & 2 Tab nền tảng
     private LinearLayout homeScreen, libraryBox, ytBgRow;
     private EditText linkInput;
-    private TextView openButton, libraryHeader, tabFbButton, tabYtButton, updateButton, ytBgHomeToggle;
+    private TextView openButton, libraryHeader, tabFbButton, tabYtButton, updateButton, ytBgHomeToggle, ytLoginButton;
     private String activeTab = "fb"; // "fb" hoặc "yt"
 
     // Màn xem
@@ -99,11 +112,20 @@ public class MainActivity extends Activity {
     private ScrollView detailScroll;
     private FrameLayout stage;
     private SurfaceView videoSurface;
+    private WebView ytWebPlayer;
+    private View touchShield;
     private SeekBar seekBar;
     private ProgressBar progressBar;
     private ImageView playButton, centerPlayButton;
     private TextView titleLabel, sourceLabel, statusLabel, marksHeader, relatedHeader, downloadButton, timeNow, timeTotal, hudLabel;
     private TextView qualityButton, speedButton, fitModeButton, bgPlayPlayerButton;
+
+    // Trạng thái trình phát YouTube WebView (Hướng B)
+    private boolean usingYtWeb = false;
+    private int ytWebPosMs = 0;
+    private int ytWebDurMs = 0;
+    private boolean ytWebPlaying = false;
+    private boolean ytWebSeekApplied = false;
 
     // Cử chỉ & Tai nghe Bluetooth
     private AudioManager audioManager;
@@ -137,6 +159,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         installCrashLog();
+        CookieManager.getInstance().setAcceptCookie(true);
         store = Store.get(this);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         playbackSpeed = prefs.getFloat(KEY_PLAYBACK_SPEED, 1.0f);
@@ -171,11 +194,16 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (ytWebPlayer != null) {
+            ytWebPlayer.onResume();
+            ytWebPlayer.resumeTimers();
+        }
         if (currentId == null) {
             refreshLibrary();
+            updateLoginVisuals();
         } else {
             if (mediaSession != null) mediaSession.setActive(true);
-            if (exoPlayer != null && videoSurface != null) {
+            if (!usingYtWeb && exoPlayer != null && videoSurface != null) {
                 exoPlayer.setVideoSurfaceView(videoSurface);
             }
             if (!isPlayingNow()) {
@@ -191,13 +219,22 @@ public class MainActivity extends Activity {
         savePosition();
         boolean keepBackground = currentId != null && currentIsYoutube && ytBgPlayEnabled && ready && isPlayingNow();
         if (keepBackground) {
-            if (exoPlayer != null) {
+            if (usingYtWeb && ytWebPlayer != null) {
+                // Giữ nhân Chromium tiếp tục chạy âm thanh nền
+                ytWebPlayer.onResume();
+                ytWebPlayer.resumeTimers();
+            } else if (exoPlayer != null) {
                 exoPlayer.clearVideoSurface();
             }
             String title = titleLabel != null ? titleLabel.getText().toString() : "YouTube";
             PlaybackService.update(this, title, true);
         } else {
-            if (exoPlayer != null && exoPlayer.isPlaying()) {
+            if (usingYtWeb && ytWebPlayer != null) {
+                evalYtJs("var v=document.querySelector('video');if(v&&!v.paused)v.pause();");
+                ytWebPlaying = false;
+                syncPlayState(false, false);
+                ytWebPlayer.onPause();
+            } else if (exoPlayer != null && exoPlayer.isPlaying()) {
                 exoPlayer.pause();
                 syncPlayState(false, false);
             }
@@ -216,6 +253,12 @@ public class MainActivity extends Activity {
             mediaSession.setActive(false);
             mediaSession.release();
             mediaSession = null;
+        }
+        if (ytWebPlayer != null) {
+            ytWebPlayer.stopLoading();
+            ytWebPlayer.loadUrl("about:blank");
+            ytWebPlayer.destroy();
+            ytWebPlayer = null;
         }
         if (exoPlayer != null) {
             exoPlayer.release();
@@ -253,16 +296,31 @@ public class MainActivity extends Activity {
                 handler.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (!ready || exoPlayer == null) return;
+                        if (!ready) return;
                         boolean nowPlaying;
-                        if (exoPlayer.isPlaying()) {
-                            exoPlayer.pause();
-                            savePosition();
-                            nowPlaying = false;
+                        if (usingYtWeb) {
+                            if (ytWebPlaying) {
+                                evalYtJs("var v=document.querySelector('video');if(v)v.pause();");
+                                ytWebPlaying = false;
+                                savePosition();
+                                nowPlaying = false;
+                            } else {
+                                evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
+                                ytWebPlaying = true;
+                                applyPlaybackSpeed();
+                                nowPlaying = true;
+                            }
                         } else {
-                            exoPlayer.play();
-                            applyPlaybackSpeed();
-                            nowPlaying = true;
+                            if (exoPlayer == null) return;
+                            if (exoPlayer.isPlaying()) {
+                                exoPlayer.pause();
+                                savePosition();
+                                nowPlaying = false;
+                            } else {
+                                exoPlayer.play();
+                                applyPlaybackSpeed();
+                                nowPlaying = true;
+                            }
                         }
                         syncPlayState(nowPlaying, false);
                         String title = titleLabel != null ? titleLabel.getText().toString() : "YouTube";
@@ -276,7 +334,12 @@ public class MainActivity extends Activity {
                 handler.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (exoPlayer != null && exoPlayer.isPlaying()) {
+                        if (usingYtWeb) {
+                            evalYtJs("var v=document.querySelector('video');if(v)v.pause();");
+                            ytWebPlaying = false;
+                            savePosition();
+                            syncPlayState(false, false);
+                        } else if (exoPlayer != null && exoPlayer.isPlaying()) {
                             exoPlayer.pause();
                             savePosition();
                             syncPlayState(false, false);
@@ -309,7 +372,7 @@ public class MainActivity extends Activity {
 
     private void updateBgPlayVisuals() {
         if (ytBgHomeToggle != null) {
-            ytBgHomeToggle.setText(ytBgPlayEnabled ? "Chạy nền: BẬT" : "Chạy nền: TẮT");
+            ytBgHomeToggle.setText(ytBgPlayEnabled ? "Nền: BẬT" : "Nền: TẮT");
             ytBgHomeToggle.setBackground(pressable(this, ytBgPlayEnabled ? 0xFFD93025 : PANEL_HI, 16));
             ytBgHomeToggle.setTextColor(ytBgPlayEnabled ? Color.WHITE : DIM);
         }
@@ -318,6 +381,65 @@ public class MainActivity extends Activity {
             bgPlayPlayerButton.setText(ytBgPlayEnabled ? "Nền: Bật" : "Nền: Tắt");
             bgPlayPlayerButton.setBackground(pressable(this, ytBgPlayEnabled ? 0xFFD93025 : PANEL, 18));
             bgPlayPlayerButton.setTextColor(ytBgPlayEnabled ? Color.WHITE : DIM);
+        }
+    }
+
+    private void updateLoginVisuals() {
+        if (ytLoginButton == null) return;
+        boolean loggedIn = YtExtractor.isLoggedIn();
+        ytLoginButton.setText(loggedIn ? "Đã đăng nhập" : "Đăng nhập YT");
+        ytLoginButton.setBackground(pressable(this, loggedIn ? 0xFF1E8E3E : PANEL_HI, 16));
+        ytLoginButton.setTextColor(loggedIn ? Color.WHITE : TEXT);
+    }
+
+    private void openYtLoginDialog() {
+        CookieManager.getInstance().setAcceptCookie(true);
+        final WebView loginWeb = new WebView(this);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(loginWeb, true);
+        WebSettings ws = loginWeb.getSettings();
+        ws.setJavaScriptEnabled(true);
+        ws.setDomStorageEnabled(true);
+        ws.setSupportZoom(true);
+
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Đăng nhập tài khoản YouTube")
+                .setView(loginWeb)
+                .setPositiveButton("Xong", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        CookieManager.getInstance().flush();
+                        updateLoginVisuals();
+                        toast(YtExtractor.isLoggedIn() ? "Đã lưu phiên đăng nhập YouTube!" : "Đã đóng cửa sổ đăng nhập");
+                    }
+                })
+                .setNeutralButton("Đăng xuất", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        CookieManager.getInstance().removeAllCookies(null);
+                        CookieManager.getInstance().flush();
+                        updateLoginVisuals();
+                        toast("Đã xóa tài khoản YouTube");
+                    }
+                })
+                .create();
+
+        loginWeb.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                CookieManager.getInstance().flush();
+                if (url != null && url.contains("m.youtube.com") && YtExtractor.isLoggedIn()) {
+                    updateLoginVisuals();
+                    toast("Đăng nhập YouTube thành công! Bấm Xong để quay lại.");
+                }
+            }
+        });
+
+        loginWeb.loadUrl("https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fm.youtube.com%2F");
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         }
     }
 
@@ -433,22 +555,31 @@ public class MainActivity extends Activity {
         tabRowParams.topMargin = dp(10);
         screen.addView(tabRow, tabRowParams);
 
-        // Hàng 2.5: Thanh cài đặt chạy nền riêng cho Tab YouTube
+        // Hàng 2.5: Thanh công cụ riêng cho Tab YouTube (Đăng nhập YT + Chạy nền)
         ytBgRow = row(this);
         ytBgRow.setBackground(round(this, PANEL, 12));
-        ytBgRow.setPadding(dp(12), dp(8), dp(10), dp(8));
+        ytBgRow.setPadding(dp(10), dp(8), dp(10), dp(8));
         ytBgRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView bgHint = label(this, "Nghe YouTube khi thoát hoặc tắt màn hình", 13, TEXT);
-        ytBgRow.addView(bgHint, new LinearLayout.LayoutParams(0, -2, 1));
 
-        ytBgHomeToggle = pill(this, "Chạy nền: BẬT", 0xFFD93025, new View.OnClickListener() {
+        ytLoginButton = pill(this, "Đăng nhập YT", PANEL_HI, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openYtLoginDialog();
+            }
+        });
+        ytLoginButton.setPadding(dp(12), 0, dp(12), 0);
+        ytBgRow.addView(ytLoginButton, size(this, -2, 32, 0));
+
+        ytBgRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+
+        ytBgHomeToggle = pill(this, "Nền: BẬT", 0xFFD93025, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 toggleYtBackgroundPlay();
             }
         });
         ytBgHomeToggle.setPadding(dp(12), 0, dp(12), 0);
-        ytBgRow.addView(ytBgHomeToggle, size(this, -2, 32, 8));
+        ytBgRow.addView(ytBgHomeToggle, size(this, -2, 32, 0));
 
         LinearLayout.LayoutParams bgRowParams = new LinearLayout.LayoutParams(-1, -2);
         bgRowParams.topMargin = dp(10);
@@ -503,6 +634,7 @@ public class MainActivity extends Activity {
         screen.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         updateTabVisuals();
         updateBgPlayVisuals();
+        updateLoginVisuals();
         return screen;
     }
 
@@ -553,11 +685,22 @@ public class MainActivity extends Activity {
 
         stage = new FrameLayout(this);
         stage.setBackgroundColor(Color.BLACK);
+
         videoSurface = new SurfaceView(this);
         stage.addView(videoSurface, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         if (exoPlayer != null) {
             exoPlayer.setVideoSurfaceView(videoSurface);
         }
+
+        // Trình phát YouTube nhân Chromium (Hướng B)
+        ytWebPlayer = createYtWebPlayer();
+        ytWebPlayer.setVisibility(View.GONE);
+        stage.addView(ytWebPlayer, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+
+        // Lớp phủ bắt toàn bộ cử chỉ chạm/vuốt trên khung video (không cho web YouTube cướp thao tác)
+        touchShield = new View(this);
+        touchShield.setBackgroundColor(Color.TRANSPARENT);
+        stage.addView(touchShield, new FrameLayout.LayoutParams(-1, -1));
 
         hudLabel = label(this, "", 14, Color.WHITE);
         hudLabel.setTypeface(Typeface.DEFAULT_BOLD);
@@ -657,12 +800,199 @@ public class MainActivity extends Activity {
         return screen;
     }
 
+    // ---------------------------------------------------------------- trình phát YouTube WebView (Hướng B)
+
+    private WebView createYtWebPlayer() {
+        WebView wv = new WebView(this);
+        wv.setBackgroundColor(Color.BLACK);
+        CookieManager.getInstance().setAcceptCookie(true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
+        WebSettings ws = wv.getSettings();
+        ws.setJavaScriptEnabled(true);
+        ws.setDomStorageEnabled(true);
+        ws.setMediaPlaybackRequiresUserGesture(false);
+        ws.setUseWideViewPort(true);
+        ws.setLoadWithOverviewMode(true);
+
+        wv.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage cm) {
+                return true;
+            }
+        });
+
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                try {
+                    String u = request.getUrl().toString();
+                    if (YtExtractor.isAdRequest(u)) {
+                        return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
+                    }
+                } catch (Exception ignored) {
+                }
+                return super.shouldInterceptRequest(view, request);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (usingYtWeb && url != null && url.contains("youtube.com")) {
+                    injectYtCleanPlayerJs();
+                }
+            }
+        });
+        return wv;
+    }
+
+    private void evalYtJs(String js) {
+        if (ytWebPlayer != null) {
+            ytWebPlayer.evaluateJavascript(js, null);
+        }
+    }
+
+    private void injectYtCleanPlayerJs() {
+        String js = "(function(){"
+                + "if (!document.getElementById('mocvideo-yt-style')) {"
+                + "  var st = document.createElement('style');"
+                + "  st.id = 'mocvideo-yt-style';"
+                + "  st.innerHTML = 'html,body{background:#000!important;overflow:hidden!important;margin:0!important;padding:0!important;} "
+                + "    ytm-mobile-topbar-renderer,header,.mobile-topbar-header,ytm-pivot-bar-renderer,ytm-item-section-renderer,"
+                + "    ytm-single-column-watch-next-results-renderer,.related-chips-slot-wrapper,.watch-below-the-player,"
+                + "    .ytp-chrome-top,.ytp-chrome-bottom,.ytp-gradient-top,.ytp-gradient-bottom,.ytp-pause-overlay,"
+                + "    .player-controls-content,.ytm-bottom-sheet-renderer,.ytp-ad-overlay-container{display:none!important;opacity:0!important;} "
+                + "    #player-container-id,#player,.html5-video-player,.html5-video-container,video{"
+                + "    position:fixed!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;"
+                + "    max-width:100vw!important;max-height:100vh!important;z-index:9999!important;background:#000!important;}';"
+                + "  document.head.appendChild(st);"
+                + "}"
+                + "})();";
+        evalYtJs(js);
+    }
+
+    private void startYtWebPlayback(String videoId) {
+        usingYtWeb = true;
+        ytWebPosMs = resumeAt;
+        ytWebDurMs = 0;
+        ytWebPlaying = false;
+        ytWebSeekApplied = false;
+
+        if (exoPlayer != null) {
+            exoPlayer.stop();
+            exoPlayer.clearMediaItems();
+        }
+        videoSurface.setVisibility(View.GONE);
+        ytWebPlayer.setVisibility(View.VISIBLE);
+        ytWebPlayer.onResume();
+        ytWebPlayer.resumeTimers();
+
+        updateQualityBadge("Tự động");
+        downloadButton.setEnabled(false);
+        downloadButton.setAlpha(0.5f);
+        downloadButton.setText("Phát trực tiếp YT");
+        sourceLabel.setTextColor(DIM);
+        sourceLabel.setText("Đang mở trình phát YouTube…");
+
+        ytWebPlayer.loadUrl("https://m.youtube.com/watch?v=" + videoId + "&hl=vi");
+    }
+
+    private void pollYtWebState() {
+        if (!usingYtWeb || ytWebPlayer == null) return;
+        String js = "(function(){"
+                + "try {"
+                + "  var skip = document.querySelector('.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button');"
+                + "  if (skip) skip.click();"
+                + "  var ad = document.querySelector('.ad-showing');"
+                + "  var v = document.querySelector('video');"
+                + "  if (!v) return '';"
+                + "  if (ad && v.duration && isFinite(v.duration)) { v.currentTime = v.duration; return JSON.stringify({ad:1}); }"
+                + "  var playBtn = document.querySelector('.ytp-large-play-button,button[aria-label*=\"Phát\"],button[aria-label*=\"Play\"]');"
+                + "  if (v.paused && playBtn && v.currentTime === 0) { try { playBtn.click(); } catch(e){} }"
+                + "  if (v.muted) v.muted = false;"
+                + "  var dur = (v.duration && isFinite(v.duration)) ? Math.round(v.duration * 1000) : 0;"
+                + "  var cur = (v.currentTime && isFinite(v.currentTime)) ? Math.round(v.currentTime * 1000) : 0;"
+                + "  var title = '';"
+                + "  if (window.ytInitialPlayerResponse && window.ytInitialPlayerResponse.videoDetails && window.ytInitialPlayerResponse.videoDetails.title) {"
+                + "    title = window.ytInitialPlayerResponse.videoDetails.title;"
+                + "  }"
+                + "  return JSON.stringify({cur:cur, dur:dur, paused:v.paused, ready:v.readyState, title:title});"
+                + "} catch(e) { return ''; }"
+                + "})();";
+
+        ytWebPlayer.evaluateJavascript(js, new ValueCallback<String>() {
+            @Override
+            public void onReceiveValue(String value) {
+                if (!usingYtWeb || value == null || value.equals("null") || value.length() < 6) return;
+                try {
+                    String raw = new JSONArray("[" + value + "]").getString(0);
+                    if (raw.isEmpty()) return;
+                    JSONObject obj = new JSONObject(raw);
+                    if (obj.optInt("ad", 0) == 1) {
+                        sourceLabel.setText("Đang bỏ qua quảng cáo…");
+                        return;
+                    }
+                    int cur = obj.optInt("cur", 0);
+                    int dur = obj.optInt("dur", 0);
+                    boolean paused = obj.optBoolean("paused", true);
+                    int readyState = obj.optInt("ready", 0);
+                    String t = obj.optString("title", "");
+
+                    if (!t.isEmpty() && currentId != null) {
+                        String clean = FbExtractor.cleanTitle(t);
+                        if (!clean.equals(titleLabel.getText().toString())) {
+                            titleLabel.setText(clean);
+                            Store.Item it = store.item(currentId);
+                            if (it != null) store.upsert(currentId, it.url, t, dur > 0 ? dur : it.duration);
+                        }
+                    }
+
+                    if (dur > 0) {
+                        ytWebDurMs = dur;
+                        seekBar.setMax(dur);
+                        timeTotal.setText(time(dur));
+                    }
+
+                    if (readyState >= 2 || dur > 0) {
+                        if (!ready) {
+                            ready = true;
+                            injectYtCleanPlayerJs();
+                            applyPlaybackSpeed();
+                            sourceLabel.setText("Đang phát YouTube (" + (YtExtractor.isLoggedIn() ? "đã đăng nhập" : "chế độ chuẩn") + ")");
+                            if (autoPlay) {
+                                evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
+                                autoPlay = false;
+                            }
+                        }
+                        if (!ytWebSeekApplied && resumeAt > 1500 && dur > resumeAt) {
+                            ytWebSeekApplied = true;
+                            float sec = resumeAt / 1000f;
+                            evalYtJs("var v=document.querySelector('video');if(v)v.currentTime=" + sec + ";");
+                        }
+                    }
+
+                    ytWebPosMs = cur;
+                    ytWebPlaying = !paused;
+                    if (!dragging) {
+                        seekBar.setProgress(cur);
+                        timeNow.setText(time(cur));
+                        if (ytWebPlaying && System.currentTimeMillis() - lastSave > 3000) savePosition();
+                    }
+                    if (ytWebPlaying != showingPause) {
+                        syncPlayState(ytWebPlaying, false);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- cử chỉ chạm
+
     private TextView stageJumpButton(String text, final int delta) {
         TextView btn = pill(this, text, 0x88000000, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (ready && exoPlayer != null) {
-                    boolean shouldKeepPlaying = exoPlayer.getPlayWhenReady();
+                if (ready) {
+                    boolean shouldKeepPlaying = isPlayingNow();
                     seek(position() + delta);
                     showControlsTemporarily(shouldKeepPlaying);
                 }
@@ -675,7 +1005,7 @@ public class MainActivity extends Activity {
     }
 
     private void setupStageTouch() {
-        stage.setOnTouchListener(new View.OnTouchListener() {
+        touchShield.setOnTouchListener(new View.OnTouchListener() {
             @Override
             public boolean onTouch(View v, MotionEvent event) {
                 int width = v.getWidth();
@@ -759,8 +1089,14 @@ public class MainActivity extends Activity {
     }
 
     private void handleStageTap() {
-        if (!ready) return;
-        boolean playing = exoPlayer != null && exoPlayer.getPlayWhenReady();
+        if (!ready) {
+            if (usingYtWeb) {
+                evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
+                toast("Đang kích hoạt phát video…");
+            }
+            return;
+        }
+        boolean playing = isPlayingNow();
         boolean isShowing = controls.getVisibility() == View.VISIBLE || centerOverlay.getVisibility() == View.VISIBLE;
         if (isShowing && playing) {
             handler.removeCallbacks(hideControlsRunnable);
@@ -774,7 +1110,7 @@ public class MainActivity extends Activity {
     private final Runnable hideControlsRunnable = new Runnable() {
         @Override
         public void run() {
-            if (ready && exoPlayer != null && exoPlayer.getPlayWhenReady() && !dragging) {
+            if (ready && isPlayingNow() && !dragging) {
                 centerOverlay.setVisibility(View.GONE);
                 controls.setVisibility(View.GONE);
             }
@@ -824,7 +1160,7 @@ public class MainActivity extends Activity {
             public void onStopTrackingTouch(SeekBar bar) {
                 dragging = false;
                 seek(bar.getProgress());
-                if (ready && exoPlayer != null && exoPlayer.getPlayWhenReady()) {
+                if (ready && isPlayingNow()) {
                     handler.postDelayed(hideControlsRunnable, 2000);
                 }
             }
@@ -880,7 +1216,7 @@ public class MainActivity extends Activity {
                 cropToFill = !cropToFill;
                 fitModeButton.setText(cropToFill ? "Tràn" : "Vừa");
                 sizeStage();
-                showControlsTemporarily(exoPlayer != null && exoPlayer.getPlayWhenReady());
+                showControlsTemporarily(isPlayingNow());
                 toast(cropToFill ? "Chế độ: Tràn viền" : "Chế độ: Vừa khung gốc");
             }
         });
@@ -911,6 +1247,10 @@ public class MainActivity extends Activity {
 
     private void askQuality() {
         if (currentId == null) return;
+        if (usingYtWeb) {
+            toast("YouTube tự điều chỉnh chất lượng nét nhất theo mạng");
+            return;
+        }
         if (playingLocal) {
             toast("Đang phát file đã tải về máy (chất lượng gốc)");
             return;
@@ -926,7 +1266,7 @@ public class MainActivity extends Activity {
             toast("Video này chỉ có 1 mức chất lượng (" + cur + ")");
             return;
         }
-        showControlsTemporarily(exoPlayer != null && exoPlayer.getPlayWhenReady());
+        showControlsTemporarily(isPlayingNow());
         String[] labels = new String[options.size()];
         int checked = 0;
         for (int i = 0; i < options.size(); i++) {
@@ -954,7 +1294,7 @@ public class MainActivity extends Activity {
     }
 
     private void switchStreamQuality(FbExtractor.Video found) {
-        boolean wasPlaying = ready && exoPlayer != null && exoPlayer.getPlayWhenReady();
+        boolean wasPlaying = ready && isPlayingNow();
         savePosition();
         stopPlayer();
         autoPlay = wasPlaying;
@@ -963,6 +1303,11 @@ public class MainActivity extends Activity {
 
     private void updateQualityBadge(String label) {
         if (qualityButton == null) return;
+        if (usingYtWeb) {
+            qualityButton.setText("Tự động");
+            qualityButton.setAlpha(0.8f);
+            return;
+        }
         if (playingLocal) {
             qualityButton.setText("Gốc");
             qualityButton.setAlpha(0.6f);
@@ -973,7 +1318,7 @@ public class MainActivity extends Activity {
     }
 
     private void askSpeed() {
-        showControlsTemporarily(exoPlayer != null && exoPlayer.getPlayWhenReady());
+        showControlsTemporarily(isPlayingNow());
         int checked = 2;
         for (int i = 0; i < SPEEDS.length; i++) {
             if (Math.abs(SPEEDS[i] - playbackSpeed) < 0.01f) {
@@ -991,7 +1336,7 @@ public class MainActivity extends Activity {
                         prefs.edit().putFloat(KEY_PLAYBACK_SPEED, playbackSpeed).apply();
                         speedButton.setText(SPEED_LABELS[which]);
                         applyPlaybackSpeed();
-                        showControlsTemporarily(exoPlayer != null && exoPlayer.getPlayWhenReady());
+                        showControlsTemporarily(isPlayingNow());
                     }
                 })
                 .setNegativeButton("Đóng", null)
@@ -999,6 +1344,11 @@ public class MainActivity extends Activity {
     }
 
     private void applyPlaybackSpeed() {
+        if (usingYtWeb) {
+            evalYtJs("var v=document.querySelector('video');if(v)v.playbackRate=" + playbackSpeed + ";");
+            updateMediaSessionState(isPlayingNow());
+            return;
+        }
         if (exoPlayer != null) {
             exoPlayer.setPlaybackParameters(new PlaybackParameters(playbackSpeed));
             updateMediaSessionState(isPlayingNow());
@@ -1024,10 +1374,20 @@ public class MainActivity extends Activity {
         stage.post(new Runnable() {
             @Override
             public void run() {
-                if (videoSurface == null) return;
                 int sw = stage.getWidth();
                 int sh = stage.getHeight();
                 if (sw <= 0 || sh <= 0) return;
+
+                if (usingYtWeb && ytWebPlayer != null) {
+                    FrameLayout.LayoutParams wlp = (FrameLayout.LayoutParams) ytWebPlayer.getLayoutParams();
+                    wlp.width = sw;
+                    wlp.height = sh;
+                    wlp.gravity = Gravity.CENTER;
+                    ytWebPlayer.setLayoutParams(wlp);
+                    return;
+                }
+
+                if (videoSurface == null) return;
                 FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) videoSurface.getLayoutParams();
                 if (videoWidth <= 0 || videoHeight <= 0) {
                     lp.width = sw;
@@ -1064,14 +1424,14 @@ public class MainActivity extends Activity {
         topBar.setVisibility(on ? View.GONE : View.VISIBLE);
         detailScroll.setVisibility(on ? View.GONE : View.VISIBLE);
         if (fitModeButton != null) {
-            fitModeButton.setVisibility(on ? View.VISIBLE : View.GONE);
+            fitModeButton.setVisibility(on && !usingYtWeb ? View.VISIBLE : View.GONE);
             fitModeButton.setText(cropToFill ? "Tràn" : "Vừa");
         }
         setRequestedOrientation(on ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         applySystemBars();
         sizeStage();
-        showControlsTemporarily(exoPlayer != null && exoPlayer.getPlayWhenReady());
+        showControlsTemporarily(isPlayingNow());
     }
 
     private void applySystemBars() {
@@ -1103,6 +1463,7 @@ public class MainActivity extends Activity {
         playerScreen.setVisibility(View.GONE);
         homeScreen.setVisibility(View.VISIBLE);
         refreshLibrary();
+        updateLoginVisuals();
     }
 
     // ---------------------------------------------------------------- mở video (tách riêng Facebook & YouTube)
@@ -1222,6 +1583,31 @@ public class MainActivity extends Activity {
     private void loadSource(final Store.Item item) {
         sourceLabel.setTextColor(DIM);
         final boolean isYoutube = YtExtractor.isYouTubeUrl(item.url);
+
+        // Tab YouTube dùng trình phát nhân Chromium bọc giao diện Mốc Video (Hướng B)
+        if (isYoutube) {
+            playingLocal = false;
+            String vid = YtExtractor.videoIdFromUrl(item.url);
+            if (vid == null) vid = item.id;
+            startYtWebPlayback(vid);
+
+            FbExtractor.Video known = resolved.get(item.id);
+            if (known != null) {
+                loadRelatedVideos(known);
+            } else {
+                FbExtractor.Video stub = new FbExtractor.Video();
+                stub.platform = "yt";
+                stub.id = vid;
+                stub.title = item.title;
+                stub.sourceUrl = item.url;
+                loadRelatedVideos(stub);
+            }
+            return;
+        }
+
+        // Tab Facebook giữ nguyên ExoPlayer + Tải chất lượng cao
+        usingYtWeb = false;
+        if (ytWebPlayer != null) ytWebPlayer.setVisibility(View.GONE);
         playingLocal = fileExists(item.file);
         if (playingLocal) {
             updateQualityBadge(null);
@@ -1233,7 +1619,7 @@ public class MainActivity extends Activity {
                 loadRelatedVideos(knownLocal);
             } else {
                 FbExtractor.Video stub = new FbExtractor.Video();
-                stub.platform = isYoutube ? "yt" : "fb";
+                stub.platform = "fb";
                 stub.id = item.id;
                 stub.title = item.title;
                 stub.sourceUrl = item.url;
@@ -1248,7 +1634,7 @@ public class MainActivity extends Activity {
             return;
         }
         updateQualityBadge(null);
-        sourceLabel.setText(isYoutube ? "Đang lấy video từ YouTube…" : "Đang lấy video từ Facebook…");
+        sourceLabel.setText("Đang lấy video từ Facebook…");
         if (relatedBox != null) relatedBox.removeAllViews();
         if (relatedHeader != null) relatedHeader.setText("");
         final int sequence = sourceSequence;
@@ -1258,7 +1644,7 @@ public class MainActivity extends Activity {
                 FbExtractor.Video result = null;
                 String error = null;
                 try {
-                    result = isYoutube ? YtExtractor.extract(item.url) : FbExtractor.extract(item.url);
+                    result = FbExtractor.extract(item.url);
                 } catch (Throwable e) {
                     error = message(e);
                 }
@@ -1273,8 +1659,6 @@ public class MainActivity extends Activity {
                             sourceLabel.setText(problem);
                         } else {
                             resolved.put(item.id, found);
-                            store.upsert(found.id, item.url, found.title, found.durationMs);
-                            titleLabel.setText(FbExtractor.cleanTitle(found.title));
                             fetchThumbnail(item.id, found.thumbnail);
                             playStream(found);
                             loadRelatedVideos(found);
@@ -1342,29 +1726,11 @@ public class MainActivity extends Activity {
         }.start();
     }
 
-    private void configureStreamHeaders(boolean isYoutube) {
-        if (httpDataSourceFactory == null) return;
-        Map<String, String> headers = new HashMap<String, String>();
-        if (isYoutube) {
-            String ua = YtExtractor.getActiveUserAgent(currentId);
-            httpDataSourceFactory.setUserAgent(ua);
-            if (!ua.contains("ios.youtube") && !ua.contains("youtube.vr")) {
-                headers.put("Origin", "https://m.youtube.com");
-                headers.put("Referer", "https://m.youtube.com/");
-                String cookies = YtExtractor.getCookiesFor("https://m.youtube.com/");
-                if (!cookies.isEmpty()) {
-                    headers.put("Cookie", cookies);
-                }
-            }
-        } else {
-            httpDataSourceFactory.setUserAgent(STREAM_UA);
-        }
-        httpDataSourceFactory.setDefaultRequestProperties(headers);
-    }
-
     private void playStream(FbExtractor.Video found) {
-        boolean isYoutube = "yt".equals(found.platform) || YtExtractor.isYouTubeUrl(found.sourceUrl);
-        configureStreamHeaders(isYoutube);
+        if (httpDataSourceFactory != null) {
+            httpDataSourceFactory.setUserAgent(STREAM_UA);
+            httpDataSourceFactory.setDefaultRequestProperties(new HashMap<String, String>());
+        }
 
         FbExtractor.Stream dashVideo = found.videoStreamForLabel(selectedQuality);
         FbExtractor.Stream dashAudio = found.bestAudioStream();
@@ -1416,7 +1782,7 @@ public class MainActivity extends Activity {
         exoPlayer.setPlayWhenReady(autoPlay);
     }
 
-    // ---------------------------------------------------------------- trình phát ExoPlayer
+    // ---------------------------------------------------------------- trình phát ExoPlayer (Facebook)
 
     private void initExoPlayer() {
         httpDataSourceFactory = new DefaultHttpDataSource.Factory()
@@ -1454,6 +1820,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPlaybackStateChanged(int state) {
+                if (usingYtWeb) return;
                 if (state == Player.STATE_BUFFERING) {
                     if (currentId != null && !playingLocal) {
                         String q = selectedQuality != null ? selectedQuality : "HD";
@@ -1480,21 +1847,20 @@ public class MainActivity extends Activity {
                     autoPlay = false;
                 } else if (state == Player.STATE_ENDED) {
                     syncPlayState(false, true);
-                    PlaybackService.stop(MainActivity.this);
                 }
             }
 
             @Override
             public void onIsPlayingChanged(boolean isPlaying) {
-                if (ready) {
+                if (!usingYtWeb && ready) {
                     syncPlayState(isPlaying, false);
                 }
             }
 
             @Override
             public void onPlayerError(PlaybackException error) {
+                if (usingYtWeb) return;
                 ready = false;
-                PlaybackService.stop(MainActivity.this);
                 if (currentId != null) resolved.remove(currentId);
                 sourceLabel.setTextColor(ERROR);
                 sourceLabel.setText("Không phát được (" + error.getErrorCodeName() + "). "
@@ -1508,6 +1874,17 @@ public class MainActivity extends Activity {
         ready = false;
         handler.removeCallbacks(hideControlsRunnable);
         if (centerOverlay != null) centerOverlay.setVisibility(View.GONE);
+
+        usingYtWeb = false;
+        ytWebPlaying = false;
+        ytWebPosMs = 0;
+        ytWebDurMs = 0;
+        if (ytWebPlayer != null) {
+            ytWebPlayer.stopLoading();
+            ytWebPlayer.loadUrl("about:blank");
+            ytWebPlayer.setVisibility(View.GONE);
+        }
+
         if (exoPlayer != null) {
             exoPlayer.stop();
             exoPlayer.clearMediaItems();
@@ -1518,11 +1895,28 @@ public class MainActivity extends Activity {
     }
 
     private boolean isPlayingNow() {
+        if (usingYtWeb) return ytWebPlaying;
         return exoPlayer != null && exoPlayer.isPlaying();
     }
 
     private void togglePlay() {
-        if (!ready || exoPlayer == null) return;
+        if (!ready) return;
+        if (usingYtWeb) {
+            if (ytWebPlaying) {
+                evalYtJs("var v=document.querySelector('video');if(v)v.pause();");
+                ytWebPlaying = false;
+                savePosition();
+                syncPlayState(false, true);
+                PlaybackService.stop(this);
+            } else {
+                evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
+                ytWebPlaying = true;
+                applyPlaybackSpeed();
+                syncPlayState(true, true);
+            }
+            return;
+        }
+        if (exoPlayer == null) return;
         if (exoPlayer.isPlaying()) {
             exoPlayer.pause();
             savePosition();
@@ -1536,12 +1930,26 @@ public class MainActivity extends Activity {
     }
 
     private int position() {
+        if (usingYtWeb) return Math.max(0, ytWebPosMs);
         if (exoPlayer == null) return resumeAt;
         return (int) Math.max(0, exoPlayer.getCurrentPosition());
     }
 
     private void seek(int ms) {
-        if (!ready || exoPlayer == null) return;
+        if (!ready) return;
+        if (usingYtWeb) {
+            int dur = ytWebDurMs;
+            ms = Math.max(0, dur > 0 ? Math.min(ms, dur) : ms);
+            resumeAt = ms;
+            ytWebPosMs = ms;
+            float sec = ms / 1000f;
+            evalYtJs("var v=document.querySelector('video');if(v)v.currentTime=" + sec + ";");
+            seekBar.setProgress(ms);
+            timeNow.setText(time(ms));
+            store.savePosition(currentId, ms, Math.max(0, dur));
+            return;
+        }
+        if (exoPlayer == null) return;
         long duration = exoPlayer.getDuration();
         ms = Math.max(0, duration > 0 ? Math.min(ms, (int) duration) : ms);
         resumeAt = ms;
@@ -1552,7 +1960,14 @@ public class MainActivity extends Activity {
     }
 
     private void savePosition() {
-        if (currentId == null || !ready || exoPlayer == null) return;
+        if (currentId == null || !ready) return;
+        if (usingYtWeb) {
+            resumeAt = Math.max(0, ytWebPosMs);
+            store.savePosition(currentId, resumeAt, Math.max(0, ytWebDurMs));
+            lastSave = System.currentTimeMillis();
+            return;
+        }
+        if (exoPlayer == null) return;
         resumeAt = position();
         store.savePosition(currentId, resumeAt, (int) Math.max(0, exoPlayer.getDuration()));
         lastSave = System.currentTimeMillis();
@@ -1567,6 +1982,10 @@ public class MainActivity extends Activity {
                 boolean busy = Downloader.anyRunning();
                 if (homeWasBusy && !busy) refreshLibrary();
                 homeWasBusy = busy;
+            } else if (usingYtWeb) {
+                pollYtWebState();
+                playing = ready && ytWebPlaying;
+                showJob();
             } else {
                 playing = ready && isPlayingNow();
                 if (ready && !dragging) {
@@ -1600,7 +2019,12 @@ public class MainActivity extends Activity {
         final int at = position();
         final boolean wasPlaying = isPlayingNow();
         if (wasPlaying) {
-            exoPlayer.pause();
+            if (usingYtWeb) {
+                evalYtJs("var v=document.querySelector('video');if(v)v.pause();");
+                ytWebPlaying = false;
+            } else if (exoPlayer != null) {
+                exoPlayer.pause();
+            }
             syncPlayState(false, false);
         }
 
@@ -1645,10 +2069,17 @@ public class MainActivity extends Activity {
         dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
             @Override
             public void onDismiss(DialogInterface d) {
-                if (wasPlaying && ready && id.equals(currentId) && exoPlayer != null) {
-                    exoPlayer.play();
-                    applyPlaybackSpeed();
-                    syncPlayState(true, true);
+                if (wasPlaying && ready && id.equals(currentId)) {
+                    if (usingYtWeb) {
+                        evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
+                        ytWebPlaying = true;
+                        applyPlaybackSpeed();
+                        syncPlayState(true, true);
+                    } else if (exoPlayer != null) {
+                        exoPlayer.play();
+                        applyPlaybackSpeed();
+                        syncPlayState(true, true);
+                    }
                 }
             }
         });
@@ -1670,11 +2101,18 @@ public class MainActivity extends Activity {
             line.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    if (!ready || exoPlayer == null) return;
+                    if (!ready) return;
                     seek(mark.at);
-                    exoPlayer.play();
-                    applyPlaybackSpeed();
-                    syncPlayState(true, true);
+                    if (usingYtWeb) {
+                        evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
+                        ytWebPlaying = true;
+                        applyPlaybackSpeed();
+                        syncPlayState(true, true);
+                    } else if (exoPlayer != null) {
+                        exoPlayer.play();
+                        applyPlaybackSpeed();
+                        syncPlayState(true, true);
+                    }
                 }
             });
             TextView at = label(this, time(mark.at), 13, MARK);
@@ -1849,10 +2287,10 @@ public class MainActivity extends Activity {
         }.start();
     }
 
-    // ---------------------------------------------------------------- tải về
+    // ---------------------------------------------------------------- tải về (Facebook)
 
     private void download() {
-        if (currentId == null) return;
+        if (currentId == null || usingYtWeb) return;
         if (Build.VERSION.SDK_INT < 29 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                 != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
@@ -1871,6 +2309,14 @@ public class MainActivity extends Activity {
 
     private void showJob() {
         if (currentId == null) return;
+        if (usingYtWeb) {
+            downloadButton.setEnabled(false);
+            downloadButton.setAlpha(0.55f);
+            downloadButton.setText("Phát trực tiếp YT");
+            progressBar.setVisibility(View.GONE);
+            statusLabel.setVisibility(View.GONE);
+            return;
+        }
         Downloader.Job job = Downloader.jobs.get(currentId);
         boolean running = job != null && job.running;
         downloadButton.setEnabled(!running && !playingLocal);
