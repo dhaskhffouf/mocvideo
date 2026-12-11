@@ -1193,7 +1193,7 @@ public class MainActivity extends Activity {
         if (httpDataSourceFactory == null) return;
         Map<String, String> headers = new HashMap<String, String>();
         if (isYoutube) {
-            httpDataSourceFactory.setUserAgent(YtExtractor.MOBILE_UA);
+            httpDataSourceFactory.setUserAgent(YtExtractor.getActiveUserAgent());
             headers.put("Origin", "https://m.youtube.com");
             headers.put("Referer", "https://m.youtube.com/");
             String cookies = YtExtractor.getCookiesFor("https://m.youtube.com/");
