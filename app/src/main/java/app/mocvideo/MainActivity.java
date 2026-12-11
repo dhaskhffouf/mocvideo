@@ -90,14 +90,14 @@ public class MainActivity extends Activity {
     private TextView openButton, libraryHeader;
 
     // Màn xem
-    private LinearLayout playerScreen, topBar, controls, marksBox, centerOverlay;
+    private LinearLayout playerScreen, topBar, controls, marksBox, centerOverlay, relatedBox;
     private ScrollView detailScroll;
     private FrameLayout stage;
     private SurfaceView videoSurface;
     private SeekBar seekBar;
     private ProgressBar progressBar;
     private ImageView playButton, centerPlayButton;
-    private TextView titleLabel, sourceLabel, statusLabel, marksHeader, downloadButton, timeNow, timeTotal, hudLabel;
+    private TextView titleLabel, sourceLabel, statusLabel, marksHeader, relatedHeader, downloadButton, timeNow, timeTotal, hudLabel;
     private TextView qualityButton, speedButton, fitModeButton;
 
     // Cử chỉ & Tai nghe Bluetooth
@@ -140,8 +140,6 @@ public class MainActivity extends Activity {
         if (!Downloader.anyRunning()) Downloader.delete(new File(getFilesDir(), "tmp"));
         showLastCrash();
         if (state == null) handleShare(getIntent());
-        // Mở app bình thường thì tự xem có bản mới không (không chen ngang khi mở từ nút Chia sẻ)
-        if (state == null && !Intent.ACTION_SEND.equals(getIntent().getAction())) Updater.check(this, false);
     }
 
     @Override
@@ -283,20 +281,9 @@ public class MainActivity extends Activity {
         LinearLayout screen = column(this);
         screen.setPadding(dp(14), dp(14), dp(14), 0);
 
-        LinearLayout header = row(this);
         TextView name = label(this, "Mốc Video", 22, TEXT);
         name.setTypeface(Typeface.DEFAULT_BOLD);
-        header.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView update = pill(this, "v" + Updater.installedName(this) + " · Kiểm tra cập nhật", PANEL,
-                new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        Updater.check(MainActivity.this, true);
-                    }
-                });
-        update.setTextSize(12);
-        header.addView(update, size(this, -2, 34, 8));
-        screen.addView(header);
+        screen.addView(name);
 
         LinearLayout inputRow = row(this);
         linkInput = new EditText(this);
@@ -444,11 +431,18 @@ public class MainActivity extends Activity {
         statusLabel = label(this, "", 12, DIM);
         statusLabel.setPadding(dp(2), dp(2), 0, 0);
         details.addView(statusLabel);
+
         marksHeader = label(this, "", 13, DIM);
         marksHeader.setPadding(dp(2), dp(14), 0, dp(2));
         details.addView(marksHeader);
         marksBox = column(this);
         details.addView(marksBox);
+
+        relatedHeader = label(this, "", 13, DIM);
+        relatedHeader.setPadding(dp(2), dp(18), 0, dp(4));
+        details.addView(relatedHeader);
+        relatedBox = column(this);
+        details.addView(relatedBox);
 
         detailScroll.addView(details);
         screen.addView(detailScroll, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -1020,15 +1014,28 @@ public class MainActivity extends Activity {
             sourceLabel.setText("Đang xem file đã tải (nét nhất)");
             Uri uri = item.file.startsWith("content:") ? Uri.parse(item.file) : Uri.fromFile(new File(item.file));
             startExoUri(uri);
+            FbExtractor.Video knownLocal = resolved.get(item.id);
+            if (knownLocal != null) {
+                loadRelatedVideos(knownLocal);
+            } else {
+                FbExtractor.Video stub = new FbExtractor.Video();
+                stub.id = item.id;
+                stub.title = item.title;
+                stub.sourceUrl = item.url;
+                loadRelatedVideos(stub);
+            }
             return;
         }
         FbExtractor.Video known = resolved.get(item.id);
         if (known != null) {
             playStream(known);
+            loadRelatedVideos(known);
             return;
         }
         updateQualityBadge(null);
         sourceLabel.setText("Đang lấy video…");
+        if (relatedBox != null) relatedBox.removeAllViews();
+        if (relatedHeader != null) relatedHeader.setText("");
         final int sequence = sourceSequence;
         new Thread() {
             @Override
@@ -1053,6 +1060,61 @@ public class MainActivity extends Activity {
                             resolved.put(item.id, found);
                             fetchThumbnail(item.id, found.thumbnail);
                             playStream(found);
+                            loadRelatedVideos(found);
+                        }
+                    }
+                });
+            }
+        }.start();
+    }
+
+    private void loadRelatedVideos(final FbExtractor.Video found) {
+        if (relatedBox == null || relatedHeader == null) return;
+        relatedBox.removeAllViews();
+        relatedHeader.setText("Đang tìm các phần tiếp theo…");
+        final int seq = sourceSequence;
+        new Thread() {
+            @Override
+            public void run() {
+                final List<FbExtractor.RelatedItem> list = FbExtractor.findRelatedVideos(found);
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing() || seq != sourceSequence) return;
+                        relatedBox.removeAllViews();
+                        if (list.isEmpty()) {
+                            relatedHeader.setText("Không tìm thấy phần tiếp theo công khai.");
+                            return;
+                        }
+                        relatedHeader.setText("Các phần tiếp theo & liên quan (" + list.size() + ")");
+                        for (final FbExtractor.RelatedItem item : list) {
+                            LinearLayout card = row(MainActivity.this);
+                            card.setBackground(pressable(MainActivity.this, PANEL, 10));
+                            card.setPadding(dp(12), dp(10), dp(12), dp(10));
+                            card.setOnClickListener(new View.OnClickListener() {
+                                @Override
+                                public void onClick(View v) {
+                                    openLink(item.url);
+                                }
+                            });
+                            TextView badge = label(MainActivity.this,
+                                    item.isNextPart ? "Phần tiếp" : "Liên quan",
+                                    11, item.isNextPart ? ACCENT : DIM);
+                            badge.setTypeface(Typeface.DEFAULT_BOLD);
+                            badge.setPadding(0, 0, dp(8), 0);
+                            card.addView(badge);
+
+                            TextView name = label(MainActivity.this, item.title, 13, TEXT);
+                            name.setMaxLines(2);
+                            name.setEllipsize(TextUtils.TruncateAt.END);
+                            card.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+
+                            if (item.durationMs > 0) {
+                                TextView dur = label(MainActivity.this, time((int) item.durationMs), 11, DIM);
+                                dur.setPadding(dp(8), 0, 0, 0);
+                                card.addView(dur);
+                            }
+                            relatedBox.addView(card, spaced(6));
                         }
                     }
                 });

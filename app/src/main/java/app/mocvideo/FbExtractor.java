@@ -4,6 +4,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLDecoder;
+import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -11,6 +12,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -25,7 +27,7 @@ import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
-/** Đọc link video từ dữ liệu nhúng trong trang Facebook (video công khai). */
+/** Đọc link video và tìm các phần tiếp theo từ trang Facebook (video công khai). */
 public final class FbExtractor {
 
     public static final class Stream {
@@ -44,14 +46,35 @@ public final class FbExtractor {
         }
     }
 
+    public static final class RelatedItem {
+        public final String id;
+        public final String url;
+        public final String title;
+        public final String thumbnail;
+        public final long durationMs;
+        public final boolean isNextPart;
+
+        public RelatedItem(String id, String url, String title, String thumbnail, long durationMs, boolean isNextPart) {
+            this.id = id;
+            this.url = url;
+            this.title = title;
+            this.thumbnail = thumbnail;
+            this.durationMs = durationMs;
+            this.isNextPart = isNextPart;
+        }
+    }
+
     public static final class Video {
         public String id;
         public String title;
         public String hdUrl, sdUrl;
         public String thumbnail;
         public long durationMs;
+        public String sourceUrl;
+        public String rawHtml;
         public final List<Stream> videoStreams = new ArrayList<Stream>();
         public final List<Stream> audioStreams = new ArrayList<Stream>();
+        public final List<RelatedItem> initialCandidates = new ArrayList<RelatedItem>();
 
         boolean hasMedia() {
             return hdUrl != null || sdUrl != null || !videoStreams.isEmpty();
@@ -105,7 +128,7 @@ public final class FbExtractor {
         /** Tìm luồng video DASH khớp với nhãn chất lượng (vd: "1080p", "720p"). */
         public Stream videoStreamForLabel(String qualityLabel) {
             List<Stream> ranked = rankedVideoStreams();
-            if (ranked.isEmpty() || bestAudioStream() == null) return null;
+            if (ranked.isEmpty() || bestAudioStream() != null) return null;
             if (qualityLabel != null) {
                 for (Stream s : ranked) {
                     if (s.label().equalsIgnoreCase(qualityLabel)) return s;
@@ -136,7 +159,7 @@ public final class FbExtractor {
     public static boolean isFacebookUrl(String url) {
         try {
             URI u = new URI(url.split("[?#]", 2)[0]);
-            String host = u.getHost() == null ? "" : u.getHost().toLowerCase(java.util.Locale.ROOT);
+            String host = u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.ROOT);
             if (!"https".equalsIgnoreCase(u.getScheme()) && !"http".equalsIgnoreCase(u.getScheme())) return false;
             for (String d : new String[]{"facebook.com", "fb.watch", "fb.com"}) {
                 if (host.equals(d) || host.endsWith("." + d)) return true;
@@ -157,7 +180,7 @@ public final class FbExtractor {
                 if (Character.isLetterOrDigit(before) || before == '-' || before == '.') continue;
             }
             String url = m.group();
-            if (!url.toLowerCase(java.util.Locale.ROOT).startsWith("http")) url = "https://" + url;
+            if (!url.toLowerCase(Locale.ROOT).startsWith("http")) url = "https://" + url;
             if (isFacebookUrl(url)) return url;
         }
         return null;
@@ -189,7 +212,9 @@ public final class FbExtractor {
         if (page.url.matches("(?i)https://[^/]+/login(?:[/.?].*)?")) {
             throw new ExtractException("Facebook đòi đăng nhập. Video này có thể không công khai.");
         }
-        return parse(page.body, wanted, link);
+        Video v = parse(page.body, wanted, link);
+        v.sourceUrl = page.url;
+        return v;
     }
 
     public static Video parse(String html, String wanted, String link) throws ExtractException {
@@ -206,7 +231,7 @@ public final class FbExtractor {
                 if (body.contains("dash_manifest") || body.contains("playable_url")
                         || body.contains("browser_native") || body.contains("progressive_url")
                         || body.contains("base_url") || body.contains("manifest_xml")
-                        || body.contains("_src")) {
+                        || body.contains("_src") || body.contains("savable_description")) {
                     blocks++;
                     try {
                         walk(new JSONTokener(body).nextValue(), null, found, 0);
@@ -246,8 +271,239 @@ public final class FbExtractor {
         }
         video.title = cleanTitle(video.title.replaceAll("\\s+", " ").trim());
         if (video.title.length() > 160) video.title = video.title.substring(0, 160).trim() + "…";
+        video.sourceUrl = link;
+        video.rawHtml = html;
+
+        // Thu thập sẵn các video khác đã walk được ngay trong trang đầu tiên
+        for (Map.Entry<String, Video> e : found.entrySet()) {
+            Video other = e.getValue();
+            if (other == null || other.id == null || other.id.equals(video.id)) continue;
+            if (other.title != null && other.title.trim().length() >= 3) {
+                String t = cleanTitle(other.title.replaceAll("\\s+", " ").trim());
+                video.initialCandidates.add(new RelatedItem(
+                        other.id,
+                        "https://www.facebook.com/watch/?v=" + other.id,
+                        t,
+                        other.thumbnail,
+                        other.durationMs,
+                        false
+                ));
+            }
+        }
         return video;
     }
+
+    // ==================== TÌM PHẦN TIẾP THEO / VIDEO LIÊN QUAN (3 TẦNG DỰ PHÒNG) ====================
+
+    /** Chạy thác đổ 3 tầng để tìm các phần tiếp theo (ưu tiên) và video tương tự. */
+    public static List<RelatedItem> findRelatedVideos(Video current) {
+        List<RelatedItem> results = new ArrayList<RelatedItem>();
+        if (current == null) return results;
+
+        Set<String> seenIds = new HashSet<String>();
+        if (current.id != null) seenIds.add(current.id);
+
+        String baseTitle = extractBaseSeriesTitle(current.title);
+        int currentPart = extractPartNumber(current.title);
+
+        // TẦNG 1A: Lấy từ các object Video đã bóc sẵn trong walk() của trang gốc
+        for (RelatedItem cand : current.initialCandidates) {
+            if (cand.id == null || seenIds.contains(cand.id)) continue;
+            seenIds.add(cand.id);
+            boolean isNext = isLikelyNextPart(baseTitle, currentPart, cand.title);
+            results.add(new RelatedItem(cand.id, cand.url, cand.title, cand.thumbnail, cand.durationMs, isNext));
+        }
+
+        // TẦNG 1B: Quét thêm JSON thô trong HTML của trang video gốc
+        String html = current.rawHtml;
+        if ((html == null || html.isEmpty()) && current.sourceUrl != null) {
+            try {
+                html = Http.getPage(pageUrlFor(current.sourceUrl)).body;
+            } catch (Exception ignored) {
+            }
+        }
+        if (html != null) {
+            parseCandidatesFromHtml(html, baseTitle, currentPart, seenIds, results);
+        }
+
+        // TẦNG 2: Quét tab /videos của chính Fanpage/kênh đăng tải nếu chưa đủ 4 phần tiếp theo
+        if (countNextParts(results) < 4 && html != null) {
+            String channelVideosUrl = extractChannelVideosUrl(html, current.sourceUrl);
+            if (channelVideosUrl != null) {
+                try {
+                    Http.Page channelPage = Http.getPage(channelVideosUrl);
+                    parseCandidatesFromHtml(channelPage.body, baseTitle, currentPart, seenIds, results);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        // TẦNG 3: Tìm kiếm công khai trên Facebook Watch theo tên gốc (dự phòng cuối)
+        if (countNextParts(results) < 3 && baseTitle.length() >= 4) {
+            try {
+                String query = URLEncoder.encode(baseTitle, "UTF-8");
+                String searchUrl = "https://www.facebook.com/watch/search/?q=" + query;
+                Http.Page searchPage = Http.getPage(searchUrl);
+                parseCandidatesFromHtml(searchPage.body, baseTitle, currentPart, seenIds, results);
+            } catch (Exception ignored) {
+            }
+        }
+
+        // Sắp xếp: Đẩy toàn bộ "Phần tiếp theo" lên đầu, sắp xếp theo số tập tăng dần nếu có
+        List<RelatedItem> nextParts = new ArrayList<RelatedItem>();
+        List<RelatedItem> others = new ArrayList<RelatedItem>();
+        for (RelatedItem item : results) {
+            if (item.isNextPart) nextParts.add(item);
+            else others.add(item);
+        }
+        Collections.sort(nextParts, new Comparator<RelatedItem>() {
+            @Override
+            public int compare(RelatedItem a, RelatedItem b) {
+                int pa = extractPartNumber(a.title);
+                int pb = extractPartNumber(b.title);
+                if (pa > 0 && pb > 0 && pa != pb) return Integer.compare(pa, pb);
+                return 0;
+            }
+        });
+
+        List<RelatedItem> finalList = new ArrayList<RelatedItem>(nextParts);
+        finalList.addAll(others);
+        return finalList.size() > 15 ? finalList.subList(0, 15) : finalList;
+    }
+
+    private static int countNextParts(List<RelatedItem> list) {
+        int c = 0;
+        for (RelatedItem item : list) {
+            if (item.isNextPart) c++;
+        }
+        return c;
+    }
+
+    private static void parseCandidatesFromHtml(String html, String baseTitle, int currentPart,
+                                                Set<String> seenIds, List<RelatedItem> out) {
+        if (html == null) return;
+        Map<String, Video> found = new LinkedHashMap<String, Video>();
+        int at = 0;
+        while ((at = html.indexOf("<script", at)) >= 0) {
+            int open = html.indexOf('>', at);
+            if (open < 0) break;
+            int close = html.indexOf("</script>", open);
+            if (close < 0) break;
+            if (html.substring(at, open).contains("application/json")) {
+                String body = html.substring(open + 1, close);
+                if (body.contains("savable_description") || body.contains("playable_duration_in_ms")
+                        || body.contains("video_id") || body.contains("\"__typename\":\"Video\"")) {
+                    try {
+                        walk(new JSONTokener(body).nextValue(), null, found, 0);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            at = close;
+        }
+        for (Map.Entry<String, Video> e : found.entrySet()) {
+            Video v = e.getValue();
+            if (v == null || v.id == null || seenIds.contains(v.id)) continue;
+            if (v.title == null || v.title.trim().length() < 3) continue;
+            String title = cleanTitle(v.title.replaceAll("\\s+", " ").trim());
+            if (title.startsWith("http")) continue;
+            seenIds.add(v.id);
+            boolean isNext = isLikelyNextPart(baseTitle, currentPart, title);
+            out.add(new RelatedItem(
+                    v.id,
+                    "https://www.facebook.com/watch/?v=" + v.id,
+                    title,
+                    v.thumbnail,
+                    v.durationMs,
+                    isNext
+            ));
+        }
+
+        // Bắt thêm bằng regex cho các khối JSON rút gọn không có __typename:Video
+        Pattern p = Pattern.compile(
+                "\"(?:video_id|id)\"\\s*:\\s*\"(\\d{10,20})\"[^{}]{0,600}?\"(?:name|title|text)\"\\s*:\\s*\"([^\"]{4,200})\"");
+        Matcher m = p.matcher(html);
+        while (m.find()) {
+            String vid = m.group(1);
+            if (seenIds.contains(vid)) continue;
+            String rawTitle = unescapeJson(m.group(2));
+            String title = cleanTitle(rawTitle.replaceAll("\\s+", " ").trim());
+            if (title.length() < 4 || title.startsWith("http") || title.equals("Facebook") || title.equals("Watch")) {
+                continue;
+            }
+            seenIds.add(vid);
+            boolean isNext = isLikelyNextPart(baseTitle, currentPart, title);
+            out.add(new RelatedItem(
+                    vid,
+                    "https://www.facebook.com/watch/?v=" + vid,
+                    title,
+                    null,
+                    0,
+                    isNext
+            ));
+        }
+    }
+
+    private static String extractChannelVideosUrl(String html, String sourceUrl) {
+        if (sourceUrl != null) {
+            Matcher u = Pattern.compile("https://(?:www\\.)?facebook\\.com/([a-zA-Z0-9._-]+)/videos/\\d+").matcher(sourceUrl);
+            if (u.find() && !"watch".equalsIgnoreCase(u.group(1)) && !"reel".equalsIgnoreCase(u.group(1))) {
+                return "https://www.facebook.com/" + u.group(1) + "/videos";
+            }
+        }
+        Matcher m = Pattern.compile(
+                "\"url\"\\s*:\\s*\"(https:\\\\/\\\\/www\\.facebook\\.com\\\\/[a-zA-Z0-9._-]+\\\\/videos)\"").matcher(html);
+        if (m.find()) {
+            return m.group(1).replace("\\/", "/");
+        }
+        return null;
+    }
+
+    /** Cắt bỏ Tập 1, Phần 1, Full HD, hashtag... để lấy tên phim/chủ đề gốc. */
+    static String extractBaseSeriesTitle(String title) {
+        if (title == null) return "";
+        String s = cleanTitle(title);
+        s = s.replaceAll("#\\S+", " ");
+        s = s.replaceAll("(?i)\\b(tập|tap|phần|phan|part|ep|episode|p)\\s*\\d+.*", " ");
+        s = s.replaceAll("(?i)\\b(full|trọn bộ|thuyết minh|vietsub|lồng tiếng|hd|1080p|720p)\\b.*", " ");
+        s = s.replaceAll("[\\[\\]()【】|_-]+", " ").replaceAll("\\s+", " ").trim();
+        return s.length() > 45 ? s.substring(0, 45).trim() : s;
+    }
+
+    static int extractPartNumber(String title) {
+        if (title == null) return -1;
+        Matcher m = Pattern.compile("(?i)\\b(?:tập|tap|phần|phan|part|ep|p)\\s*(\\d+)").matcher(title);
+        if (m.find()) {
+            try {
+                return Integer.parseInt(m.group(1));
+            } catch (Exception ignored) {
+            }
+        }
+        return -1;
+    }
+
+    static boolean isLikelyNextPart(String baseTitle, int currentPart, String candidateTitle) {
+        String candLower = candidateTitle.toLowerCase(Locale.ROOT);
+        String baseLower = baseTitle.toLowerCase(Locale.ROOT);
+        boolean titleMatches = baseLower.length() >= 4 && candLower.contains(baseLower);
+        int candPart = extractPartNumber(candidateTitle);
+        boolean hasPartKeyword = candPart > 0 || candLower.contains("tập ") || candLower.contains("phần ")
+                || candLower.contains("full") || candLower.contains("cuối");
+
+        if (titleMatches && (candPart > currentPart || hasPartKeyword)) return true;
+        if (currentPart > 0 && candPart == currentPart + 1 && titleMatches) return true;
+        return titleMatches;
+    }
+
+    private static String unescapeJson(String s) {
+        try {
+            return new JSONTokener("\"" + s + "\"").nextValue().toString();
+        } catch (Exception e) {
+            return s.replace("\\n", " ").replace("\\\"", "\"").replace("\\/", "/");
+        }
+    }
+
+    // ==================== WALK & PARSE MEDIA ====================
 
     private static void walk(Object node, String videoId, Map<String, Video> found, int depth) {
         if (depth > 80) return;
