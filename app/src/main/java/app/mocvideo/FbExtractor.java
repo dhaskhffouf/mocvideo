@@ -5,10 +5,14 @@ import java.io.IOException;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -33,6 +37,11 @@ public final class FbExtractor {
         public int shortSide() {
             return width > 0 && height > 0 ? Math.min(width, height) : height;
         }
+
+        public String label() {
+            int s = shortSide();
+            return s > 0 ? s + "p" : "HD";
+        }
     }
 
     public static final class Video {
@@ -46,6 +55,70 @@ public final class FbExtractor {
 
         boolean hasMedia() {
             return hdUrl != null || sdUrl != null || !videoStreams.isEmpty();
+        }
+
+        /** Sắp xếp các luồng video từ nét nhất xuống thấp nhất, loại bỏ trùng độ phân giải. */
+        public List<Stream> rankedVideoStreams() {
+            List<Stream> sorted = new ArrayList<Stream>(videoStreams);
+            Collections.sort(sorted, new Comparator<Stream>() {
+                @Override
+                public int compare(Stream a, Stream b) {
+                    int diff = Integer.compare(b.shortSide(), a.shortSide());
+                    return diff != 0 ? diff : Integer.compare(b.bandwidth, a.bandwidth);
+                }
+            });
+            List<Stream> unique = new ArrayList<Stream>();
+            Set<Integer> seenHeights = new HashSet<Integer>();
+            for (Stream s : sorted) {
+                int label = s.shortSide();
+                if (label > 0 && seenHeights.add(label)) {
+                    unique.add(s);
+                }
+            }
+            return unique;
+        }
+
+        /** Chọn luồng âm thanh có băng thông cao nhất. */
+        public Stream bestAudioStream() {
+            Stream best = null;
+            for (Stream a : audioStreams) {
+                if (best == null || a.bandwidth > best.bandwidth) best = a;
+            }
+            return best;
+        }
+
+        /** Danh sách chất lượng hiển thị trên menu chọn (ưu tiên luồng DASH nét nhất). */
+        public List<String> availableQualities() {
+            List<String> list = new ArrayList<String>();
+            List<Stream> ranked = rankedVideoStreams();
+            if (!ranked.isEmpty() && bestAudioStream() != null) {
+                for (Stream s : ranked) {
+                    list.add(s.label());
+                }
+            } else {
+                if (hdUrl != null) list.add("HD");
+                if (sdUrl != null) list.add("SD");
+            }
+            return list;
+        }
+
+        /** Tìm luồng video DASH khớp với nhãn chất lượng (vd: "1080p", "720p"). */
+        public Stream videoStreamForLabel(String qualityLabel) {
+            List<Stream> ranked = rankedVideoStreams();
+            if (ranked.isEmpty() || bestAudioStream() == null) return null;
+            if (qualityLabel != null) {
+                for (Stream s : ranked) {
+                    if (s.label().equalsIgnoreCase(qualityLabel)) return s;
+                }
+            }
+            return ranked.get(0);
+        }
+
+        /** Lấy link dự phòng (progressive) nếu không có luồng DASH. */
+        public String urlForQuality(String quality) {
+            if ("SD".equals(quality) && sdUrl != null) return sdUrl;
+            if ("HD".equals(quality) && hdUrl != null) return hdUrl;
+            return hdUrl != null ? hdUrl : sdUrl;
         }
     }
 
@@ -79,7 +152,6 @@ public final class FbExtractor {
         if (text == null) return null;
         Matcher m = LINK.matcher(text);
         while (m.find()) {
-            // bỏ qua kiểu "notfacebook.com/..."
             if (m.start() > 0) {
                 char before = text.charAt(m.start() - 1);
                 if (Character.isLetterOrDigit(before) || before == '-' || before == '.') continue;
@@ -110,7 +182,7 @@ public final class FbExtractor {
     public static Video extract(String link) throws IOException {
         Http.Page page = Http.getPage(pageUrlFor(link));
         String wanted = videoIdFromUrl(link);
-        if (wanted == null) {                     // link rút gọn / link chia sẻ
+        if (wanted == null) {
             wanted = videoIdFromUrl(page.url);
             if (REEL.matcher(page.url).find()) page = Http.getPage(pageUrlFor(page.url));
         }
@@ -139,7 +211,6 @@ public final class FbExtractor {
                     try {
                         walk(new JSONTokener(body).nextValue(), null, found, 0);
                     } catch (Exception ignored) {
-                        // khối hỏng thì bỏ qua, xét khối khác
                     }
                 }
             }
@@ -295,7 +366,6 @@ public final class FbExtractor {
                         number(r.getAttribute("bandwidth")));
             }
         } catch (Exception ignored) {
-            // manifest lạ: vẫn còn bản HD/SD
         }
     }
 

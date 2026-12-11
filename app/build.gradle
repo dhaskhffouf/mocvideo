@@ -18,8 +18,8 @@ android {
         minSdk 26
         targetSdk 34
         // Mỗi lần phát hành bản mới thì tăng hai số này
-        versionCode 3
-        versionName '1.2'
+        versionCode 6
+        versionName '1.5'
     }
 
     signingConfigs {
@@ -53,10 +53,22 @@ android {
         targetCompatibility JavaVersion.VERSION_11
         encoding 'UTF-8'
     }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+        resources {
+            excludes += '/META-INF/{AL2.0,LGPL2.1}'
+        }
+    }
 }
 
 dependencies {
-    // App không dùng thư viện ngoài. Hai dòng này chỉ dành cho unit test.
+    implementation 'androidx.media3:media3-exoplayer:1.5.1'
+    implementation 'androidx.media3:media3-datasource:1.5.1'
+
+    // Hai dòng này chỉ dành cho unit test.
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
 }

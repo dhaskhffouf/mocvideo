@@ -10,13 +10,17 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.media.MediaPlayer;
+import android.media.AudioManager;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -27,8 +31,10 @@ import android.text.TextUtils;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.KeyEvent;
-import android.view.SurfaceHolder;
+import android.view.MotionEvent;
+import android.view.SurfaceView;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -41,7 +47,20 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
-import android.widget.VideoView;
+
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.PlaybackParameters;
+import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
+import androidx.media3.datasource.DefaultDataSource;
+import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.exoplayer.DefaultLoadControl;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.source.MediaSource;
+import androidx.media3.exoplayer.source.MergingMediaSource;
+import androidx.media3.exoplayer.source.ProgressiveMediaSource;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -54,10 +73,16 @@ import java.util.Map;
 
 /** Hai màn hình: Trang chủ (chọn video) và màn xem. */
 public class MainActivity extends Activity {
+    private static final String STREAM_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
+    private static final String PREFS_NAME = "mocvideo_prefs";
+    private static final String KEY_PLAYBACK_SPEED = "playback_speed";
+
     private final Handler handler = new Handler();
     private final Map<String, FbExtractor.Video> resolved = new HashMap<String, FbExtractor.Video>();
     private final Map<String, TextView> jobLabels = new HashMap<String, TextView>();
     private Store store;
+    private SharedPreferences prefs;
 
     // Trang chủ
     private LinearLayout homeScreen, libraryBox;
@@ -65,18 +90,34 @@ public class MainActivity extends Activity {
     private TextView openButton, libraryHeader;
 
     // Màn xem
-    private LinearLayout playerScreen, topBar, controls, marksBox;
+    private LinearLayout playerScreen, topBar, controls, marksBox, centerOverlay;
     private ScrollView detailScroll;
     private FrameLayout stage;
-    private VideoView video;
+    private SurfaceView videoSurface;
     private SeekBar seekBar;
     private ProgressBar progressBar;
-    private ImageView playButton;
-    private TextView titleLabel, sourceLabel, statusLabel, marksHeader, downloadButton, timeNow, timeTotal;
+    private ImageView playButton, centerPlayButton;
+    private TextView titleLabel, sourceLabel, statusLabel, marksHeader, downloadButton, timeNow, timeTotal, hudLabel;
+    private TextView qualityButton, speedButton, fitModeButton;
+
+    // Cử chỉ & Tai nghe Bluetooth
+    private AudioManager audioManager;
+    private MediaSession mediaSession;
+    private float touchStartX, touchStartY, startBrightness;
+    private int startVolume, touchSlop;
+    private boolean isSwiping;
+
+    // Chất lượng & Tốc độ phát & Tràn viền
+    private String selectedQuality; // null = tự động chọn nét nhất (1080p/HD)
+    private float playbackSpeed = 1.0f;
+    private boolean cropToFill = true; // true = Tràn viền (full màn), false = Vừa khung
+    private static final float[] SPEEDS = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
+    private static final String[] SPEED_LABELS = {"0.5x", "0.75x", "1x", "1.25x", "1.5x", "2x"};
 
     private String currentId;      // null = đang ở Trang chủ
-    private MediaPlayer player;
-    private boolean ready, pendingSeek, autoPlay, playingLocal, fullscreen, dragging;
+    private ExoPlayer exoPlayer;
+    private DefaultDataSource.Factory dataSourceFactory;
+    private boolean ready, autoPlay, playingLocal, fullscreen, dragging;
     private boolean jobWasRunning, homeWasBusy, showingPause;
     private int resumeAt, videoWidth, videoHeight;
     private long lastSave;
@@ -89,7 +130,13 @@ public class MainActivity extends Activity {
         super.onCreate(state);
         installCrashLog();
         store = Store.get(this);
+        prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        playbackSpeed = prefs.getFloat(KEY_PLAYBACK_SPEED, 1.0f);
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
+        initExoPlayer();
         buildUi();
+        setupMediaSession();
         if (!Downloader.anyRunning()) Downloader.delete(new File(getFilesDir(), "tmp"));
         showLastCrash();
         if (state == null) handleShare(getIntent());
@@ -111,7 +158,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (currentId == null) refreshLibrary();
+        if (currentId == null) {
+            refreshLibrary();
+        } else if (mediaSession != null) {
+            mediaSession.setActive(true);
+        }
         handler.removeCallbacks(tick);
         handler.post(tick);
     }
@@ -119,9 +170,27 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         savePosition();
-        if (ready) video.pause();
+        if (exoPlayer != null && exoPlayer.isPlaying()) {
+            exoPlayer.pause();
+            syncPlayState(false, false);
+        }
         handler.removeCallbacks(tick);
         super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        handler.removeCallbacks(hideControlsRunnable);
+        if (mediaSession != null) {
+            mediaSession.setActive(false);
+            mediaSession.release();
+            mediaSession = null;
+        }
+        if (exoPlayer != null) {
+            exoPlayer.release();
+            exoPlayer = null;
+        }
+        super.onDestroy();
     }
 
     @Override
@@ -134,7 +203,64 @@ public class MainActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus && fullscreen) applySystemBars();   // sau khi đóng hộp thoại
+        if (hasFocus && fullscreen) applySystemBars();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (currentId != null) {
+            applySystemBars();
+            sizeStage();
+        }
+    }
+
+    // ---------------------------------------------------------------- tai nghe Bluetooth (MediaSession)
+
+    private void setupMediaSession() {
+        mediaSession = new MediaSession(this, "MocVideoSession");
+        mediaSession.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
+        mediaSession.setCallback(new MediaSession.Callback() {
+            @Override
+            public boolean onMediaButtonEvent(Intent mediaButtonIntent) {
+                KeyEvent ke = mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                if (ke != null && ke.getAction() == KeyEvent.ACTION_DOWN) {
+                    int code = ke.getKeyCode();
+                    if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || code == KeyEvent.KEYCODE_HEADSETHOOK) {
+                        togglePlay();
+                        return true;
+                    } else if (code == KeyEvent.KEYCODE_MEDIA_PLAY) {
+                        if (ready && !isPlayingNow()) togglePlay();
+                        return true;
+                    } else if (code == KeyEvent.KEYCODE_MEDIA_PAUSE) {
+                        if (ready && isPlayingNow()) togglePlay();
+                        return true;
+                    }
+                }
+                return super.onMediaButtonEvent(mediaButtonIntent);
+            }
+
+            @Override
+            public void onPlay() {
+                if (ready && !isPlayingNow()) togglePlay();
+            }
+
+            @Override
+            public void onPause() {
+                if (ready && isPlayingNow()) togglePlay();
+            }
+        });
+    }
+
+    private void updateMediaSessionState(boolean isPlaying) {
+        if (mediaSession == null) return;
+        int state = isPlaying ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
+        long pos = ready ? position() : 0;
+        PlaybackState pb = new PlaybackState.Builder()
+                .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE)
+                .setState(state, pos, playbackSpeed)
+                .build();
+        mediaSession.setPlaybackState(pb);
     }
 
     // ---------------------------------------------------------------- dựng giao diện
@@ -142,7 +268,7 @@ public class MainActivity extends Activity {
     private void buildUi() {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(BG);
-        root.setFocusableInTouchMode(true);   // để bàn phím không tự bật khi mở app
+        root.setFocusableInTouchMode(true);
         homeScreen = buildHome();
         playerScreen = buildPlayer();
         playerScreen.setVisibility(View.GONE);
@@ -231,17 +357,54 @@ public class MainActivity extends Activity {
 
         stage = new FrameLayout(this);
         stage.setBackgroundColor(Color.BLACK);
-        video = new VideoView(this);
-        stage.addView(video, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
-        stage.setOnClickListener(new View.OnClickListener() {
+        videoSurface = new SurfaceView(this);
+        stage.addView(videoSurface, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        if (exoPlayer != null) {
+            exoPlayer.setVideoSurfaceView(videoSurface);
+        }
+
+        // Nhãn thông báo Độ sáng / Âm lượng / Quay ngang khi vuốt
+        hudLabel = label(this, "", 14, Color.WHITE);
+        hudLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        hudLabel.setBackground(round(this, 0xaa000000, 16));
+        hudLabel.setPadding(dp(14), dp(8), dp(14), dp(8));
+        hudLabel.setVisibility(View.GONE);
+        FrameLayout.LayoutParams hudParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        hudParams.topMargin = dp(16);
+        stage.addView(hudLabel, hudParams);
+
+        // Cụm nút giữa màn hình: trải đều ra gần 2 mép cho cả màn dọc lẫn ngang
+        centerOverlay = row(this);
+        centerOverlay.setGravity(Gravity.CENTER_VERTICAL);
+        centerOverlay.setVisibility(View.GONE);
+
+        centerOverlay.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+
+        TextView back10Btn = stageJumpButton("-10s", -10000);
+        centerOverlay.addView(back10Btn, new LinearLayout.LayoutParams(dp(56), dp(46)));
+
+        centerOverlay.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1.4f));
+
+        centerPlayButton = icon(this, R.drawable.ic_play, 0x88000000, "Phát hoặc tạm dừng", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (!fullscreen) togglePlay();
-                else controls.setVisibility(controls.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+                togglePlay();
             }
         });
+        centerPlayButton.setBackground(pressable(this, 0x88000000, 32));
+        centerOverlay.addView(centerPlayButton, new LinearLayout.LayoutParams(dp(64), dp(64)));
+
+        centerOverlay.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1.4f));
+
+        TextView forward10Btn = stageJumpButton("+10s", 10000);
+        centerOverlay.addView(forward10Btn, new LinearLayout.LayoutParams(dp(56), dp(46)));
+
+        centerOverlay.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+
+        stage.addView(centerOverlay, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+
+        setupStageTouch();
         screen.addView(stage, new LinearLayout.LayoutParams(-1, dp(220)));
-        setUpPlayer();
 
         controls = buildControls();
         screen.addView(controls);
@@ -279,6 +442,155 @@ public class MainActivity extends Activity {
         return screen;
     }
 
+    private TextView stageJumpButton(String text, final int delta) {
+        TextView btn = pill(this, text, 0x88000000, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (ready && exoPlayer != null) {
+                    boolean shouldKeepPlaying = exoPlayer.getPlayWhenReady();
+                    seek(position() + delta);
+                    showControlsTemporarily(shouldKeepPlaying);
+                }
+            }
+        });
+        btn.setBackground(pressable(this, 0x88000000, 23));
+        btn.setTextColor(Color.WHITE);
+        btn.setPadding(0, 0, 0, 0);
+        return btn;
+    }
+
+    /** Xử lý chạm và vuốt: trái = độ sáng, giữa = phóng ngang/thu nhỏ, phải = âm lượng. */
+    private void setupStageTouch() {
+        stage.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                int width = v.getWidth();
+                int height = v.getHeight();
+                if (width <= 0 || height <= 0) return false;
+
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        touchStartX = event.getX();
+                        touchStartY = event.getY();
+                        isSwiping = false;
+                        startVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+                        WindowManager.LayoutParams lp = getWindow().getAttributes();
+                        startBrightness = lp.screenBrightness < 0 ? 0.5f : lp.screenBrightness;
+                        return true;
+
+                    case MotionEvent.ACTION_MOVE:
+                        float dx = event.getX() - touchStartX;
+                        float dy = touchStartY - event.getY();
+                        if (!isSwiping && Math.abs(dy) > touchSlop && Math.abs(dy) > Math.abs(dx)) {
+                            isSwiping = true;
+                        }
+                        if (isSwiping) {
+                            float leftZone = width * 0.3f;
+                            float rightZone = width * 0.7f;
+                            if (touchStartX >= leftZone && touchStartX <= rightZone) {
+                                // Vùng giữa: Vuốt lên = quay ngang, vuốt xuống = thu nhỏ
+                                if (dy > dp(30) && !fullscreen) {
+                                    hudLabel.setText("Phóng to toàn màn hình");
+                                    hudLabel.setVisibility(View.VISIBLE);
+                                } else if (dy < -dp(30) && fullscreen) {
+                                    hudLabel.setText("Thu nhỏ màn hình");
+                                    hudLabel.setVisibility(View.VISIBLE);
+                                } else {
+                                    hudLabel.setVisibility(View.GONE);
+                                }
+                            } else if (touchStartX < leftZone) {
+                                // Mé trái: Độ sáng
+                                float percent = dy / (height * 0.75f);
+                                float newBright = Math.max(0.01f, Math.min(1.0f, startBrightness + percent));
+                                WindowManager.LayoutParams params = getWindow().getAttributes();
+                                params.screenBrightness = newBright;
+                                getWindow().setAttributes(params);
+                                hudLabel.setText("Độ sáng: " + Math.round(newBright * 100) + "%");
+                                hudLabel.setVisibility(View.VISIBLE);
+                            } else {
+                                // Mé phải: Âm lượng
+                                float percent = dy / (height * 0.75f);
+                                int maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                                int deltaVol = Math.round(percent * maxVol);
+                                int newVol = Math.max(0, Math.min(maxVol, startVolume + deltaVol));
+                                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, newVol, 0);
+                                int volPct = maxVol > 0 ? Math.round(newVol * 100f / maxVol) : 0;
+                                hudLabel.setText("Âm lượng: " + volPct + "%");
+                                hudLabel.setVisibility(View.VISIBLE);
+                            }
+                        }
+                        return true;
+
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        if (isSwiping) {
+                            hudLabel.setVisibility(View.GONE);
+                            float upDy = touchStartY - event.getY();
+                            float leftZone = width * 0.3f;
+                            float rightZone = width * 0.7f;
+                            if (event.getActionMasked() == MotionEvent.ACTION_UP
+                                    && touchStartX >= leftZone && touchStartX <= rightZone) {
+                                if (upDy > dp(30) && !fullscreen) {
+                                    setFullscreen(true);
+                                } else if (upDy < -dp(30) && fullscreen) {
+                                    setFullscreen(false);
+                                }
+                            }
+                        } else if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+                            handleStageTap();
+                        }
+                        isSwiping = false;
+                        return true;
+                }
+                return false;
+            }
+        });
+    }
+
+    /** Chạm màn hình: bật/tắt đồng bộ cụm nút giữa và thanh điều khiển dưới (cả dọc lẫn ngang). */
+    private void handleStageTap() {
+        if (!ready) return;
+        boolean playing = exoPlayer != null && exoPlayer.getPlayWhenReady();
+        boolean isShowing = controls.getVisibility() == View.VISIBLE || centerOverlay.getVisibility() == View.VISIBLE;
+        if (isShowing && playing) {
+            handler.removeCallbacks(hideControlsRunnable);
+            centerOverlay.setVisibility(View.GONE);
+            controls.setVisibility(View.GONE);
+        } else {
+            showControlsTemporarily(playing);
+        }
+    }
+
+    private final Runnable hideControlsRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (ready && exoPlayer != null && exoPlayer.getPlayWhenReady() && !dragging) {
+                centerOverlay.setVisibility(View.GONE);
+                controls.setVisibility(View.GONE);
+            }
+        }
+    };
+
+    private void showControlsTemporarily(boolean isPlaying) {
+        centerPlayButton.setImageResource(isPlaying ? R.drawable.ic_pause : R.drawable.ic_play);
+        centerOverlay.setVisibility(View.VISIBLE);
+        controls.setVisibility(View.VISIBLE);
+        handler.removeCallbacks(hideControlsRunnable);
+        if (isPlaying) {
+            handler.postDelayed(hideControlsRunnable, 2000);
+        }
+    }
+
+    private void syncPlayState(boolean isPlaying, boolean showOverlay) {
+        showingPause = isPlaying;
+        playButton.setImageResource(isPlaying ? R.drawable.ic_pause : R.drawable.ic_play);
+        centerPlayButton.setImageResource(isPlaying ? R.drawable.ic_pause : R.drawable.ic_play);
+        if (showOverlay) {
+            showControlsTemporarily(isPlaying);
+        }
+        updateMediaSessionState(isPlaying);
+    }
+
     private LinearLayout buildControls() {
         LinearLayout box = column(this);
         box.setPadding(dp(10), dp(4), dp(10), dp(6));
@@ -295,12 +607,16 @@ public class MainActivity extends Activity {
             @Override
             public void onStartTrackingTouch(SeekBar bar) {
                 dragging = true;
+                handler.removeCallbacks(hideControlsRunnable);
             }
 
             @Override
             public void onStopTrackingTouch(SeekBar bar) {
                 dragging = false;
                 seek(bar.getProgress());
+                if (ready && exoPlayer != null && exoPlayer.getPlayWhenReady()) {
+                    handler.postDelayed(hideControlsRunnable, 2000);
+                }
             }
         });
         timeTotal = label(this, "0:00", 12, DIM);
@@ -310,40 +626,187 @@ public class MainActivity extends Activity {
         box.addView(seekRow, new LinearLayout.LayoutParams(-1, dp(32)));
 
         LinearLayout buttons = row(this);
-        buttons.addView(jumpButton("-10s", -10000), size(this, -2, 40, 0));
         playButton = icon(this, R.drawable.ic_play, ACCENT, "Phát hoặc tạm dừng", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 togglePlay();
             }
         });
-        buttons.addView(playButton, size(this, 52, 40, 6));
-        buttons.addView(jumpButton("+10s", 10000), size(this, -2, 40, 6));
+        buttons.addView(playButton, size(this, 46, 38, 0));
+
         buttons.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
-        TextView mark = pill(this, "Đánh dấu", PANEL, new View.OnClickListener() {
+
+        // Nút chọn tốc độ phát (hiển thị đúng tốc độ đã lưu)
+        speedButton = pill(this, speedLabelFor(playbackSpeed), PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                askSpeed();
+            }
+        });
+        speedButton.setPadding(dp(8), 0, dp(8), 0);
+        buttons.addView(speedButton, size(this, -2, 38, 4));
+
+        // Nút chọn chất lượng phát
+        qualityButton = pill(this, "HD", PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                askQuality();
+            }
+        });
+        qualityButton.setPadding(dp(8), 0, dp(8), 0);
+        buttons.addView(qualityButton, size(this, -2, 38, 4));
+
+        // Nút đánh dấu
+        TextView mark = pill(this, "Mốc", PANEL, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 askMark();
             }
         });
         mark.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_bookmark, 0, 0, 0);
-        buttons.addView(mark, size(this, -2, 40, 6));
+        mark.setPadding(dp(8), 0, dp(10), 0);
+        buttons.addView(mark, size(this, -2, 38, 4));
+
+        // Nút chuyển chế độ Tràn viền / Vừa khung (chỉ hiện khi Fullscreen)
+        fitModeButton = pill(this, "Tràn", PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                cropToFill = !cropToFill;
+                fitModeButton.setText(cropToFill ? "Tràn" : "Vừa");
+                sizeStage();
+                showControlsTemporarily(exoPlayer != null && exoPlayer.getPlayWhenReady());
+                toast(cropToFill ? "Chế độ: Tràn viền" : "Chế độ: Vừa khung gốc");
+            }
+        });
+        fitModeButton.setPadding(dp(8), 0, dp(8), 0);
+        fitModeButton.setVisibility(View.GONE);
+        buttons.addView(fitModeButton, size(this, -2, 38, 4));
+
+        // Nút toàn màn hình
         buttons.addView(icon(this, R.drawable.ic_expand, PANEL, "Toàn màn hình", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 setFullscreen(!fullscreen);
             }
-        }), size(this, 40, 40, 6));
+        }), size(this, 38, 38, 4));
         box.addView(buttons);
         return box;
     }
 
-    /** Khung video cao vừa đúng tỉ lệ để không thừa viền đen. */
+    // ---------------------------------------------------------------- chất lượng & tốc độ
+
+    private String speedLabelFor(float speed) {
+        for (int i = 0; i < SPEEDS.length; i++) {
+            if (Math.abs(SPEEDS[i] - speed) < 0.01f) {
+                return SPEED_LABELS[i];
+            }
+        }
+        return "1x";
+    }
+
+    private void askQuality() {
+        if (currentId == null) return;
+        if (playingLocal) {
+            toast("Đang phát file đã tải về máy (chất lượng gốc)");
+            return;
+        }
+        final FbExtractor.Video found = resolved.get(currentId);
+        if (found == null) {
+            toast("Đang tải thông tin chất lượng…");
+            return;
+        }
+        final List<String> options = found.availableQualities();
+        if (options.size() <= 1) {
+            String cur = options.isEmpty() ? (selectedQuality != null ? selectedQuality : "HD") : options.get(0);
+            toast("Video này chỉ có 1 mức chất lượng (" + cur + ")");
+            return;
+        }
+        showControlsTemporarily(exoPlayer != null && exoPlayer.getPlayWhenReady());
+        String[] labels = new String[options.size()];
+        int checked = 0;
+        for (int i = 0; i < options.size(); i++) {
+            String q = options.get(i);
+            if ("HD".equals(q)) labels[i] = "Chất lượng cao (HD)";
+            else if ("SD".equals(q)) labels[i] = "Tiết kiệm dữ liệu (SD)";
+            else labels[i] = q + (i == 0 ? " (Nét nhất)" : "");
+            if (q.equals(selectedQuality)) checked = i;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Chất lượng phát trực tiếp")
+                .setSingleChoiceItems(labels, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        dialog.dismiss();
+                        String chosen = options.get(which);
+                        if (!chosen.equals(selectedQuality)) {
+                            selectedQuality = chosen;
+                            switchStreamQuality(found);
+                        }
+                    }
+                })
+                .setNegativeButton("Đóng", null)
+                .show();
+    }
+
+    private void switchStreamQuality(FbExtractor.Video found) {
+        boolean wasPlaying = ready && exoPlayer != null && exoPlayer.getPlayWhenReady();
+        savePosition();
+        stopPlayer();
+        autoPlay = wasPlaying;
+        playStream(found);
+    }
+
+    private void updateQualityBadge(String label) {
+        if (qualityButton == null) return;
+        if (playingLocal) {
+            qualityButton.setText("Gốc");
+            qualityButton.setAlpha(0.6f);
+            return;
+        }
+        qualityButton.setAlpha(1f);
+        qualityButton.setText(label != null ? label : "HD");
+    }
+
+    private void askSpeed() {
+        showControlsTemporarily(exoPlayer != null && exoPlayer.getPlayWhenReady());
+        int checked = 2; // mặc định 1x
+        for (int i = 0; i < SPEEDS.length; i++) {
+            if (Math.abs(SPEEDS[i] - playbackSpeed) < 0.01f) {
+                checked = i;
+                break;
+            }
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Tốc độ phát")
+                .setSingleChoiceItems(SPEED_LABELS, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        dialog.dismiss();
+                        playbackSpeed = SPEEDS[which];
+                        prefs.edit().putFloat(KEY_PLAYBACK_SPEED, playbackSpeed).apply();
+                        speedButton.setText(SPEED_LABELS[which]);
+                        applyPlaybackSpeed();
+                        showControlsTemporarily(exoPlayer != null && exoPlayer.getPlayWhenReady());
+                    }
+                })
+                .setNegativeButton("Đóng", null)
+                .show();
+    }
+
+    private void applyPlaybackSpeed() {
+        if (exoPlayer != null) {
+            exoPlayer.setPlaybackParameters(new PlaybackParameters(playbackSpeed));
+            updateMediaSessionState(isPlayingNow());
+        }
+    }
+
+    /** Khung video vừa đúng tỉ lệ hình ảnh thực tế, và phóng tràn viền khi ở Fullscreen. */
     private void sizeStage() {
         LinearLayout.LayoutParams p = (LinearLayout.LayoutParams) stage.getLayoutParams();
         if (fullscreen) {
             p.height = 0;
             p.weight = 1;
+            stage.setLayoutParams(p);
         } else {
             DisplayMetrics screen = getResources().getDisplayMetrics();
             int width = Math.min(screen.widthPixels, screen.heightPixels);
@@ -351,25 +814,79 @@ public class MainActivity extends Activity {
             float ratio = videoWidth > 0 && videoHeight > 0 ? (float) videoHeight / videoWidth : 9f / 16;
             p.height = Math.max(dp(180), Math.round(Math.min(width * ratio, tall * 0.52f)));
             p.weight = 0;
+            stage.setLayoutParams(p);
         }
-        stage.setLayoutParams(p);
+
+        stage.post(new Runnable() {
+            @Override
+            public void run() {
+                if (videoSurface == null) return;
+                int sw = stage.getWidth();
+                int sh = stage.getHeight();
+                if (sw <= 0 || sh <= 0) return;
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) videoSurface.getLayoutParams();
+                if (videoWidth <= 0 || videoHeight <= 0) {
+                    lp.width = sw;
+                    lp.height = sh;
+                } else {
+                    float videoRatio = (float) videoWidth / videoHeight;
+                    float stageRatio = (float) sw / sh;
+                    if (fullscreen && cropToFill) {
+                        // Tràn viền: phóng phủ kín toàn bộ stage
+                        if (videoRatio < stageRatio) {
+                            lp.width = sw;
+                            lp.height = Math.round(sw / videoRatio);
+                        } else {
+                            lp.height = sh;
+                            lp.width = Math.round(sh * videoRatio);
+                        }
+                    } else {
+                        // Vừa khung: giữ trọn khung hình gốc không cắt xén
+                        if (videoRatio > stageRatio) {
+                            lp.width = sw;
+                            lp.height = Math.round(sw / videoRatio);
+                        } else {
+                            lp.height = sh;
+                            lp.width = Math.round(sh * videoRatio);
+                        }
+                    }
+                }
+                lp.gravity = Gravity.CENTER;
+                videoSurface.setLayoutParams(lp);
+            }
+        });
     }
 
     private void setFullscreen(boolean on) {
         fullscreen = on;
         topBar.setVisibility(on ? View.GONE : View.VISIBLE);
         detailScroll.setVisibility(on ? View.GONE : View.VISIBLE);
-        controls.setVisibility(View.VISIBLE);
-        setRequestedOrientation(on && videoWidth > videoHeight ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        if (fitModeButton != null) {
+            fitModeButton.setVisibility(on ? View.VISIBLE : View.GONE);
+            fitModeButton.setText(cropToFill ? "Tràn" : "Vừa");
+        }
+        setRequestedOrientation(on ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         applySystemBars();
         sizeStage();
+        showControlsTemporarily(exoPlayer != null && exoPlayer.getPlayWhenReady());
     }
 
     private void applySystemBars() {
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.layoutInDisplayCutoutMode = fullscreen
+                    ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+            getWindow().setAttributes(lp);
+        }
         getWindow().getDecorView().setSystemUiVisibility(fullscreen
-                ? View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
-                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION : 0);
+                ? View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                | View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION : 0);
     }
 
     private void showHome() {
@@ -377,6 +894,7 @@ public class MainActivity extends Activity {
         if (fullscreen) setFullscreen(false);
         sourceSequence++;
         stopPlayer();
+        if (mediaSession != null) mediaSession.setActive(false);
         currentId = null;
         playerScreen.setVisibility(View.GONE);
         homeScreen.setVisibility(View.VISIBLE);
@@ -456,16 +974,20 @@ public class MainActivity extends Activity {
         resetOpenButton();
         hideKeyboard();
         stopPlayer();
-        store.savePosition(id, item.position, 0);   // đưa video này lên đầu danh sách
+        store.savePosition(id, item.position, 0);
         currentId = id;
+        if (mediaSession != null) mediaSession.setActive(true);
         resumeAt = item.position;
         autoPlay = true;
         jobWasRunning = false;
         videoWidth = 0;
         videoHeight = 0;
+        selectedQuality = null; // tự động chọn mức nét nhất (1080p)
+        if (speedButton != null) speedButton.setText(speedLabelFor(playbackSpeed));
         titleLabel.setText(FbExtractor.cleanTitle(item.title));
         homeScreen.setVisibility(View.GONE);
         playerScreen.setVisibility(View.VISIBLE);
+        controls.setVisibility(View.VISIBLE);
         sizeStage();
         seekBar.setMax(Math.max(1, item.duration));
         seekBar.setProgress(item.position);
@@ -481,10 +1003,10 @@ public class MainActivity extends Activity {
         sourceLabel.setTextColor(DIM);
         playingLocal = fileExists(item.file);
         if (playingLocal) {
+            updateQualityBadge(null);
             sourceLabel.setText("Đang xem file đã tải (nét nhất)");
-            video.setVisibility(View.VISIBLE);
-            if (item.file.startsWith("content:")) video.setVideoURI(Uri.parse(item.file));
-            else video.setVideoPath(item.file);
+            Uri uri = item.file.startsWith("content:") ? Uri.parse(item.file) : Uri.fromFile(new File(item.file));
+            startExoUri(uri);
             return;
         }
         FbExtractor.Video known = resolved.get(item.id);
@@ -492,6 +1014,7 @@ public class MainActivity extends Activity {
             playStream(known);
             return;
         }
+        updateQualityBadge(null);
         sourceLabel.setText("Đang lấy video…");
         final int sequence = sourceSequence;
         new Thread() {
@@ -525,129 +1048,184 @@ public class MainActivity extends Activity {
     }
 
     private void playStream(FbExtractor.Video found) {
-        String url = found.hdUrl != null ? found.hdUrl : found.sdUrl;
+        FbExtractor.Stream dashVideo = found.videoStreamForLabel(selectedQuality);
+        FbExtractor.Stream dashAudio = found.bestAudioStream();
+
+        if (dashVideo != null && dashAudio != null && exoPlayer != null) {
+            selectedQuality = dashVideo.label();
+            updateQualityBadge(selectedQuality);
+            sourceLabel.setText("Đang xem trực tiếp (" + selectedQuality + " gốc)");
+            videoSurface.setVisibility(View.VISIBLE);
+
+            MediaSource videoSource = new ProgressiveMediaSource.Factory(dataSourceFactory)
+                    .createMediaSource(MediaItem.fromUri(Uri.parse(dashVideo.url)));
+            MediaSource audioSource = new ProgressiveMediaSource.Factory(dataSourceFactory)
+                    .createMediaSource(MediaItem.fromUri(Uri.parse(dashAudio.url)));
+            MergingMediaSource merged = new MergingMediaSource(videoSource, audioSource);
+
+            exoPlayer.setMediaSource(merged);
+            if (resumeAt > 0) {
+                exoPlayer.seekTo(resumeAt);
+            }
+            exoPlayer.prepare();
+            exoPlayer.setPlayWhenReady(autoPlay);
+            return;
+        }
+
+        // Dự phòng nếu video không có luồng DASH rời
+        if (selectedQuality == null) {
+            selectedQuality = found.hdUrl != null ? "HD" : "SD";
+        }
+        updateQualityBadge(selectedQuality);
+        String url = found.urlForQuality(selectedQuality);
         if (url == null) {
             sourceLabel.setText("Video này không xem trực tiếp được. Bấm tải về rồi xem.");
             return;
         }
-        sourceLabel.setText("Đang xem trực tiếp · tải về để xem nét nhất");
-        video.setVisibility(View.VISIBLE);
-        video.setVideoURI(Uri.parse(url));
+        sourceLabel.setText("Đang xem trực tiếp (" + selectedQuality + ")");
+        startExoUri(Uri.parse(url));
     }
 
-    // ---------------------------------------------------------------- trình phát
+    private void startExoUri(Uri uri) {
+        if (exoPlayer == null) return;
+        videoSurface.setVisibility(View.VISIBLE);
+        exoPlayer.setMediaItem(MediaItem.fromUri(uri));
+        if (resumeAt > 0) {
+            exoPlayer.seekTo(resumeAt);
+        }
+        exoPlayer.prepare();
+        exoPlayer.setPlayWhenReady(autoPlay);
+    }
 
-    private void setUpPlayer() {
-        video.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+    // ---------------------------------------------------------------- trình phát ExoPlayer
+
+    private void initExoPlayer() {
+        DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
+                .setUserAgent(STREAM_UA)
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(20000)
+                .setReadTimeoutMs(30000);
+        dataSourceFactory = new DefaultDataSource.Factory(this, httpFactory);
+
+        DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
+                .setBufferDurationsMs(15000, 50000, 1500, 3000)
+                .build();
+
+        exoPlayer = new ExoPlayer.Builder(this)
+                .setMediaSourceFactory(new DefaultMediaSourceFactory(dataSourceFactory))
+                .setLoadControl(loadControl)
+                .build();
+
+        exoPlayer.addListener(new Player.Listener() {
             @Override
-            public void onPrepared(MediaPlayer mp) {
-                player = mp;
-                ready = true;
-                pendingSeek = false;
-                videoWidth = mp.getVideoWidth();
-                videoHeight = mp.getVideoHeight();
-                sizeStage();
-                mp.setOnSeekCompleteListener(new MediaPlayer.OnSeekCompleteListener() {
-                    @Override
-                    public void onSeekComplete(MediaPlayer m) {
-                        pendingSeek = false;
-                    }
-                });
-                int duration = video.getDuration();
-                if (duration > 0) {
-                    seekBar.setMax(duration);
-                    timeTotal.setText(time(duration));
+            public void onVideoSizeChanged(VideoSize size) {
+                if (size.width > 0 && size.height > 0) {
+                    videoWidth = size.width;
+                    videoHeight = size.height;
+                    sizeStage();
                 }
-                // xem gần hết rồi thì phát lại từ đầu
-                if (resumeAt > 0 && (duration <= 0 || resumeAt < duration - 3000)) seek(resumeAt);
-                if (autoPlay) video.start();
-                autoPlay = false;
             }
-        });
-        video.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+
             @Override
-            public boolean onError(MediaPlayer mp, int what, int extra) {
+            public void onPlaybackStateChanged(int state) {
+                if (state == Player.STATE_BUFFERING) {
+                    if (currentId != null && !playingLocal) {
+                        String q = selectedQuality != null ? selectedQuality : "HD";
+                        sourceLabel.setText("Đang đệm dữ liệu (" + q + ")…");
+                    }
+                } else if (state == Player.STATE_READY) {
+                    ready = true;
+                    if (currentId != null && !playingLocal) {
+                        String q = selectedQuality != null ? selectedQuality : "HD";
+                        sourceLabel.setText("Đang xem trực tiếp (" + q + " gốc)");
+                    }
+                    long duration = exoPlayer.getDuration();
+                    if (duration > 0) {
+                        seekBar.setMax((int) duration);
+                        timeTotal.setText(time((int) duration));
+                    }
+                    applyPlaybackSpeed();
+                    if (autoPlay) {
+                        exoPlayer.play();
+                        syncPlayState(true, true);
+                    } else {
+                        syncPlayState(exoPlayer.isPlaying(), false);
+                    }
+                    autoPlay = false;
+                } else if (state == Player.STATE_ENDED) {
+                    syncPlayState(false, true);
+                }
+            }
+
+            @Override
+            public void onIsPlayingChanged(boolean isPlaying) {
+                if (ready) {
+                    syncPlayState(isPlaying, false);
+                }
+            }
+
+            @Override
+            public void onPlayerError(PlaybackException error) {
                 ready = false;
-                player = null;
-                if (currentId != null) resolved.remove(currentId);   // link tạm có thể đã hết hạn
+                if (currentId != null) resolved.remove(currentId);
                 sourceLabel.setTextColor(ERROR);
-                sourceLabel.setText("Không phát được (mã " + what + "/" + extra + "). "
+                sourceLabel.setText("Không phát được (" + error.getErrorCodeName() + "). "
                         + (playingLocal ? "Hãy mở file trong Thư viện của máy."
                         : "Về Trang chủ rồi chọn lại, hoặc tải về rồi xem."));
-                return true;
-            }
-        });
-        video.getHolder().addCallback(new SurfaceHolder.Callback() {
-            @Override
-            public void surfaceCreated(SurfaceHolder holder) {
-            }
-
-            @Override
-            public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-            }
-
-            @Override
-            public void surfaceDestroyed(SurfaceHolder holder) {
-                ready = false;   // khi quay lại, trình phát chuẩn bị lại rồi tua đến resumeAt
-                player = null;
             }
         });
     }
 
     private void stopPlayer() {
         ready = false;
-        player = null;
-        pendingSeek = false;
-        video.stopPlayback();
-        video.setVisibility(View.INVISIBLE);   // xóa khung hình cũ
+        handler.removeCallbacks(hideControlsRunnable);
+        if (centerOverlay != null) centerOverlay.setVisibility(View.GONE);
+        if (exoPlayer != null) {
+            exoPlayer.stop();
+            exoPlayer.clearMediaItems();
+        }
+        if (videoSurface != null) {
+            videoSurface.setVisibility(View.INVISIBLE);
+        }
+    }
+
+    private boolean isPlayingNow() {
+        return exoPlayer != null && exoPlayer.isPlaying();
     }
 
     private void togglePlay() {
-        if (!ready) return;
-        if (video.isPlaying()) {
-            video.pause();
+        if (!ready || exoPlayer == null) return;
+        if (exoPlayer.isPlaying()) {
+            exoPlayer.pause();
             savePosition();
+            syncPlayState(false, true);
         } else {
-            video.start();
+            exoPlayer.play();
+            applyPlaybackSpeed();
+            syncPlayState(true, true);
         }
     }
 
     private int position() {
-        return pendingSeek ? resumeAt : video.getCurrentPosition();
+        if (exoPlayer == null) return resumeAt;
+        return (int) Math.max(0, exoPlayer.getCurrentPosition());
     }
 
     private void seek(int ms) {
-        if (!ready || player == null) return;
-        int duration = video.getDuration();
-        ms = Math.max(0, duration > 0 ? Math.min(ms, duration) : ms);
+        if (!ready || exoPlayer == null) return;
+        long duration = exoPlayer.getDuration();
+        ms = Math.max(0, duration > 0 ? Math.min(ms, (int) duration) : ms);
         resumeAt = ms;
-        pendingSeek = true;
-        try {
-            // SEEK_CLOSEST (Android 8+): tua đúng giây thay vì nhảy về khung chính gần nhất
-            MediaPlayer.class.getMethod("seekTo", long.class, int.class).invoke(player, (long) ms, 3);
-        } catch (Exception e) {
-            video.seekTo(ms);
-        }
+        exoPlayer.seekTo(ms);
         seekBar.setProgress(ms);
         timeNow.setText(time(ms));
-        store.savePosition(currentId, ms, duration);
-    }
-
-    private TextView jumpButton(String text, final int delta) {
-        TextView button = pill(this, text, PANEL, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (ready) seek(position() + delta);
-            }
-        });
-        button.setPadding(dp(8), 0, dp(8), 0);
-        return button;
+        store.savePosition(currentId, ms, (int) Math.max(0, duration));
     }
 
     private void savePosition() {
-        if (currentId == null || !ready) return;
+        if (currentId == null || !ready || exoPlayer == null) return;
         resumeAt = position();
-        store.savePosition(currentId, resumeAt, video.getDuration());
+        store.savePosition(currentId, resumeAt, (int) Math.max(0, exoPlayer.getDuration()));
         lastSave = System.currentTimeMillis();
     }
 
@@ -661,7 +1239,7 @@ public class MainActivity extends Activity {
                 if (homeWasBusy && !busy) refreshLibrary();
                 homeWasBusy = busy;
             } else {
-                playing = ready && video.isPlaying();
+                playing = ready && isPlayingNow();
                 if (ready && !dragging) {
                     int at = position();
                     seekBar.setProgress(at);
@@ -669,8 +1247,7 @@ public class MainActivity extends Activity {
                     if (playing && System.currentTimeMillis() - lastSave > 3000) savePosition();
                 }
                 if (playing != showingPause) {
-                    showingPause = playing;
-                    playButton.setImageResource(playing ? R.drawable.ic_pause : R.drawable.ic_play);
+                    syncPlayState(playing, false);
                 }
                 showJob();
             }
@@ -685,7 +1262,6 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- mốc thời gian
 
-    /** Ghi lại thời điểm ngay khi bấm, rồi mới hỏi ghi chú. */
     private void askMark() {
         if (currentId == null || !ready) {
             toast("Đợi video phát rồi đánh dấu");
@@ -693,8 +1269,11 @@ public class MainActivity extends Activity {
         }
         final String id = currentId;
         final int at = position();
-        final boolean wasPlaying = video.isPlaying();
-        if (wasPlaying) video.pause();
+        final boolean wasPlaying = isPlayingNow();
+        if (wasPlaying) {
+            exoPlayer.pause();
+            syncPlayState(false, false);
+        }
 
         final EditText note = new EditText(this);
         note.setHint("Ghi chú (không bắt buộc)");
@@ -737,7 +1316,11 @@ public class MainActivity extends Activity {
         dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
             @Override
             public void onDismiss(DialogInterface d) {
-                if (wasPlaying && ready && id.equals(currentId)) video.start();
+                if (wasPlaying && ready && id.equals(currentId) && exoPlayer != null) {
+                    exoPlayer.play();
+                    applyPlaybackSpeed();
+                    syncPlayState(true, true);
+                }
             }
         });
         dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
@@ -749,7 +1332,7 @@ public class MainActivity extends Activity {
         marksBox.removeAllViews();
         if (currentId == null) return;
         List<Store.Mark> marks = store.marks(currentId);
-        marksHeader.setText(marks.isEmpty() ? "Chưa có mốc. Bấm \"Đánh dấu\" khi đang xem."
+        marksHeader.setText(marks.isEmpty() ? "Chưa có mốc. Bấm \"Mốc\" khi đang xem."
                 : "Mốc đã lưu (" + marks.size() + ")");
         for (final Store.Mark mark : marks) {
             LinearLayout line = row(this);
@@ -758,9 +1341,11 @@ public class MainActivity extends Activity {
             line.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    if (!ready) return;
+                    if (!ready || exoPlayer == null) return;
                     seek(mark.at);
-                    video.start();
+                    exoPlayer.play();
+                    applyPlaybackSpeed();
+                    syncPlayState(true, true);
                 }
             });
             TextView at = label(this, time(mark.at), 13, MARK);
@@ -919,7 +1504,7 @@ public class MainActivity extends Activity {
                         }
                     });
                 } catch (Exception ignored) {
-                    part.delete();   // không có ảnh thì hiện biểu tượng
+                    part.delete();
                 }
             }
         }.start();
@@ -963,12 +1548,11 @@ public class MainActivity extends Activity {
             statusLabel.setText(job.step + (running && job.percent >= 0 ? " " + job.percent + "%" : "")
                     + (running ? "\nGiữ app đang mở cho đến khi tải xong." : ""));
         }
-        // Tải xong: chuyển sang file nét mà không mất chỗ đang xem
         if (jobWasRunning && !running && job != null && !job.failed) {
             jobWasRunning = false;
             Store.Item item = store.item(currentId);
             if (item != null && fileExists(item.file)) {
-                boolean wasPlaying = ready && video.isPlaying();
+                boolean wasPlaying = ready && isPlayingNow();
                 savePosition();
                 stopPlayer();
                 autoPlay = wasPlaying;
@@ -1016,7 +1600,6 @@ public class MainActivity extends Activity {
                 error.printStackTrace(out);
                 out.close();
             } catch (IOException ignored) {
-                // không ghi được thì thôi
             }
             if (next != null) next.uncaughtException(thread, error);
         }
@@ -1032,7 +1615,6 @@ public class MainActivity extends Activity {
             in.close();
             showError("Lần trước app bị lỗi", new String(data, 0, Math.max(0, n), "UTF-8"));
         } catch (IOException ignored) {
-            // bỏ qua
         }
         file.delete();
     }
