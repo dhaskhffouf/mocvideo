@@ -2,204 +2,285 @@ package app.mocvideo;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.PendingIntent;
-import android.content.Context;
+import android.app.ProgressDialog;
 import android.content.DialogInterface;
 import android.content.Intent;
-import android.content.pm.PackageInstaller;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ProviderInfo;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
 import android.widget.Toast;
+
+import androidx.core.content.FileProvider;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.IOException;
+import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 
-/** Kiểm tra bản mới trên GitHub, tải APK và giao cho trình cài đặt của Android. */
-final class Updater {
-    static final String VERSION_URL = "https://raw.githubusercontent.com/dhaskhffouf/mocvideo/main/version.json";
+/** Kiểm tra và cài đặt bản cập nhật mới từ GitHub Releases (dhaskhffouf/mocvideo). */
+public final class Updater {
 
-    private static boolean busy;   // chỉ đọc/ghi trên luồng giao diện
+    private static final String LATEST_RELEASE_API =
+            "https://api.github.com/repos/dhaskhffouf/mocvideo/releases/latest";
 
-    static String installedName(Context context) {
+    public static String currentVersionName(Activity activity) {
         try {
-            return context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
-        } catch (PackageManager.NameNotFoundException e) {
-            return "?";
+            PackageInfo info = activity.getPackageManager()
+                    .getPackageInfo(activity.getPackageName(), 0);
+            return info.versionName != null ? info.versionName : "1.0";
+        } catch (Exception e) {
+            return "1.0";
         }
     }
 
-    private static int installedCode(Context context) {
-        try {
-            return context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionCode;
-        } catch (PackageManager.NameNotFoundException e) {
-            return Integer.MAX_VALUE;
+    public static void check(final Activity activity, final boolean manual) {
+        final Handler handler = new Handler(Looper.getMainLooper());
+        if (manual) {
+            Toast.makeText(activity, "Đang kiểm tra bản cập nhật…", Toast.LENGTH_SHORT).show();
         }
-    }
-
-    /** askedByUser = false: kiểm tra ngầm, chỉ lên tiếng khi có bản mới. */
-    static void check(final Activity activity, final boolean askedByUser) {
-        if (busy) return;
-        busy = true;
-        if (askedByUser) Toast.makeText(activity, "Đang kiểm tra bản mới…", Toast.LENGTH_SHORT).show();
         new Thread() {
             @Override
             public void run() {
-                UpdateInfo result = null;
-                String error = null;
                 try {
-                    result = UpdateInfo.parse(read(VERSION_URL));
-                } catch (Exception e) {
-                    error = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-                }
-                final UpdateInfo info = result;
-                final String problem = error;
-                activity.runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        busy = false;
-                        if (activity.isFinishing() || activity.isDestroyed()) return;
-                        if (info == null) {
-                            if (askedByUser) message(activity, "Không kiểm tra được", problem);
-                        } else if (info.newerThan(installedCode(activity))) {
-                            offer(activity, info);
-                        } else if (askedByUser) {
-                            Toast.makeText(activity, "Bạn đang dùng bản mới nhất (" + installedName(activity) + ")",
-                                    Toast.LENGTH_LONG).show();
+                    HttpURLConnection conn = (HttpURLConnection) new URL(LATEST_RELEASE_API).openConnection();
+                    conn.setConnectTimeout(10000);
+                    conn.setReadTimeout(15000);
+                    conn.setRequestProperty("Accept", "application/vnd.github+json");
+                    conn.setRequestProperty("User-Agent", "MocVideo-Android");
+
+                    if (conn.getResponseCode() != 200) {
+                        if (manual) {
+                            handler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (!activity.isFinishing()) {
+                                        Toast.makeText(activity, "Không kiểm tra được cập nhật lúc này.", Toast.LENGTH_SHORT).show();
+                                    }
+                                }
+                            });
+                        }
+                        return;
+                    }
+
+                    InputStream in = conn.getInputStream();
+                    ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                    byte[] tmp = new byte[4096];
+                    int n;
+                    while ((n = in.read(tmp)) != -1) buf.write(tmp, 0, n);
+                    in.close();
+
+                    JSONObject json = new JSONObject(buf.toString("UTF-8"));
+                    final String tagName = json.optString("tag_name", "").trim();
+                    final String notes = json.optString("body", "").trim();
+                    JSONArray assets = json.optJSONArray("assets");
+                    String foundApkUrl = null;
+                    if (assets != null) {
+                        for (int i = 0; i < assets.length(); i++) {
+                            JSONObject asset = assets.optJSONObject(i);
+                            if (asset == null) continue;
+                            String name = asset.optString("name", "");
+                            if (name.endsWith(".apk")) {
+                                foundApkUrl = asset.optString("browser_download_url", null);
+                                break;
+                            }
                         }
                     }
-                });
+
+                    final String apkUrl = foundApkUrl;
+                    final String currentVer = currentVersionName(activity);
+
+                    handler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (activity.isFinishing()) return;
+                            if (apkUrl == null || !isNewerVersion(tagName, currentVer)) {
+                                if (manual) {
+                                    Toast.makeText(activity,
+                                            "Đang dùng bản mới nhất (" + currentVer + ")",
+                                            Toast.LENGTH_SHORT).show();
+                                }
+                                return;
+                            }
+                            showUpdateDialog(activity, tagName, currentVer, notes, apkUrl);
+                        }
+                    });
+                } catch (Exception e) {
+                    if (manual) {
+                        handler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (!activity.isFinishing()) {
+                                    Toast.makeText(activity, "Lỗi mạng khi kiểm tra cập nhật.", Toast.LENGTH_SHORT).show();
+                                }
+                            }
+                        });
+                    }
+                }
             }
         }.start();
     }
 
-    private static String read(String address) throws IOException {
-        HttpURLConnection c = (HttpURLConnection) new URL(address).openConnection();
-        try {
-            c.setConnectTimeout(15000);
-            c.setReadTimeout(15000);
-            c.setUseCaches(false);
-            int code = c.getResponseCode();
-            if (code == 404) throw new IOException("Không thấy version.json (hoặc kho GitHub đang riêng tư).");
-            if (code != 200) throw new IOException("GitHub trả về mã lỗi " + code);
-            InputStream in = c.getInputStream();
-            try {
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                byte[] buf = new byte[4096];
-                int n;
-                while ((n = in.read(buf)) > 0 && out.size() < 65536) out.write(buf, 0, n);
-                return out.toString("UTF-8");
-            } finally {
-                in.close();
-            }
-        } finally {
-            c.disconnect();
+    private static boolean isNewerVersion(String remoteTag, String localVersion) {
+        if (remoteTag == null || remoteTag.isEmpty()) return false;
+        String r = remoteTag.replaceFirst("^[vV]", "").trim();
+        String l = localVersion == null ? "0" : localVersion.replaceFirst("^[vV]", "").trim();
+        if (r.equalsIgnoreCase(l)) return false;
+
+        String[] rParts = r.split("[^0-9]+");
+        String[] lParts = l.split("[^0-9]+");
+        int max = Math.max(rParts.length, lParts.length);
+        for (int i = 0; i < max; i++) {
+            int rv = i < rParts.length && !rParts[i].isEmpty() ? Integer.parseInt(rParts[i]) : 0;
+            int lv = i < lParts.length && !lParts[i].isEmpty() ? Integer.parseInt(lParts[i]) : 0;
+            if (rv > lv) return true;
+            if (rv < lv) return false;
         }
+        return false;
     }
 
-    private static void offer(final Activity activity, final UpdateInfo info) {
+    private static void showUpdateDialog(final Activity activity, final String newVersion,
+                                         String currentVersion, String notes, final String apkUrl) {
+        String msg = "Phiên bản hiện tại: " + currentVersion
+                + "\nPhiên bản mới: " + newVersion;
+        if (notes != null && !notes.isEmpty()) {
+            msg += "\n\nNội dung mới:\n" + notes;
+        }
         new AlertDialog.Builder(activity)
-                .setTitle("Có bản mới " + info.versionName)
-                .setMessage("Bạn đang dùng bản " + installedName(activity) + "."
-                        + (info.notes.length() > 0 ? "\n\n" + info.notes : ""))
+                .setTitle("Có bản cập nhật mới (" + newVersion + ")")
+                .setMessage(msg)
                 .setNegativeButton("Để sau", null)
-                .setPositiveButton("Cập nhật", new DialogInterface.OnClickListener() {
+                .setPositiveButton("Cập nhật ngay", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
-                        download(activity, info);
+                        downloadAndInstall(activity, newVersion, apkUrl);
                     }
                 })
                 .show();
     }
 
-    private static void download(final Activity activity, final UpdateInfo info) {
-        busy = true;
-        final AlertDialog progress = new AlertDialog.Builder(activity)
-                .setTitle("Đang tải bản " + info.versionName)
-                .setMessage("0%")
-                .setCancelable(false)
-                .show();
+    private static void downloadAndInstall(final Activity activity, String version, final String apkUrl) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && !activity.getPackageManager().canRequestPackageInstalls()) {
+            Toast.makeText(activity, "Hãy cấp quyền cài đặt ứng dụng không rõ nguồn gốc rồi bấm cập nhật lại.", Toast.LENGTH_LONG).show();
+            Intent permIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + activity.getPackageName()));
+            activity.startActivity(permIntent);
+            return;
+        }
+
+        final ProgressDialog progress = new ProgressDialog(activity);
+        progress.setTitle("Đang tải bản cập nhật " + version);
+        progress.setMessage("Vui lòng chờ…");
+        progress.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+        progress.setMax(100);
+        progress.setCancelable(false);
+        progress.show();
+
+        final Handler handler = new Handler(Looper.getMainLooper());
         new Thread() {
             @Override
             public void run() {
-                String error = null;
-                File apk = new File(activity.getCacheDir(), "update.apk");
-                try {
-                    Http.download(info.apkUrl, apk, new Http.Progress() {
-                        private long shown = -1;
+                File updateDir = new File(activity.getCacheDir(), "updates");
+                if (!updateDir.exists()) updateDir.mkdirs();
+                final File apkFile = new File(updateDir, "mocvideo-update.apk");
+                if (apkFile.exists()) apkFile.delete();
 
-                        @Override
-                        public void update(long done, long total) {
-                            final long percent = total > 0 ? done * 100 / total : 0;
-                            if (percent == shown) return;
-                            shown = percent;
-                            activity.runOnUiThread(new Runnable() {
+                try {
+                    HttpURLConnection conn = (HttpURLConnection) new URL(apkUrl).openConnection();
+                    conn.setInstanceFollowRedirects(true);
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(30000);
+                    conn.setRequestProperty("User-Agent", "MocVideo-Android");
+
+                    final int total = conn.getContentLength();
+                    InputStream in = conn.getInputStream();
+                    FileOutputStream out = new FileOutputStream(apkFile);
+                    byte[] buf = new byte[8192];
+                    int downloaded = 0;
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                        downloaded += n;
+                        if (total > 0) {
+                            final int pct = (int) (downloaded * 100L / total);
+                            handler.post(new Runnable() {
                                 @Override
                                 public void run() {
-                                    progress.setMessage(percent + "%");
+                                    if (progress.isShowing()) progress.setProgress(pct);
                                 }
                             });
                         }
-                    });
-                    install(activity.getApplicationContext(), apk);
-                } catch (Exception e) {
-                    error = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-                } finally {
-                    apk.delete();   // trình cài đặt đã có bản sao riêng
-                }
-                final String problem = error;
-                activity.runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        busy = false;
-                        if (activity.isDestroyed()) return;
-                        progress.dismiss();
-                        if (problem != null) message(activity, "Cập nhật lỗi", problem);
                     }
-                });
+                    out.flush();
+                    out.close();
+                    in.close();
+
+                    handler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (progress.isShowing()) progress.dismiss();
+                            if (!activity.isFinishing()) {
+                                installApk(activity, apkFile);
+                            }
+                        }
+                    });
+                } catch (final Exception e) {
+                    handler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (progress.isShowing()) progress.dismiss();
+                            if (!activity.isFinishing()) {
+                                Toast.makeText(activity, "Tải bản cập nhật thất bại: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                            }
+                        }
+                    });
+                }
             }
         }.start();
     }
 
-    private static void install(Context context, File apk) throws IOException {
-        PackageInstaller installer = context.getPackageManager().getPackageInstaller();
-        PackageInstaller.SessionParams params =
-                new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
-        params.setAppPackageName(context.getPackageName());   // không cho cài nhầm app khác
-        int id = installer.createSession(params);
-        PackageInstaller.Session session = installer.openSession(id);
-        boolean committed = false;
+    private static void installApk(Activity activity, File apkFile) {
         try {
-            OutputStream out = session.openWrite("base.apk", 0, apk.length());
-            InputStream in = new FileInputStream(apk);
-            try {
-                byte[] buf = new byte[65536];
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                session.fsync(out);
-            } finally {
-                in.close();
-                out.close();
+            Uri uri;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                String authority = findFileProviderAuthority(activity);
+                uri = FileProvider.getUriForFile(activity, authority, apkFile);
+            } else {
+                uri = Uri.fromFile(apkFile);
             }
-            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-            // FLAG_MUTABLE (Android 12+): trình cài đặt cần ghi kết quả vào intent
-            if (Build.VERSION.SDK_INT >= 31) flags |= 0x02000000;
-            PendingIntent status = PendingIntent.getBroadcast(context, id,
-                    new Intent(context, UpdateReceiver.class), flags);
-            session.commit(status.getIntentSender());
-            committed = true;
-        } finally {
-            if (!committed) session.abandon();
-            session.close();
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, "application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            activity.startActivity(intent);
+        } catch (Exception e) {
+            Toast.makeText(activity, "Không mở được bộ cài đặt: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
     }
 
-    private static void message(Activity activity, String title, String text) {
-        new AlertDialog.Builder(activity).setTitle(title).setMessage(text).setPositiveButton("Đóng", null).show();
+    private static String findFileProviderAuthority(Activity activity) {
+        try {
+            PackageInfo info = activity.getPackageManager()
+                    .getPackageInfo(activity.getPackageName(), PackageManager.GET_PROVIDERS);
+            if (info.providers != null) {
+                for (ProviderInfo p : info.providers) {
+                    if (p.authority != null && !p.authority.isEmpty()) {
+                        return p.authority.split(";")[0];
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return activity.getPackageName() + ".fileprovider";
     }
 }

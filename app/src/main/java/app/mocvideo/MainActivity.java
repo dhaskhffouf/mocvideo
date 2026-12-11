@@ -72,7 +72,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Hai màn hình: Trang chủ (2 Tab Facebook / YouTube riêng biệt) và màn xem. */
+/** Hai màn hình: Trang chủ (2 Tab Facebook / YouTube + Kiểm tra cập nhật) và màn xem. */
 public class MainActivity extends Activity {
     private static final String STREAM_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
@@ -88,7 +88,7 @@ public class MainActivity extends Activity {
     // Trang chủ & 2 Tab nền tảng
     private LinearLayout homeScreen, libraryBox;
     private EditText linkInput;
-    private TextView openButton, libraryHeader, tabFbButton, tabYtButton;
+    private TextView openButton, libraryHeader, tabFbButton, tabYtButton, updateButton;
     private String activeTab = "fb"; // "fb" hoặc "yt"
 
     // Màn xem
@@ -141,7 +141,10 @@ public class MainActivity extends Activity {
         setupMediaSession();
         if (!Downloader.anyRunning()) Downloader.delete(new File(getFilesDir(), "tmp"));
         showLastCrash();
-        if (state == null) handleShare(getIntent());
+        if (state == null) {
+            handleShare(getIntent());
+            Updater.check(this, false);
+        }
     }
 
     @Override
@@ -283,21 +286,36 @@ public class MainActivity extends Activity {
         LinearLayout screen = column(this);
         screen.setPadding(dp(14), dp(14), dp(14), 0);
 
-        // Thanh tiêu đề + 2 Tab chuyển đổi Facebook / YouTube
-        LinearLayout headerRow = row(this);
-        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        // Hàng 1: Tiêu đề Mốc Video + Nút kiểm tra cập nhật
+        LinearLayout titleRow = row(this);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView name = label(this, "Mốc Video", 22, TEXT);
         name.setTypeface(Typeface.DEFAULT_BOLD);
-        headerRow.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+        titleRow.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
 
+        String ver = Updater.currentVersionName(this);
+        String verLabel = ver.startsWith("v") || ver.startsWith("V") ? ver : "v" + ver;
+        updateButton = pill(this, "Cập nhật (" + verLabel + ")", PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Updater.check(MainActivity.this, true);
+            }
+        });
+        updateButton.setPadding(dp(12), 0, dp(12), 0);
+        titleRow.addView(updateButton, size(this, -2, 32, 0));
+        screen.addView(titleRow);
+
+        // Hàng 2: 2 Tab chuyển đổi Facebook / YouTube
+        LinearLayout tabRow = row(this);
+        tabRow.setGravity(Gravity.CENTER_VERTICAL);
         tabFbButton = pill(this, "Facebook", ACCENT, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 switchTab("fb");
             }
         });
-        tabFbButton.setPadding(dp(14), 0, dp(14), 0);
-        headerRow.addView(tabFbButton, size(this, -2, 34, 0));
+        tabFbButton.setPadding(dp(16), 0, dp(16), 0);
+        tabRow.addView(tabFbButton, new LinearLayout.LayoutParams(0, dp(36), 1));
 
         tabYtButton = pill(this, "YouTube", PANEL, new View.OnClickListener() {
             @Override
@@ -305,11 +323,16 @@ public class MainActivity extends Activity {
                 switchTab("yt");
             }
         });
-        tabYtButton.setPadding(dp(14), 0, dp(14), 0);
-        headerRow.addView(tabYtButton, size(this, -2, 34, 8));
-        screen.addView(headerRow);
+        tabYtButton.setPadding(dp(16), 0, dp(16), 0);
+        LinearLayout.LayoutParams ytParams = new LinearLayout.LayoutParams(0, dp(36), 1);
+        ytParams.leftMargin = dp(8);
+        tabRow.addView(tabYtButton, ytParams);
 
-        // Ô dán link theo từng tab
+        LinearLayout.LayoutParams tabRowParams = new LinearLayout.LayoutParams(-1, -2);
+        tabRowParams.topMargin = dp(10);
+        screen.addView(tabRow, tabRowParams);
+
+        // Hàng 3: Ô dán link theo từng tab
         LinearLayout inputRow = row(this);
         linkInput = new EditText(this);
         linkInput.setHint("Dán link Facebook");
@@ -343,11 +366,11 @@ public class MainActivity extends Activity {
         });
         inputRow.addView(openButton, size(this, -2, 40, 8));
         LinearLayout.LayoutParams below = new LinearLayout.LayoutParams(-1, -2);
-        below.topMargin = dp(12);
+        below.topMargin = dp(10);
         screen.addView(inputRow, below);
 
         libraryHeader = label(this, "Video Facebook đã xem", 13, DIM);
-        libraryHeader.setPadding(dp(2), dp(18), 0, 0);
+        libraryHeader.setPadding(dp(2), dp(16), 0, 0);
         screen.addView(libraryHeader);
 
         ScrollView scroll = new ScrollView(this);
@@ -369,9 +392,9 @@ public class MainActivity extends Activity {
     private void updateTabVisuals() {
         boolean isYt = "yt".equals(activeTab);
         if (tabFbButton != null && tabYtButton != null) {
-            tabFbButton.setBackground(pressable(this, isYt ? PANEL : ACCENT, 17));
+            tabFbButton.setBackground(pressable(this, isYt ? PANEL : ACCENT, 18));
             tabFbButton.setTextColor(isYt ? DIM : Color.WHITE);
-            tabYtButton.setBackground(pressable(this, isYt ? 0xFFD93025 : PANEL, 17));
+            tabYtButton.setBackground(pressable(this, isYt ? 0xFFD93025 : PANEL, 18));
             tabYtButton.setTextColor(isYt ? Color.WHITE : DIM);
         }
         if (linkInput != null) {
@@ -963,7 +986,6 @@ public class MainActivity extends Activity {
             toast("Hãy dán link Facebook hoặc YouTube hợp lệ");
             return;
         }
-        // Tự động chuyển tab ngoài Trang chủ khớp với nền tảng vừa dán
         activeTab = isYoutube ? "yt" : "fb";
         updateTabVisuals();
 
