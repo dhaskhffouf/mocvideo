@@ -24,7 +24,10 @@ import org.json.JSONObject;
 /** Đọc link video và tìm các phần tiếp theo từ YouTube công khai. */
 public final class YtExtractor {
 
+    private static final String VR_UA = "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+    private static final String IOS_UA = "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)";
     private static final String ANDROID_UA = "com.google.android.youtube/19.29.37 (Linux; U; Android 14; en_US) gzip";
+
     private static final Pattern LINK = Pattern.compile(
             "(?:https?://)?(?:[\\w-]+\\.)*(?:youtube\\.com|youtu\\.be)/[^\\s\"'<>]*",
             Pattern.CASE_INSENSITIVE);
@@ -68,29 +71,66 @@ public final class YtExtractor {
             throw new FbExtractor.ExtractException("Link YouTube không hợp lệ hoặc thiếu mã video.");
         }
 
+        // Thử lần lượt 3 client nội bộ của YouTube để vượt qua chặn poToken / cipher:
+        // 1. ANDROID_VR (trả về luồng MP4/M4A trực tiếp không cần poToken)
+        // 2. IOS (trả về hlsManifestUrl + luồng trực tiếp)
+        // 3. ANDROID (dự phòng)
+        String[][] clients = new String[][]{
+                {"ANDROID_VR", "1.56.21", "28", VR_UA, "\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"androidSdkVersion\":32,"},
+                {"IOS", "19.29.1", "5", IOS_UA, "\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"17.5.1.21F90\","},
+                {"ANDROID", "19.29.37", "3", ANDROID_UA, "\"androidSdkVersion\":34,"}
+        };
+
+        String lastError = "Không tìm thấy luồng phát trực tiếp cho video YouTube này.";
+        for (String[] c : clients) {
+            try {
+                FbExtractor.Video v = tryExtractWithClient(videoId, c[0], c[1], c[2], c[3], c[4]);
+                if (v != null && v.hasMedia()) {
+                    return v;
+                }
+            } catch (FbExtractor.ExtractException e) {
+                lastError = e.getMessage();
+            } catch (Exception ignored) {
+            }
+        }
+        throw new FbExtractor.ExtractException(lastError);
+    }
+
+    private static FbExtractor.Video tryExtractWithClient(
+            String videoId, String clientName, String clientVersion,
+            String clientHeaderId, String userAgent, String extraFields) throws IOException {
+
         String payload = "{"
                 + "\"videoId\":\"" + videoId + "\","
+                + "\"contentCheckOk\":true,"
+                + "\"racyCheckOk\":true,"
                 + "\"context\":{\"client\":{"
-                + "\"clientName\":\"ANDROID\","
-                + "\"clientVersion\":\"19.29.37\","
-                + "\"androidSdkVersion\":34,"
+                + "\"clientName\":\"" + clientName + "\","
+                + "\"clientVersion\":\"" + clientVersion + "\","
+                + extraFields
                 + "\"hl\":\"vi\",\"gl\":\"VN\""
                 + "}}}";
 
-        String jsonRaw = postJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", payload);
+        String jsonRaw = postJson(
+                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                payload, userAgent, clientHeaderId, clientVersion);
+
         JSONObject root;
         try {
             root = new JSONObject(jsonRaw);
         } catch (Exception e) {
-            throw new FbExtractor.ExtractException("Không đọc được phản hồi từ YouTube.");
+            return null;
         }
 
         JSONObject playability = root.optJSONObject("playabilityStatus");
         if (playability != null) {
             String status = playability.optString("status");
             if (!"OK".equalsIgnoreCase(status)) {
-                String reason = playability.optString("reason", "Video bị giới hạn hoặc riêng tư.");
-                throw new FbExtractor.ExtractException("YouTube: " + reason);
+                String reason = playability.optString("reason", "");
+                if (!reason.isEmpty()) {
+                    throw new FbExtractor.ExtractException("YouTube: " + reason);
+                }
+                return null;
             }
         }
 
@@ -117,6 +157,7 @@ public final class YtExtractor {
 
         JSONObject streaming = root.optJSONObject("streamingData");
         if (streaming != null) {
+            // 1. Luồng gộp sẵn hình + tiếng (progressive)
             JSONArray formats = streaming.optJSONArray("formats");
             if (formats != null) {
                 for (int i = 0; i < formats.length(); i++) {
@@ -130,6 +171,7 @@ public final class YtExtractor {
                 }
             }
 
+            // 2. Luồng DASH tách riêng hình & tiếng (1080p / 2K / 4K)
             JSONArray adaptive = streaming.optJSONArray("adaptiveFormats");
             if (adaptive != null) {
                 for (int i = 0; i < adaptive.length(); i++) {
@@ -153,12 +195,15 @@ public final class YtExtractor {
                     }
                 }
             }
+
+            // 3. Dự phòng luồng HLS (.m3u8) nếu client iOS trả về HLS
+            String hlsUrl = streaming.optString("hlsManifestUrl", null);
+            if (hlsUrl != null && hlsUrl.startsWith("https://") && video.hdUrl == null) {
+                video.hdUrl = hlsUrl;
+            }
         }
 
-        if (!video.hasMedia()) {
-            throw new FbExtractor.ExtractException("Không tìm thấy luồng phát trực tiếp cho video YouTube này.");
-        }
-        return video;
+        return video.hasMedia() ? video : null;
     }
 
     /** Tìm danh sách video tiếp theo và video liên quan trên YouTube. */
@@ -170,12 +215,14 @@ public final class YtExtractor {
                 + "\"videoId\":\"" + current.id + "\","
                 + "\"context\":{\"client\":{"
                 + "\"clientName\":\"WEB\","
-                + "\"clientVersion\":\"2.20260101.00.00\","
+                + "\"clientVersion\":\"2.20261201.00.00\","
                 + "\"hl\":\"vi\",\"gl\":\"VN\""
                 + "}}}";
 
         try {
-            String raw = postJson("https://www.youtube.com/youtubei/v1/next?prettyPrint=false", payload);
+            String raw = postJson(
+                    "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
+                    payload, ANDROID_UA, "1", "2.20261201.00.00");
             JSONObject root = new JSONObject(raw);
 
             Set<String> seenIds = new HashSet<String>();
@@ -243,6 +290,27 @@ public final class YtExtractor {
             }
         }
 
+        // Hỗ trợ thêm cấu trúc mới lockupViewModel của YouTube 2026
+        if (o.has("lockupViewModel")) {
+            JSONObject lvm = o.optJSONObject("lockupViewModel");
+            if (lvm != null) {
+                String vid = lvm.optString("contentId", null);
+                String title = findFirstText(lvm);
+                if (vid != null && vid.length() == 11 && !seenIds.contains(vid) && title.length() >= 3) {
+                    seenIds.add(vid);
+                    boolean isNext = FbExtractor.isLikelyNextPart(baseTitle, currentPart, title);
+                    out.add(new FbExtractor.RelatedItem(
+                            vid,
+                            "https://www.youtube.com/watch?v=" + vid,
+                            title,
+                            null,
+                            0,
+                            isNext
+                    ));
+                }
+            }
+        }
+
         Iterator<?> keys = o.keys();
         while (keys.hasNext()) {
             Object child = o.opt((String) keys.next());
@@ -250,6 +318,21 @@ public final class YtExtractor {
                 walkRelated(child, baseTitle, currentPart, seenIds, out, depth + 1);
             }
         }
+    }
+
+    private static String findFirstText(JSONObject o) {
+        JSONObject meta = o.optJSONObject("metadata");
+        if (meta != null) {
+            JSONObject lockupMeta = meta.optJSONObject("lockupMetadataViewModel");
+            if (lockupMeta != null) {
+                JSONObject titleObj = lockupMeta.optJSONObject("title");
+                if (titleObj != null) {
+                    String content = titleObj.optString("content", "");
+                    if (!content.isEmpty()) return content;
+                }
+            }
+        }
+        return "";
     }
 
     private static String readText(JSONObject obj) {
@@ -281,16 +364,17 @@ public final class YtExtractor {
         }
     }
 
-    private static String postJson(String targetUrl, String jsonBody) throws IOException {
+    private static String postJson(String targetUrl, String jsonBody,
+                                   String userAgent, String clientId, String clientVersion) throws IOException {
         HttpURLConnection conn = (HttpURLConnection) new URL(targetUrl).openConnection();
         conn.setRequestMethod("POST");
         conn.setConnectTimeout(15000);
         conn.setReadTimeout(20000);
         conn.setDoOutput(true);
         conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-        conn.setRequestProperty("User-Agent", ANDROID_UA);
-        conn.setRequestProperty("X-YouTube-Client-Name", "3");
-        conn.setRequestProperty("X-YouTube-Client-Version", "19.29.37");
+        conn.setRequestProperty("User-Agent", userAgent);
+        conn.setRequestProperty("X-YouTube-Client-Name", clientId);
+        conn.setRequestProperty("X-YouTube-Client-Version", clientVersion);
 
         byte[] out = jsonBody.getBytes("UTF-8");
         OutputStream os = conn.getOutputStream();
