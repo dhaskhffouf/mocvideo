@@ -48,6 +48,8 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.PlaybackParameters;
@@ -72,12 +74,13 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Hai màn hình: Trang chủ (2 Tab Facebook / YouTube + Kiểm tra cập nhật) và màn xem. */
+/** Hai màn hình: Trang chủ (2 Tab Facebook / YouTube + Chạy nền YT + Cập nhật) và màn xem. */
 public class MainActivity extends Activity {
     private static final String STREAM_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
     private static final String PREFS_NAME = "mocvideo_prefs";
     private static final String KEY_PLAYBACK_SPEED = "playback_speed";
+    private static final String KEY_YT_BG_PLAY = "yt_background_play";
 
     private final Handler handler = new Handler();
     private final Map<String, FbExtractor.Video> resolved = new HashMap<String, FbExtractor.Video>();
@@ -86,9 +89,9 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
 
     // Trang chủ & 2 Tab nền tảng
-    private LinearLayout homeScreen, libraryBox;
+    private LinearLayout homeScreen, libraryBox, ytBgRow;
     private EditText linkInput;
-    private TextView openButton, libraryHeader, tabFbButton, tabYtButton, updateButton;
+    private TextView openButton, libraryHeader, tabFbButton, tabYtButton, updateButton, ytBgHomeToggle;
     private String activeTab = "fb"; // "fb" hoặc "yt"
 
     // Màn xem
@@ -100,7 +103,7 @@ public class MainActivity extends Activity {
     private ProgressBar progressBar;
     private ImageView playButton, centerPlayButton;
     private TextView titleLabel, sourceLabel, statusLabel, marksHeader, relatedHeader, downloadButton, timeNow, timeTotal, hudLabel;
-    private TextView qualityButton, speedButton, fitModeButton;
+    private TextView qualityButton, speedButton, fitModeButton, bgPlayPlayerButton;
 
     // Cử chỉ & Tai nghe Bluetooth
     private AudioManager audioManager;
@@ -109,10 +112,12 @@ public class MainActivity extends Activity {
     private int startVolume, touchSlop;
     private boolean isSwiping;
 
-    // Chất lượng & Tốc độ phát & Tràn viền
+    // Chất lượng & Tốc độ phát & Tràn viền & Chạy nền YouTube
     private String selectedQuality;
     private float playbackSpeed = 1.0f;
     private boolean cropToFill = true;
+    private boolean ytBgPlayEnabled = true;
+    private boolean currentIsYoutube = false;
     private static final float[] SPEEDS = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
     private static final String[] SPEED_LABELS = {"0.5x", "0.75x", "1x", "1.25x", "1.5x", "2x"};
 
@@ -135,11 +140,13 @@ public class MainActivity extends Activity {
         store = Store.get(this);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         playbackSpeed = prefs.getFloat(KEY_PLAYBACK_SPEED, 1.0f);
+        ytBgPlayEnabled = prefs.getBoolean(KEY_YT_BG_PLAY, true);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
         initExoPlayer();
         buildUi();
         setupMediaSession();
+        setupBackgroundServiceListener();
         if (!Downloader.anyRunning()) Downloader.delete(new File(getFilesDir(), "tmp"));
         showLastCrash();
         if (state == null) {
@@ -166,8 +173,14 @@ public class MainActivity extends Activity {
         super.onResume();
         if (currentId == null) {
             refreshLibrary();
-        } else if (mediaSession != null) {
-            mediaSession.setActive(true);
+        } else {
+            if (mediaSession != null) mediaSession.setActive(true);
+            if (exoPlayer != null && videoSurface != null) {
+                exoPlayer.setVideoSurfaceView(videoSurface);
+            }
+            if (!isPlayingNow()) {
+                PlaybackService.stop(this);
+            }
         }
         handler.removeCallbacks(tick);
         handler.post(tick);
@@ -176,9 +189,19 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         savePosition();
-        if (exoPlayer != null && exoPlayer.isPlaying()) {
-            exoPlayer.pause();
-            syncPlayState(false, false);
+        boolean keepBackground = currentId != null && currentIsYoutube && ytBgPlayEnabled && ready && isPlayingNow();
+        if (keepBackground) {
+            if (exoPlayer != null) {
+                exoPlayer.clearVideoSurface();
+            }
+            String title = titleLabel != null ? titleLabel.getText().toString() : "YouTube";
+            PlaybackService.update(this, title, true);
+        } else {
+            if (exoPlayer != null && exoPlayer.isPlaying()) {
+                exoPlayer.pause();
+                syncPlayState(false, false);
+            }
+            PlaybackService.stop(this);
         }
         handler.removeCallbacks(tick);
         super.onPause();
@@ -187,6 +210,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(hideControlsRunnable);
+        PlaybackService.setListener(null);
+        PlaybackService.stop(this);
         if (mediaSession != null) {
             mediaSession.setActive(false);
             mediaSession.release();
@@ -218,6 +243,81 @@ public class MainActivity extends Activity {
         if (currentId != null) {
             applySystemBars();
             sizeStage();
+        }
+    }
+
+    private void setupBackgroundServiceListener() {
+        PlaybackService.setListener(new PlaybackService.ControlListener() {
+            @Override
+            public void onToggleFromNotification() {
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!ready || exoPlayer == null) return;
+                        boolean nowPlaying;
+                        if (exoPlayer.isPlaying()) {
+                            exoPlayer.pause();
+                            savePosition();
+                            nowPlaying = false;
+                        } else {
+                            exoPlayer.play();
+                            applyPlaybackSpeed();
+                            nowPlaying = true;
+                        }
+                        syncPlayState(nowPlaying, false);
+                        String title = titleLabel != null ? titleLabel.getText().toString() : "YouTube";
+                        PlaybackService.update(MainActivity.this, title, nowPlaying);
+                    }
+                });
+            }
+
+            @Override
+            public void onStopFromNotification() {
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (exoPlayer != null && exoPlayer.isPlaying()) {
+                            exoPlayer.pause();
+                            savePosition();
+                            syncPlayState(false, false);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void toggleYtBackgroundPlay() {
+        ytBgPlayEnabled = !ytBgPlayEnabled;
+        prefs.edit().putBoolean(KEY_YT_BG_PLAY, ytBgPlayEnabled).apply();
+        updateBgPlayVisuals();
+        if (ytBgPlayEnabled) {
+            requestNotificationPermissionIfNeeded();
+            toast("Đã BẬT chạy nền YouTube");
+        } else {
+            PlaybackService.stop(this);
+            toast("Đã TẮT chạy nền YouTube");
+        }
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2);
+        }
+    }
+
+    private void updateBgPlayVisuals() {
+        if (ytBgHomeToggle != null) {
+            ytBgHomeToggle.setText(ytBgPlayEnabled ? "Chạy nền: BẬT" : "Chạy nền: TẮT");
+            ytBgHomeToggle.setBackground(pressable(this, ytBgPlayEnabled ? 0xFFD93025 : PANEL_HI, 16));
+            ytBgHomeToggle.setTextColor(ytBgPlayEnabled ? Color.WHITE : DIM);
+        }
+        if (bgPlayPlayerButton != null) {
+            bgPlayPlayerButton.setVisibility(currentIsYoutube ? View.VISIBLE : View.GONE);
+            bgPlayPlayerButton.setText(ytBgPlayEnabled ? "Nền: Bật" : "Nền: Tắt");
+            bgPlayPlayerButton.setBackground(pressable(this, ytBgPlayEnabled ? 0xFFD93025 : PANEL, 18));
+            bgPlayPlayerButton.setTextColor(ytBgPlayEnabled ? Color.WHITE : DIM);
         }
     }
 
@@ -333,6 +433,28 @@ public class MainActivity extends Activity {
         tabRowParams.topMargin = dp(10);
         screen.addView(tabRow, tabRowParams);
 
+        // Hàng 2.5: Thanh cài đặt chạy nền riêng cho Tab YouTube
+        ytBgRow = row(this);
+        ytBgRow.setBackground(round(this, PANEL, 12));
+        ytBgRow.setPadding(dp(12), dp(8), dp(10), dp(8));
+        ytBgRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView bgHint = label(this, "Nghe YouTube khi thoát hoặc tắt màn hình", 13, TEXT);
+        ytBgRow.addView(bgHint, new LinearLayout.LayoutParams(0, -2, 1));
+
+        ytBgHomeToggle = pill(this, "Chạy nền: BẬT", 0xFFD93025, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleYtBackgroundPlay();
+            }
+        });
+        ytBgHomeToggle.setPadding(dp(12), 0, dp(12), 0);
+        ytBgRow.addView(ytBgHomeToggle, size(this, -2, 32, 8));
+
+        LinearLayout.LayoutParams bgRowParams = new LinearLayout.LayoutParams(-1, -2);
+        bgRowParams.topMargin = dp(10);
+        ytBgRow.setVisibility(View.GONE);
+        screen.addView(ytBgRow, bgRowParams);
+
         // Hàng 3: Ô dán link theo từng tab
         LinearLayout inputRow = row(this);
         linkInput = new EditText(this);
@@ -380,6 +502,7 @@ public class MainActivity extends Activity {
         scroll.addView(libraryBox);
         screen.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         updateTabVisuals();
+        updateBgPlayVisuals();
         return screen;
     }
 
@@ -397,6 +520,9 @@ public class MainActivity extends Activity {
             tabFbButton.setTextColor(isYt ? DIM : Color.WHITE);
             tabYtButton.setBackground(pressable(this, isYt ? 0xFFD93025 : PANEL, 18));
             tabYtButton.setTextColor(isYt ? Color.WHITE : DIM);
+        }
+        if (ytBgRow != null) {
+            ytBgRow.setVisibility(isYt ? View.VISIBLE : View.GONE);
         }
         if (linkInput != null) {
             linkInput.setHint(isYt ? "Dán link YouTube (watch, shorts, youtu.be)" : "Dán link Facebook (watch, reel, video)");
@@ -481,6 +607,8 @@ public class MainActivity extends Activity {
         LinearLayout details = column(this);
         details.setPadding(dp(12), dp(6), dp(12), dp(16));
 
+        LinearLayout actionRow = row(this);
+        actionRow.setGravity(Gravity.CENTER_VERTICAL);
         downloadButton = pill(this, "Tải về chất lượng cao", PANEL, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -488,7 +616,19 @@ public class MainActivity extends Activity {
             }
         });
         downloadButton.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_download, 0, 0, 0);
-        details.addView(downloadButton, size(this, -2, 38, 0));
+        actionRow.addView(downloadButton, size(this, -2, 38, 0));
+
+        bgPlayPlayerButton = pill(this, "Nền: Bật", 0xFFD93025, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleYtBackgroundPlay();
+            }
+        });
+        bgPlayPlayerButton.setPadding(dp(12), 0, dp(12), 0);
+        bgPlayPlayerButton.setVisibility(View.GONE);
+        actionRow.addView(bgPlayPlayerButton, size(this, -2, 38, 8));
+        details.addView(actionRow);
+
         sourceLabel = label(this, "", 12, DIM);
         sourceLabel.setPadding(dp(2), dp(6), 0, 0);
         details.addView(sourceLabel);
@@ -956,8 +1096,10 @@ public class MainActivity extends Activity {
         if (fullscreen) setFullscreen(false);
         sourceSequence++;
         stopPlayer();
+        PlaybackService.stop(this);
         if (mediaSession != null) mediaSession.setActive(false);
         currentId = null;
+        currentIsYoutube = false;
         playerScreen.setVisibility(View.GONE);
         homeScreen.setVisibility(View.VISIBLE);
         refreshLibrary();
@@ -989,6 +1131,9 @@ public class MainActivity extends Activity {
         }
         activeTab = isYoutube ? "yt" : "fb";
         updateTabVisuals();
+        if (isYoutube && ytBgPlayEnabled) {
+            requestNotificationPermissionIfNeeded();
+        }
 
         hideKeyboard();
         openButton.setEnabled(false);
@@ -1043,8 +1188,14 @@ public class MainActivity extends Activity {
         resetOpenButton();
         hideKeyboard();
         stopPlayer();
+        PlaybackService.stop(this);
         store.savePosition(id, item.position, 0);
         currentId = id;
+        currentIsYoutube = YtExtractor.isYouTubeUrl(item.url);
+        updateBgPlayVisuals();
+        if (currentIsYoutube && ytBgPlayEnabled) {
+            requestNotificationPermissionIfNeeded();
+        }
         if (mediaSession != null) mediaSession.setActive(true);
         resumeAt = item.position;
         autoPlay = true;
@@ -1122,6 +1273,8 @@ public class MainActivity extends Activity {
                             sourceLabel.setText(problem);
                         } else {
                             resolved.put(item.id, found);
+                            store.upsert(found.id, item.url, found.title, found.durationMs);
+                            titleLabel.setText(FbExtractor.cleanTitle(found.title));
                             fetchThumbnail(item.id, found.thumbnail);
                             playStream(found);
                             loadRelatedVideos(found);
@@ -1193,12 +1346,15 @@ public class MainActivity extends Activity {
         if (httpDataSourceFactory == null) return;
         Map<String, String> headers = new HashMap<String, String>();
         if (isYoutube) {
-            httpDataSourceFactory.setUserAgent(YtExtractor.getActiveUserAgent());
-            headers.put("Origin", "https://m.youtube.com");
-            headers.put("Referer", "https://m.youtube.com/");
-            String cookies = YtExtractor.getCookiesFor("https://m.youtube.com/");
-            if (!cookies.isEmpty()) {
-                headers.put("Cookie", cookies);
+            String ua = YtExtractor.getActiveUserAgent(currentId);
+            httpDataSourceFactory.setUserAgent(ua);
+            if (!ua.contains("ios.youtube") && !ua.contains("youtube.vr")) {
+                headers.put("Origin", "https://m.youtube.com");
+                headers.put("Referer", "https://m.youtube.com/");
+                String cookies = YtExtractor.getCookiesFor("https://m.youtube.com/");
+                if (!cookies.isEmpty()) {
+                    headers.put("Cookie", cookies);
+                }
             }
         } else {
             httpDataSourceFactory.setUserAgent(STREAM_UA);
@@ -1218,6 +1374,7 @@ public class MainActivity extends Activity {
             updateQualityBadge(selectedQuality);
             sourceLabel.setText("Đang xem trực tiếp (" + selectedQuality + " gốc)");
             videoSurface.setVisibility(View.VISIBLE);
+            exoPlayer.setVideoSurfaceView(videoSurface);
 
             MediaSource videoSource = new ProgressiveMediaSource.Factory(dataSourceFactory)
                     .createMediaSource(MediaItem.fromUri(Uri.parse(dashVideo.url)));
@@ -1250,6 +1407,7 @@ public class MainActivity extends Activity {
     private void startExoUri(Uri uri) {
         if (exoPlayer == null) return;
         videoSurface.setVisibility(View.VISIBLE);
+        exoPlayer.setVideoSurfaceView(videoSurface);
         exoPlayer.setMediaItem(MediaItem.fromUri(uri));
         if (resumeAt > 0) {
             exoPlayer.seekTo(resumeAt);
@@ -1272,9 +1430,16 @@ public class MainActivity extends Activity {
                 .setBufferDurationsMs(15000, 50000, 1500, 3000)
                 .build();
 
+        AudioAttributes audioAttrs = new AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build();
+
         exoPlayer = new ExoPlayer.Builder(this)
                 .setMediaSourceFactory(new DefaultMediaSourceFactory(dataSourceFactory))
                 .setLoadControl(loadControl)
+                .setAudioAttributes(audioAttrs, true)
+                .setWakeMode(C.WAKE_MODE_NETWORK)
                 .build();
 
         exoPlayer.addListener(new Player.Listener() {
@@ -1315,6 +1480,7 @@ public class MainActivity extends Activity {
                     autoPlay = false;
                 } else if (state == Player.STATE_ENDED) {
                     syncPlayState(false, true);
+                    PlaybackService.stop(MainActivity.this);
                 }
             }
 
@@ -1328,6 +1494,7 @@ public class MainActivity extends Activity {
             @Override
             public void onPlayerError(PlaybackException error) {
                 ready = false;
+                PlaybackService.stop(MainActivity.this);
                 if (currentId != null) resolved.remove(currentId);
                 sourceLabel.setTextColor(ERROR);
                 sourceLabel.setText("Không phát được (" + error.getErrorCodeName() + "). "
@@ -1360,6 +1527,7 @@ public class MainActivity extends Activity {
             exoPlayer.pause();
             savePosition();
             syncPlayState(false, true);
+            PlaybackService.stop(this);
         } else {
             exoPlayer.play();
             applyPlaybackSpeed();
