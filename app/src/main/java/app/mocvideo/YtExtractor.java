@@ -1,5 +1,15 @@
 package app.mocvideo;
 
+import android.os.Handler;
+import android.os.Looper;
+import android.webkit.ConsoleMessage;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -15,30 +25,26 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** Đọc link video và tìm các phần tiếp theo từ YouTube công khai (vượt chặn bot bằng visitorData). */
+/** Đọc link video YouTube bằng trình duyệt Chromium thật (WebView ẩn) để vượt qua kiểm tra robot & poToken. */
 public final class YtExtractor {
 
+    private static final String MOBILE_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
     private static final String WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-    private static final String TV_UA = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
-    private static final String VR_UA = "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
-    private static final String IOS_UA = "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)";
 
     private static final Pattern LINK = Pattern.compile(
             "(?:https?://)?(?:[\\w-]+\\.)*(?:youtube\\.com|youtu\\.be)/[^\\s\"'<>]*",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern VIDEO_ID = Pattern.compile(
             "(?:v=|/shorts/|/embed/|/live/|youtu\\.be/)([a-zA-Z0-9_-]{11})");
-    private static final Pattern VISITOR_PATTERN = Pattern.compile(
-            "\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"|\"visitorData\"\\s*:\\s*\"([^\"]+)\"");
-
-    private static volatile String cachedVisitorData = null;
-    private static volatile long cachedVisitorTime = 0;
 
     public static boolean isYouTubeUrl(String url) {
         if (url == null) return false;
@@ -71,198 +77,346 @@ public final class YtExtractor {
         return m.find() ? m.group(1) : null;
     }
 
-    /** Lấy mã VISITOR_DATA thật từ trang embed của YouTube để xác thực phiên không phải robot. */
-    private static String fetchVisitorData(String videoId) {
-        if (cachedVisitorData != null && System.currentTimeMillis() - cachedVisitorTime < 15 * 60 * 1000L) {
-            return cachedVisitorData;
-        }
-        String[] probeUrls = new String[]{
-                "https://www.youtube.com/embed/" + videoId + "?hl=vi",
-                "https://www.youtube.com/watch?v=" + videoId + "&hl=vi"
-        };
-        for (String probe : probeUrls) {
-            try {
-                HttpURLConnection conn = (HttpURLConnection) new URL(probe).openConnection();
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(10000);
-                conn.setReadTimeout(12000);
-                conn.setRequestProperty("User-Agent", WEB_UA);
-                conn.setRequestProperty("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8");
-                if (conn.getResponseCode() == 200) {
-                    String html = readStream(conn.getInputStream());
-                    Matcher m = VISITOR_PATTERN.matcher(html);
-                    if (m.find()) {
-                        String vd = m.group(1) != null ? m.group(1) : m.group(2);
-                        if (vd != null && vd.length() > 10) {
-                            cachedVisitorData = vd;
-                            cachedVisitorTime = System.currentTimeMillis();
-                            return vd;
-                        }
-                    }
-                }
-            } catch (Exception ignored) {
-            }
-        }
-        return "";
-    }
-
     public static FbExtractor.Video extract(String link) throws IOException {
         String videoId = videoIdFromUrl(link);
         if (videoId == null) {
             throw new FbExtractor.ExtractException("Link YouTube không hợp lệ hoặc thiếu mã video.");
         }
 
-        String visitorData = fetchVisitorData(videoId);
-
-        // Thử lần lượt các client có tỷ lệ vượt chặn bot cao nhất khi đi kèm visitorData
-        String[][] clients = new String[][]{
-                {
-                        "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "85", TV_UA,
-                        "\"clientScreen\":\"EMBED\",",
-                        "\"thirdParty\":{\"embedUrl\":\"https://www.youtube.com/\"},"
-                },
-                {
-                        "ANDROID_VR", "1.56.21", "28", VR_UA,
-                        "\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"androidSdkVersion\":32,",
-                        ""
-                },
-                {
-                        "IOS", "19.29.1", "5", IOS_UA,
-                        "\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"17.5.1.21F90\",",
-                        ""
-                }
-        };
-
-        String lastError = "Không tìm thấy luồng phát trực tiếp cho video YouTube này.";
-        for (String[] c : clients) {
-            try {
-                FbExtractor.Video v = tryExtractWithClient(
-                        videoId, visitorData, c[0], c[1], c[2], c[3], c[4], c[5]);
-                if (v != null && v.hasMedia()) {
-                    return v;
-                }
-            } catch (FbExtractor.ExtractException e) {
-                lastError = e.getMessage();
-            } catch (Exception ignored) {
-            }
+        // Cách 1: Dùng WebView Chromium thật trên máy để giải mã ytInitialPlayerResponse + bắt luồng phát thật
+        FbExtractor.Video webViewVideo = extractViaHiddenWebView(videoId);
+        if (webViewVideo != null && webViewVideo.hasMedia()) {
+            return webViewVideo;
         }
-        // Xóa cache visitorData nếu tất cả đều thất bại để lần sau lấy mã mới
-        cachedVisitorData = null;
-        throw new FbExtractor.ExtractException(lastError);
+
+        // Cách 2: Dự phòng qua Piped API công khai nếu WebView không bắt kịp luồng
+        FbExtractor.Video pipedVideo = extractViaPipedFallback(videoId);
+        if (pipedVideo != null && pipedVideo.hasMedia()) {
+            return pipedVideo;
+        }
+
+        throw new FbExtractor.ExtractException("Không lấy được luồng phát video YouTube này (video có thể bị giới hạn độ tuổi hoặc riêng tư).");
     }
 
-    private static FbExtractor.Video tryExtractWithClient(
-            String videoId, String visitorData, String clientName, String clientVersion,
-            String clientHeaderId, String userAgent, String extraClientFields, String extraContextFields) throws IOException {
+    /** Nạp trang YouTube di động trong WebView ẩn để lấy dữ liệu đã giải mã chữ ký & poToken thật. */
+    private static FbExtractor.Video extractViaHiddenWebView(final String videoId) {
+        final android.app.Application app = getApplicationContext();
+        if (app == null) return null;
 
-        String vdField = (visitorData != null && !visitorData.isEmpty())
-                ? "\"visitorData\":\"" + visitorData + "\","
-                : "";
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicReference<String> playerJsonRef = new AtomicReference<String>(null);
+        final AtomicReference<String> directStreamUrlRef = new AtomicReference<String>(null);
+        final AtomicReference<String> hlsUrlRef = new AtomicReference<String>(null);
+        final AtomicReference<String> pageTitleRef = new AtomicReference<String>(null);
 
-        String payload = "{"
-                + "\"videoId\":\"" + videoId + "\","
-                + "\"contentCheckOk\":true,"
-                + "\"racyCheckOk\":true,"
-                + "\"context\":{"
-                + extraContextFields
-                + "\"client\":{"
-                + "\"clientName\":\"" + clientName + "\","
-                + "\"clientVersion\":\"" + clientVersion + "\","
-                + vdField
-                + extraClientFields
-                + "\"hl\":\"vi\",\"gl\":\"VN\""
-                + "}}}";
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        final AtomicReference<WebView> webViewHolder = new AtomicReference<WebView>(null);
 
-        String jsonRaw = postJson(
-                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-                payload, userAgent, clientHeaderId, clientVersion, visitorData);
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final WebView wv = new WebView(app);
+                    webViewHolder.set(wv);
+                    WebSettings ws = wv.getSettings();
+                    ws.setJavaScriptEnabled(true);
+                    ws.setDomStorageEnabled(true);
+                    ws.setMediaPlaybackRequiresUserGesture(false);
+                    ws.setUserAgentString(MOBILE_UA);
+                    ws.setLoadsImagesAutomatically(false);
+                    ws.setBlockNetworkImage(true);
 
-        JSONObject root;
+                    final Runnable poller = new Runnable() {
+                        int tries = 0;
+
+                        @Override
+                        public void run() {
+                            if (latch.getCount() == 0 || tries++ > 25) return;
+                            String js = "(function(){"
+                                    + "try {"
+                                    + "  var v = document.querySelector('video');"
+                                    + "  var vSrc = (v && v.currentSrc && v.currentSrc.indexOf('http') === 0) ? v.currentSrc : '';"
+                                    + "  var pr = window.ytInitialPlayerResponse || null;"
+                                    + "  return JSON.stringify({title: document.title || '', vSrc: vSrc, player: pr});"
+                                    + "} catch(e) { return ''; }"
+                                    + "})();";
+                            wv.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
+                                @Override
+                                public void onReceiveValue(String value) {
+                                    if (value == null || value.equals("null") || value.length() < 10) return;
+                                    try {
+                                        String unescaped = new JSONArray("[" + value + "]").getString(0);
+                                        if (unescaped.isEmpty()) return;
+                                        JSONObject res = new JSONObject(unescaped);
+                                        String t = res.optString("title", "");
+                                        if (!t.isEmpty()) pageTitleRef.set(t.replace(" - YouTube", "").trim());
+
+                                        String vSrc = res.optString("vSrc", "");
+                                        if (vSrc.startsWith("https://") && vSrc.contains("googlevideo.com")) {
+                                            directStreamUrlRef.set(vSrc);
+                                        }
+
+                                        JSONObject pr = res.optJSONObject("player");
+                                        if (pr != null && pr.has("streamingData")) {
+                                            playerJsonRef.set(pr.toString());
+                                            latch.countDown();
+                                            return;
+                                        }
+                                        if (directStreamUrlRef.get() != null || hlsUrlRef.get() != null) {
+                                            latch.countDown();
+                                        }
+                                    } catch (Exception ignored) {
+                                    }
+                                }
+                            });
+                            if (latch.getCount() > 0) {
+                                mainHandler.postDelayed(this, 450);
+                            }
+                        }
+                    };
+
+                    wv.setWebChromeClient(new WebChromeClient() {
+                        @Override
+                        public boolean onConsoleMessage(ConsoleMessage cm) {
+                            return true;
+                        }
+                    });
+
+                    wv.setWebViewClient(new WebViewClient() {
+                        @Override
+                        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                            try {
+                                String u = request.getUrl().toString();
+                                if (u.contains(".m3u8")) {
+                                    hlsUrlRef.set(u);
+                                    if (playerJsonRef.get() != null) latch.countDown();
+                                } else if (u.contains("googlevideo.com/videoplayback")) {
+                                    if (!u.contains("mime=audio")) {
+                                        directStreamUrlRef.set(u);
+                                    }
+                                }
+                            } catch (Exception ignored) {
+                            }
+                            return super.shouldInterceptRequest(view, request);
+                        }
+
+                        @Override
+                        public void onPageFinished(WebView view, String url) {
+                            mainHandler.post(poller);
+                        }
+                    });
+
+                    wv.loadUrl("https://m.youtube.com/watch?v=" + videoId + "&hl=vi");
+                } catch (Exception e) {
+                    latch.countDown();
+                }
+            }
+        });
+
         try {
-            root = new JSONObject(jsonRaw);
-        } catch (Exception e) {
-            return null;
+            latch.await(12, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
         }
 
-        JSONObject playability = root.optJSONObject("playabilityStatus");
-        if (playability != null) {
-            String status = playability.optString("status");
-            if (!"OK".equalsIgnoreCase(status)) {
-                String reason = playability.optString("reason", "");
-                if (!reason.isEmpty()) {
-                    throw new FbExtractor.ExtractException("YouTube: " + reason);
-                }
-                return null;
-            }
-        }
-
-        FbExtractor.Video video = new FbExtractor.Video();
-        video.platform = "yt";
-        video.id = videoId;
-        video.sourceUrl = "https://www.youtube.com/watch?v=" + videoId;
-
-        JSONObject details = root.optJSONObject("videoDetails");
-        if (details != null) {
-            video.title = details.optString("title", "YouTube " + videoId);
-            long sec = details.optLong("lengthSeconds", 0);
-            video.durationMs = sec * 1000L;
-            JSONObject thumbObj = details.optJSONObject("thumbnail");
-            JSONArray thumbs = thumbObj != null ? thumbObj.optJSONArray("thumbnails") : null;
-            if (thumbs != null && thumbs.length() > 0) {
-                JSONObject lastThumb = thumbs.optJSONObject(thumbs.length() - 1);
-                if (lastThumb != null) {
-                    video.thumbnail = lastThumb.optString("url", null);
-                }
-            }
-        }
-        if (video.title == null || video.title.isEmpty()) video.title = "YouTube " + videoId;
-
-        JSONObject streaming = root.optJSONObject("streamingData");
-        if (streaming != null) {
-            JSONArray formats = streaming.optJSONArray("formats");
-            if (formats != null) {
-                for (int i = 0; i < formats.length(); i++) {
-                    JSONObject f = formats.optJSONObject(i);
-                    if (f == null) continue;
-                    String url = f.optString("url", null);
-                    if (url == null || !url.startsWith("https://")) continue;
-                    int h = f.optInt("height", 0);
-                    if (h >= 720 && video.hdUrl == null) video.hdUrl = url;
-                    else if (video.sdUrl == null) video.sdUrl = url;
-                }
-            }
-
-            JSONArray adaptive = streaming.optJSONArray("adaptiveFormats");
-            if (adaptive != null) {
-                for (int i = 0; i < adaptive.length(); i++) {
-                    JSONObject f = adaptive.optJSONObject(i);
-                    if (f == null) continue;
-                    String url = f.optString("url", null);
-                    String mime = f.optString("mimeType", "");
-                    if (url == null || !url.startsWith("https://")) continue;
-
-                    FbExtractor.Stream s = new FbExtractor.Stream();
-                    s.url = url;
-                    s.width = f.optInt("width", 0);
-                    s.height = f.optInt("height", 0);
-                    s.bandwidth = f.optInt("bitrate", 0);
-                    s.codecs = mime;
-
-                    if (mime.startsWith("video/mp4")) {
-                        video.videoStreams.add(s);
-                    } else if (mime.startsWith("audio/mp4")) {
-                        video.audioStreams.add(s);
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                WebView wv = webViewHolder.get();
+                if (wv != null) {
+                    try {
+                        wv.stopLoading();
+                        wv.loadUrl("about:blank");
+                        wv.destroy();
+                    } catch (Exception ignored) {
                     }
                 }
             }
+        });
 
-            String hlsUrl = streaming.optString("hlsManifestUrl", null);
-            if (hlsUrl != null && hlsUrl.startsWith("https://") && video.hdUrl == null) {
-                video.hdUrl = hlsUrl;
+        // Ưu tiên phân tích từ ytInitialPlayerResponse nếu bắt được
+        String pJson = playerJsonRef.get();
+        if (pJson != null) {
+            FbExtractor.Video parsed = parsePlayerJson(videoId, pJson);
+            if (parsed != null && parsed.hasMedia()) {
+                return parsed;
             }
         }
 
-        return video.hasMedia() ? video : null;
+        // Nếu playerResponse bị ẩn URL nhưng trình duyệt đã tự phát được luồng thật
+        String hls = hlsUrlRef.get();
+        String direct = directStreamUrlRef.get();
+        if (hls != null || direct != null) {
+            FbExtractor.Video v = new FbExtractor.Video();
+            v.platform = "yt";
+            v.id = videoId;
+            v.sourceUrl = "https://www.youtube.com/watch?v=" + videoId;
+            v.title = pageTitleRef.get() != null && !pageTitleRef.get().isEmpty()
+                    ? pageTitleRef.get() : "YouTube " + videoId;
+            v.thumbnail = "https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg";
+            v.hdUrl = hls != null ? hls : direct;
+            v.sdUrl = direct != null ? direct : hls;
+            return v;
+        }
+
+        return null;
+    }
+
+    private static FbExtractor.Video parsePlayerJson(String videoId, String jsonRaw) {
+        try {
+            JSONObject root = new JSONObject(jsonRaw);
+            FbExtractor.Video video = new FbExtractor.Video();
+            video.platform = "yt";
+            video.id = videoId;
+            video.sourceUrl = "https://www.youtube.com/watch?v=" + videoId;
+
+            JSONObject details = root.optJSONObject("videoDetails");
+            if (details != null) {
+                video.title = details.optString("title", "YouTube " + videoId);
+                video.durationMs = details.optLong("lengthSeconds", 0) * 1000L;
+                JSONObject thumbObj = details.optJSONObject("thumbnail");
+                JSONArray thumbs = thumbObj != null ? thumbObj.optJSONArray("thumbnails") : null;
+                if (thumbs != null && thumbs.length() > 0) {
+                    JSONObject last = thumbs.optJSONObject(thumbs.length() - 1);
+                    if (last != null) video.thumbnail = last.optString("url", null);
+                }
+            }
+            if (video.title == null || video.title.isEmpty()) video.title = "YouTube " + videoId;
+            if (video.thumbnail == null) video.thumbnail = "https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg";
+
+            JSONObject streaming = root.optJSONObject("streamingData");
+            if (streaming != null) {
+                JSONArray formats = streaming.optJSONArray("formats");
+                if (formats != null) {
+                    for (int i = 0; i < formats.length(); i++) {
+                        JSONObject f = formats.optJSONObject(i);
+                        if (f == null) continue;
+                        String url = f.optString("url", null);
+                        if (url == null || !url.startsWith("https://")) continue;
+                        int h = f.optInt("height", 0);
+                        if (h >= 720 && video.hdUrl == null) video.hdUrl = url;
+                        else if (video.sdUrl == null) video.sdUrl = url;
+                    }
+                }
+
+                JSONArray adaptive = streaming.optJSONArray("adaptiveFormats");
+                if (adaptive != null) {
+                    for (int i = 0; i < adaptive.length(); i++) {
+                        JSONObject f = adaptive.optJSONObject(i);
+                        if (f == null) continue;
+                        String url = f.optString("url", null);
+                        String mime = f.optString("mimeType", "");
+                        if (url == null || !url.startsWith("https://")) continue;
+
+                        FbExtractor.Stream s = new FbExtractor.Stream();
+                        s.url = url;
+                        s.width = f.optInt("width", 0);
+                        s.height = f.optInt("height", 0);
+                        s.bandwidth = f.optInt("bitrate", 0);
+                        s.codecs = mime;
+
+                        if (mime.startsWith("video/mp4")) {
+                            video.videoStreams.add(s);
+                        } else if (mime.startsWith("audio/mp4")) {
+                            video.audioStreams.add(s);
+                        }
+                    }
+                }
+
+                String hlsUrl = streaming.optString("hlsManifestUrl", null);
+                if (hlsUrl != null && hlsUrl.startsWith("https://") && video.hdUrl == null) {
+                    video.hdUrl = hlsUrl;
+                }
+            }
+            return video.hasMedia() ? video : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Dự phòng gọi cụm Piped API công khai nếu WebView không lấy được luồng. */
+    private static FbExtractor.Video extractViaPipedFallback(String videoId) {
+        String[] instances = new String[]{
+                "https://pipedapi.kavin.rocks",
+                "https://pipedapi.tokhmi.xyz",
+                "https://pipedapi.moomoo.me",
+                "https://api.piped.projectsegfau.lt"
+        };
+        for (String base : instances) {
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(base + "/streams/" + videoId).openConnection();
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(10000);
+                conn.setRequestProperty("User-Agent", WEB_UA);
+                if (conn.getResponseCode() != 200) continue;
+
+                String raw = readStream(conn.getInputStream());
+                JSONObject root = new JSONObject(raw);
+                FbExtractor.Video v = new FbExtractor.Video();
+                v.platform = "yt";
+                v.id = videoId;
+                v.sourceUrl = "https://www.youtube.com/watch?v=" + videoId;
+                v.title = root.optString("title", "YouTube " + videoId);
+                v.thumbnail = root.optString("thumbnailUrl", "https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg");
+                v.durationMs = root.optLong("duration", 0) * 1000L;
+
+                String hls = root.optString("hls", null);
+                if (hls != null && hls.startsWith("http")) v.hdUrl = hls;
+
+                JSONArray videoStreams = root.optJSONArray("videoStreams");
+                if (videoStreams != null) {
+                    for (int i = 0; i < videoStreams.length(); i++) {
+                        JSONObject sObj = videoStreams.optJSONObject(i);
+                        if (sObj == null) continue;
+                        String u = sObj.optString("url", null);
+                        if (u == null || !u.startsWith("http")) continue;
+                        boolean videoOnly = sObj.optBoolean("videoOnly", true);
+                        int h = sObj.optInt("height", 0);
+                        if (!videoOnly) {
+                            if (h >= 720 && v.hdUrl == null) v.hdUrl = u;
+                            else if (v.sdUrl == null) v.sdUrl = u;
+                        } else if (sObj.optString("mimeType", "").startsWith("video/mp4")) {
+                            FbExtractor.Stream st = new FbExtractor.Stream();
+                            st.url = u;
+                            st.width = sObj.optInt("width", 0);
+                            st.height = h;
+                            st.bandwidth = sObj.optInt("bitrate", 0);
+                            st.codecs = sObj.optString("mimeType", "");
+                            v.videoStreams.add(st);
+                        }
+                    }
+                }
+
+                JSONArray audioStreams = root.optJSONArray("audioStreams");
+                if (audioStreams != null) {
+                    for (int i = 0; i < audioStreams.length(); i++) {
+                        JSONObject aObj = audioStreams.optJSONObject(i);
+                        if (aObj == null) continue;
+                        String u = aObj.optString("url", null);
+                        if (u != null && u.startsWith("http")
+                                && aObj.optString("mimeType", "").startsWith("audio/mp4")) {
+                            FbExtractor.Stream st = new FbExtractor.Stream();
+                            st.url = u;
+                            st.bandwidth = aObj.optInt("bitrate", 0);
+                            st.codecs = aObj.optString("mimeType", "");
+                            v.audioStreams.add(st);
+                        }
+                    }
+                }
+
+                if (v.hasMedia()) return v;
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static android.app.Application getApplicationContext() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            return (android.app.Application) at.getMethod("currentApplication").invoke(null);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /** Tìm danh sách video tiếp theo và video liên quan trên YouTube. */
@@ -270,24 +424,18 @@ public final class YtExtractor {
         List<FbExtractor.RelatedItem> results = new ArrayList<FbExtractor.RelatedItem>();
         if (current == null || current.id == null) return results;
 
-        String visitorData = fetchVisitorData(current.id);
-        String vdField = (visitorData != null && !visitorData.isEmpty())
-                ? "\"visitorData\":\"" + visitorData + "\","
-                : "";
-
         String payload = "{"
                 + "\"videoId\":\"" + current.id + "\","
                 + "\"context\":{\"client\":{"
                 + "\"clientName\":\"WEB\","
                 + "\"clientVersion\":\"2.20261201.00.00\","
-                + vdField
                 + "\"hl\":\"vi\",\"gl\":\"VN\""
                 + "}}}";
 
         try {
             String raw = postJson(
                     "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
-                    payload, WEB_UA, "1", "2.20261201.00.00", visitorData);
+                    payload, WEB_UA, "1", "2.20261201.00.00");
             JSONObject root = new JSONObject(raw);
 
             Set<String> seenIds = new HashSet<String>();
@@ -429,8 +577,7 @@ public final class YtExtractor {
     }
 
     private static String postJson(String targetUrl, String jsonBody,
-                                   String userAgent, String clientId, String clientVersion,
-                                   String visitorData) throws IOException {
+                                   String userAgent, String clientId, String clientVersion) throws IOException {
         HttpURLConnection conn = (HttpURLConnection) new URL(targetUrl).openConnection();
         conn.setRequestMethod("POST");
         conn.setConnectTimeout(15000);
@@ -438,13 +585,8 @@ public final class YtExtractor {
         conn.setDoOutput(true);
         conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
         conn.setRequestProperty("User-Agent", userAgent);
-        conn.setRequestProperty("Origin", "https://www.youtube.com");
-        conn.setRequestProperty("Referer", "https://www.youtube.com/");
         conn.setRequestProperty("X-YouTube-Client-Name", clientId);
         conn.setRequestProperty("X-YouTube-Client-Version", clientVersion);
-        if (visitorData != null && !visitorData.isEmpty()) {
-            conn.setRequestProperty("X-Goog-Visitor-Id", visitorData);
-        }
 
         byte[] out = jsonBody.getBytes("UTF-8");
         OutputStream os = conn.getOutputStream();
