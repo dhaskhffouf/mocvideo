@@ -57,6 +57,14 @@ final class Store extends SQLiteOpenHelper {
         }
     }
 
+    /** Cập nhật tiêu đề, thời lượng khi lấy được sau (upsert không đổi hai cột này). */
+    void setInfo(String id, String title, long duration) {
+        ContentValues v = new ContentValues();
+        if (title != null && !title.isEmpty()) v.put("title", title);
+        if (duration > 0) v.put("duration", duration);
+        if (v.size() > 0) getWritableDatabase().update("videos", v, "id=?", new String[]{id});
+    }
+
     Item item(String id) {
         List<Item> list = query("WHERE id=?", new String[]{id});
         return list.isEmpty() ? null : list.get(0);
