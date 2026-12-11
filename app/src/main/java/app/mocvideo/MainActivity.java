@@ -105,7 +105,7 @@ public class MainActivity extends Activity {
     private LinearLayout homeScreen, libraryBox, ytBgRow;
     private EditText linkInput;
     private TextView openButton, libraryHeader, tabFbButton, tabYtButton, updateButton, ytBgHomeToggle, ytLoginButton;
-    private String activeTab = "fb"; // "fb" hoặc "yt"
+    private String activeTab = "fb";
 
     // Màn xem
     private LinearLayout playerScreen, topBar, controls, marksBox, centerOverlay, relatedBox;
@@ -120,12 +120,15 @@ public class MainActivity extends Activity {
     private TextView titleLabel, sourceLabel, statusLabel, marksHeader, relatedHeader, downloadButton, timeNow, timeTotal, hudLabel;
     private TextView qualityButton, speedButton, fitModeButton, bgPlayPlayerButton;
 
-    // Trạng thái trình phát YouTube WebView (Hướng B)
+    // Trạng thái trình phát YouTube WebView
     private boolean usingYtWeb = false;
     private int ytWebPosMs = 0;
     private int ytWebDurMs = 0;
     private boolean ytWebPlaying = false;
+    private boolean ytWebUserPaused = false;
     private boolean ytWebSeekApplied = false;
+    private boolean inBackgroundMode = false;
+    private String ytSelectedQuality = "auto";
 
     // Cử chỉ & Tai nghe Bluetooth
     private AudioManager audioManager;
@@ -194,6 +197,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        inBackgroundMode = false;
+        handler.removeCallbacks(bgKeepAliveRunnable);
         if (ytWebPlayer != null) {
             ytWebPlayer.onResume();
             ytWebPlayer.resumeTimers();
@@ -206,6 +211,9 @@ public class MainActivity extends Activity {
             if (!usingYtWeb && exoPlayer != null && videoSurface != null) {
                 exoPlayer.setVideoSurfaceView(videoSurface);
             }
+            if (usingYtWeb) {
+                sizeStage();
+            }
             if (!isPlayingNow()) {
                 PlaybackService.stop(this);
             }
@@ -217,18 +225,24 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         savePosition();
-        boolean keepBackground = currentId != null && currentIsYoutube && ytBgPlayEnabled && ready && isPlayingNow();
+        boolean keepBackground = currentId != null && currentIsYoutube && ytBgPlayEnabled && ready
+                && (isPlayingNow() || (usingYtWeb && !ytWebUserPaused));
         if (keepBackground) {
+            inBackgroundMode = true;
             if (usingYtWeb && ytWebPlayer != null) {
-                // Giữ nhân Chromium tiếp tục chạy âm thanh nền
                 ytWebPlayer.onResume();
                 ytWebPlayer.resumeTimers();
+                evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;if(v.paused)v.play();}");
+                handler.removeCallbacks(bgKeepAliveRunnable);
+                handler.postDelayed(bgKeepAliveRunnable, 250);
             } else if (exoPlayer != null) {
                 exoPlayer.clearVideoSurface();
             }
             String title = titleLabel != null ? titleLabel.getText().toString() : "YouTube";
             PlaybackService.update(this, title, true);
         } else {
+            inBackgroundMode = false;
+            handler.removeCallbacks(bgKeepAliveRunnable);
             if (usingYtWeb && ytWebPlayer != null) {
                 evalYtJs("var v=document.querySelector('video');if(v&&!v.paused)v.pause();");
                 ytWebPlaying = false;
@@ -244,9 +258,48 @@ public class MainActivity extends Activity {
         super.onPause();
     }
 
+    /** Giữ nhịp phát âm thanh YouTube khi app chạy dưới nền / tắt màn hình. */
+    private final Runnable bgKeepAliveRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!inBackgroundMode || !usingYtWeb || ytWebPlayer == null || !ytBgPlayEnabled || ytWebUserPaused) {
+                return;
+            }
+            ytWebPlayer.onResume();
+            ytWebPlayer.resumeTimers();
+            String js = "(function(){"
+                    + "var v=document.querySelector('video');"
+                    + "if(!v)return '';"
+                    + "if(v.muted)v.muted=false;"
+                    + "if(v.paused && !v.ended){try{v.play();}catch(e){}}"
+                    + "return JSON.stringify({cur:Math.round((v.currentTime||0)*1000),dur:Math.round((v.duration||0)*1000),paused:v.paused});"
+                    + "})();";
+            ytWebPlayer.evaluateJavascript(js, new ValueCallback<String>() {
+                @Override
+                public void onReceiveValue(String value) {
+                    if (!inBackgroundMode || value == null || value.equals("null") || value.length() < 6) return;
+                    try {
+                        String raw = new JSONArray("[" + value + "]").getString(0);
+                        if (!raw.isEmpty()) {
+                            JSONObject o = new JSONObject(raw);
+                            ytWebPosMs = o.optInt("cur", ytWebPosMs);
+                            int d = o.optInt("dur", 0);
+                            if (d > 0) ytWebDurMs = d;
+                            ytWebPlaying = !o.optBoolean("paused", false);
+                            if (System.currentTimeMillis() - lastSave > 4000) savePosition();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+            handler.postDelayed(this, 600);
+        }
+    };
+
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(hideControlsRunnable);
+        handler.removeCallbacks(bgKeepAliveRunnable);
         PlaybackService.setListener(null);
         PlaybackService.stop(this);
         if (mediaSession != null) {
@@ -300,15 +353,21 @@ public class MainActivity extends Activity {
                         boolean nowPlaying;
                         if (usingYtWeb) {
                             if (ytWebPlaying) {
+                                ytWebUserPaused = true;
                                 evalYtJs("var v=document.querySelector('video');if(v)v.pause();");
                                 ytWebPlaying = false;
                                 savePosition();
                                 nowPlaying = false;
                             } else {
+                                ytWebUserPaused = false;
                                 evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
                                 ytWebPlaying = true;
                                 applyPlaybackSpeed();
                                 nowPlaying = true;
+                                if (inBackgroundMode) {
+                                    handler.removeCallbacks(bgKeepAliveRunnable);
+                                    handler.post(bgKeepAliveRunnable);
+                                }
                             }
                         } else {
                             if (exoPlayer == null) return;
@@ -335,6 +394,7 @@ public class MainActivity extends Activity {
                     @Override
                     public void run() {
                         if (usingYtWeb) {
+                            ytWebUserPaused = true;
                             evalYtJs("var v=document.querySelector('video');if(v)v.pause();");
                             ytWebPlaying = false;
                             savePosition();
@@ -381,6 +441,9 @@ public class MainActivity extends Activity {
             bgPlayPlayerButton.setText(ytBgPlayEnabled ? "Nền: Bật" : "Nền: Tắt");
             bgPlayPlayerButton.setBackground(pressable(this, ytBgPlayEnabled ? 0xFFD93025 : PANEL, 18));
             bgPlayPlayerButton.setTextColor(ytBgPlayEnabled ? Color.WHITE : DIM);
+        }
+        if (downloadButton != null) {
+            downloadButton.setVisibility(currentIsYoutube ? View.GONE : View.VISIBLE);
         }
     }
 
@@ -692,12 +755,12 @@ public class MainActivity extends Activity {
             exoPlayer.setVideoSurfaceView(videoSurface);
         }
 
-        // Trình phát YouTube nhân Chromium (Hướng B)
+        // Trình phát YouTube nhân Chromium sạch gọn
         ytWebPlayer = createYtWebPlayer();
         ytWebPlayer.setVisibility(View.GONE);
         stage.addView(ytWebPlayer, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
 
-        // Lớp phủ bắt toàn bộ cử chỉ chạm/vuốt trên khung video (không cho web YouTube cướp thao tác)
+        // Lớp phủ bắt cử chỉ chạm/vuốt trên khung video
         touchShield = new View(this);
         touchShield.setBackgroundColor(Color.TRANSPARENT);
         stage.addView(touchShield, new FrameLayout.LayoutParams(-1, -1));
@@ -769,7 +832,7 @@ public class MainActivity extends Activity {
         });
         bgPlayPlayerButton.setPadding(dp(12), 0, dp(12), 0);
         bgPlayPlayerButton.setVisibility(View.GONE);
-        actionRow.addView(bgPlayPlayerButton, size(this, -2, 38, 8));
+        actionRow.addView(bgPlayPlayerButton, size(this, -2, 38, 0));
         details.addView(actionRow);
 
         sourceLabel = label(this, "", 12, DIM);
@@ -800,11 +863,13 @@ public class MainActivity extends Activity {
         return screen;
     }
 
-    // ---------------------------------------------------------------- trình phát YouTube WebView (Hướng B)
+    // ---------------------------------------------------------------- trình phát YouTube WebView sạch gọn
 
     private WebView createYtWebPlayer() {
         WebView wv = new WebView(this);
         wv.setBackgroundColor(Color.BLACK);
+        wv.setVerticalScrollBarEnabled(false);
+        wv.setHorizontalScrollBarEnabled(false);
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
         WebSettings ws = wv.getSettings();
@@ -835,8 +900,17 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                if (usingYtWeb) {
+                    injectYtBgSpoofJs();
+                    injectYtCleanPlayerJs();
+                }
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 if (usingYtWeb && url != null && url.contains("youtube.com")) {
+                    injectYtBgSpoofJs();
                     injectYtCleanPlayerJs();
                 }
             }
@@ -850,21 +924,57 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void injectYtCleanPlayerJs() {
+    /** Vô hiệu hóa visibilitychange để trang m.youtube.com không tự dừng khi thoát màn hình chính. */
+    private void injectYtBgSpoofJs() {
         String js = "(function(){"
-                + "if (!document.getElementById('mocvideo-yt-style')) {"
-                + "  var st = document.createElement('style');"
+                + "if (window.__mvBgHooked) return; window.__mvBgHooked = true;"
+                + "try {"
+                + "  Object.defineProperty(document, 'hidden', { get: function(){ return false; }, configurable: true });"
+                + "  Object.defineProperty(document, 'visibilityState', { get: function(){ return 'visible'; }, configurable: true });"
+                + "  Object.defineProperty(document, 'webkitHidden', { get: function(){ return false; }, configurable: true });"
+                + "  Object.defineProperty(document, 'webkitVisibilityState', { get: function(){ return 'visible'; }, configurable: true });"
+                + "} catch(e) {}"
+                + "var stopEv = function(e){ e.stopImmediatePropagation(); };"
+                + "document.addEventListener('visibilitychange', stopEv, true);"
+                + "document.addEventListener('webkitvisibilitychange', stopEv, true);"
+                + "window.addEventListener('pagehide', stopEv, true);"
+                + "window.addEventListener('blur', stopEv, true);"
+                + "})();";
+        evalYtJs(js);
+    }
+
+    /** Xóa sạch logo YouTube, nút Mở ứng dụng, nút loa trắng, tiêu đề web; chỉ giữ khung video đen gọn gàng. */
+    private void injectYtCleanPlayerJs() {
+        String fitMode = (fullscreen && cropToFill) ? "cover" : "contain";
+        String js = "(function(){"
+                + "var css = 'html,body{background:#000!important;overflow:hidden!important;margin:0!important;padding:0!important;width:100vw!important;height:100vh!important;} "
+                + "ytm-mobile-topbar-renderer,header,.mobile-topbar-header,#header-bar,ytm-pivot-bar-renderer,"
+                + "ytm-watch-metadata,ytm-slim-video-metadata-section-renderer,ytm-item-section-renderer,"
+                + "ytm-single-column-watch-next-results-renderer,.related-chips-slot-wrapper,.watch-below-the-player,"
+                + ".ytp-chrome-top,.ytp-chrome-bottom,.ytp-gradient-top,.ytp-gradient-bottom,.ytp-pause-overlay,"
+                + ".player-controls-content,.player-controls-top,.player-controls-bottom,.player-controls-middle,"
+                + ".ytp-unmute,.ytp-unmute-inner,.ytp-unmute-icon,.ytp-unmute-text,.ytp-bezel,.ytp-bezel-text-wrapper,"
+                + ".ytp-watermark,.ytp-title,.ytp-title-channel,.ytp-large-play-button,.ytp-cued-thumbnail-overlay,"
+                + ".ytm-bottom-sheet-renderer,.ytp-ad-overlay-container,.ytp-spinner{display:none!important;opacity:0!important;visibility:hidden!important;pointer-events:none!important;} "
+                + "#player-container-id,#player,.html5-video-player,.html5-video-container{"
+                + "position:fixed!important;inset:0!important;top:0!important;left:0!important;right:0!important;bottom:0!important;"
+                + "width:100vw!important;height:100vh!important;max-width:100vw!important;max-height:100vh!important;"
+                + "margin:0!important;padding:0!important;z-index:99999!important;background:#000!important;} "
+                + "video{position:fixed!important;inset:0!important;top:0!important;left:0!important;"
+                + "width:100vw!important;height:100vh!important;max-width:100vw!important;max-height:100vh!important;"
+                + "object-fit:" + fitMode + "!important;background:#000!important;}';"
+                + "var st = document.getElementById('mocvideo-yt-style');"
+                + "if (!st) {"
+                + "  st = document.createElement('style');"
                 + "  st.id = 'mocvideo-yt-style';"
-                + "  st.innerHTML = 'html,body{background:#000!important;overflow:hidden!important;margin:0!important;padding:0!important;} "
-                + "    ytm-mobile-topbar-renderer,header,.mobile-topbar-header,ytm-pivot-bar-renderer,ytm-item-section-renderer,"
-                + "    ytm-single-column-watch-next-results-renderer,.related-chips-slot-wrapper,.watch-below-the-player,"
-                + "    .ytp-chrome-top,.ytp-chrome-bottom,.ytp-gradient-top,.ytp-gradient-bottom,.ytp-pause-overlay,"
-                + "    .player-controls-content,.ytm-bottom-sheet-renderer,.ytp-ad-overlay-container{display:none!important;opacity:0!important;} "
-                + "    #player-container-id,#player,.html5-video-player,.html5-video-container,video{"
-                + "    position:fixed!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;"
-                + "    max-width:100vw!important;max-height:100vh!important;z-index:9999!important;background:#000!important;}';"
-                + "  document.head.appendChild(st);"
+                + "  (document.head || document.documentElement).appendChild(st);"
                 + "}"
+                + "if (st.textContent !== css) st.textContent = css;"
+                + "var unmute = document.querySelector('.ytp-unmute,button[aria-label*=\"Bật tiếng\"],button[aria-label*=\"Unmute\"]');"
+                + "if (unmute) { try { unmute.click(); } catch(e){} }"
+                + "var v = document.querySelector('video');"
+                + "if (v) { v.muted = false; v.volume = 1.0; }"
+                + "window.scrollTo(0,0);"
                 + "})();";
         evalYtJs(js);
     }
@@ -874,7 +984,9 @@ public class MainActivity extends Activity {
         ytWebPosMs = resumeAt;
         ytWebDurMs = 0;
         ytWebPlaying = false;
+        ytWebUserPaused = false;
         ytWebSeekApplied = false;
+        ytSelectedQuality = "auto";
 
         if (exoPlayer != null) {
             exoPlayer.stop();
@@ -886,17 +998,18 @@ public class MainActivity extends Activity {
         ytWebPlayer.resumeTimers();
 
         updateQualityBadge("Tự động");
-        downloadButton.setEnabled(false);
-        downloadButton.setAlpha(0.5f);
-        downloadButton.setText("Phát trực tiếp YT");
+        updateBgPlayVisuals();
         sourceLabel.setTextColor(DIM);
-        sourceLabel.setText("Đang mở trình phát YouTube…");
+        sourceLabel.setText("Đang mở video YouTube…");
 
         ytWebPlayer.loadUrl("https://m.youtube.com/watch?v=" + videoId + "&hl=vi");
     }
 
     private void pollYtWebState() {
         if (!usingYtWeb || ytWebPlayer == null) return;
+        injectYtBgSpoofJs();
+        injectYtCleanPlayerJs();
+
         String js = "(function(){"
                 + "try {"
                 + "  var skip = document.querySelector('.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button');"
@@ -914,7 +1027,9 @@ public class MainActivity extends Activity {
                 + "  if (window.ytInitialPlayerResponse && window.ytInitialPlayerResponse.videoDetails && window.ytInitialPlayerResponse.videoDetails.title) {"
                 + "    title = window.ytInitialPlayerResponse.videoDetails.title;"
                 + "  }"
-                + "  return JSON.stringify({cur:cur, dur:dur, paused:v.paused, ready:v.readyState, title:title});"
+                + "  var p = document.getElementById('movie_player') || document.querySelector('.html5-video-player');"
+                + "  var qCur = (p && p.getPlaybackQuality) ? p.getPlaybackQuality() : '';"
+                + "  return JSON.stringify({cur:cur, dur:dur, paused:v.paused, ready:v.readyState, vw:v.videoWidth||0, vh:v.videoHeight||0, title:title, qCur:qCur});"
                 + "} catch(e) { return ''; }"
                 + "})();";
 
@@ -934,7 +1049,16 @@ public class MainActivity extends Activity {
                     int dur = obj.optInt("dur", 0);
                     boolean paused = obj.optBoolean("paused", true);
                     int readyState = obj.optInt("ready", 0);
+                    int vw = obj.optInt("vw", 0);
+                    int vh = obj.optInt("vh", 0);
                     String t = obj.optString("title", "");
+                    String qCur = obj.optString("qCur", "");
+
+                    if (vw > 0 && vh > 0 && (vw != videoWidth || vh != videoHeight)) {
+                        videoWidth = vw;
+                        videoHeight = vh;
+                        sizeStage();
+                    }
 
                     if (!t.isEmpty() && currentId != null) {
                         String clean = FbExtractor.cleanTitle(t);
@@ -951,13 +1075,21 @@ public class MainActivity extends Activity {
                         timeTotal.setText(time(dur));
                     }
 
+                    if (!"auto".equals(ytSelectedQuality)) {
+                        updateQualityBadge(ytQualityLabel(ytSelectedQuality));
+                    } else if (!qCur.isEmpty() && !"unknown".equals(qCur)) {
+                        updateQualityBadge("Tự động (" + ytQualityLabel(qCur) + ")");
+                    }
+
                     if (readyState >= 2 || dur > 0) {
                         if (!ready) {
                             ready = true;
-                            injectYtCleanPlayerJs();
                             applyPlaybackSpeed();
+                            if (!"auto".equals(ytSelectedQuality)) {
+                                applyYtQuality(ytSelectedQuality);
+                            }
                             sourceLabel.setText("Đang phát YouTube (" + (YtExtractor.isLoggedIn() ? "đã đăng nhập" : "chế độ chuẩn") + ")");
-                            if (autoPlay) {
+                            if (autoPlay && !ytWebUserPaused) {
                                 evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
                                 autoPlay = false;
                             }
@@ -981,6 +1113,114 @@ public class MainActivity extends Activity {
                     }
                 } catch (Exception ignored) {
                 }
+            }
+        });
+    }
+
+    private static String ytQualityLabel(String level) {
+        if (level == null || level.isEmpty() || "auto".equals(level)) return "Tự động";
+        if ("highres".equals(level)) return "4K/8K";
+        if ("hd2160".equals(level)) return "2160p";
+        if ("hd1440".equals(level)) return "1440p";
+        if ("hd1080".equals(level)) return "1080p";
+        if ("hd720".equals(level)) return "720p";
+        if ("large".equals(level)) return "480p";
+        if ("medium".equals(level)) return "360p";
+        if ("small".equals(level)) return "240p";
+        if ("tiny".equals(level)) return "144p";
+        return level;
+    }
+
+    private void applyYtQuality(String level) {
+        if (!usingYtWeb || ytWebPlayer == null) return;
+        ytSelectedQuality = level;
+        updateQualityBadge("auto".equals(level) ? "Tự động" : ytQualityLabel(level));
+        String js;
+        if ("auto".equals(level)) {
+            js = "(function(){"
+                    + "var p=document.getElementById('movie_player')||document.querySelector('.html5-video-player');"
+                    + "if(p&&p.setPlaybackQualityRange){p.setPlaybackQualityRange('tiny','highres');}"
+                    + "if(p&&p.setPlaybackQuality){p.setPlaybackQuality('default');}"
+                    + "})();";
+        } else {
+            js = "(function(){"
+                    + "var p=document.getElementById('movie_player')||document.querySelector('.html5-video-player');"
+                    + "if(p&&p.setPlaybackQualityRange){p.setPlaybackQualityRange('" + level + "','" + level + "');}"
+                    + "if(p&&p.setPlaybackQuality){p.setPlaybackQuality('" + level + "');}"
+                    + "})();";
+        }
+        evalYtJs(js);
+    }
+
+    private void askYtWebQuality() {
+        if (!usingYtWeb || ytWebPlayer == null) return;
+        String js = "(function(){"
+                + "var p=document.getElementById('movie_player')||document.querySelector('.html5-video-player');"
+                + "var levels=(p&&p.getAvailableQualityLevels)?p.getAvailableQualityLevels():[];"
+                + "var cur=(p&&p.getPlaybackQuality)?p.getPlaybackQuality():'';"
+                + "return JSON.stringify({levels:levels,cur:cur});"
+                + "})();";
+        ytWebPlayer.evaluateJavascript(js, new ValueCallback<String>() {
+            @Override
+            public void onReceiveValue(String value) {
+                if (isFinishing() || !usingYtWeb) return;
+                List<String> keys = new ArrayList<String>();
+                List<String> labels = new ArrayList<String>();
+                keys.add("auto");
+                String curDetected = "";
+                try {
+                    if (value != null && !value.equals("null") && value.length() >= 4) {
+                        String raw = new JSONArray("[" + value + "]").getString(0);
+                        JSONObject obj = new JSONObject(raw);
+                        curDetected = obj.optString("cur", "");
+                        JSONArray arr = obj.optJSONArray("levels");
+                        if (arr != null) {
+                            for (int i = 0; i < arr.length(); i++) {
+                                String lv = arr.optString(i, "");
+                                if (!lv.isEmpty() && !"auto".equals(lv) && !"unknown".equals(lv) && !keys.contains(lv)) {
+                                    keys.add(lv);
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+
+                if (keys.size() == 1) {
+                    // Fallback các mức chuẩn của YouTube nếu player chưa trả về mảng
+                    String[] defaults = {"hd1080", "hd720", "large", "medium", "small"};
+                    for (String d : defaults) keys.add(d);
+                }
+
+                int checked = 0;
+                for (int i = 0; i < keys.size(); i++) {
+                    String k = keys.get(i);
+                    if ("auto".equals(k)) {
+                        String hint = (!curDetected.isEmpty() && !"unknown".equals(curDetected))
+                                ? " (" + ytQualityLabel(curDetected) + ")" : "";
+                        labels.add("Tự động" + hint);
+                    } else {
+                        labels.add(ytQualityLabel(k) + (i == 1 ? " (Nét nhất)" : ""));
+                    }
+                    if (k.equals(ytSelectedQuality)) checked = i;
+                }
+
+                final String[] itemKeys = keys.toArray(new String[0]);
+                final String[] itemLabels = labels.toArray(new String[0]);
+                showControlsTemporarily(isPlayingNow());
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("Chất lượng video YouTube")
+                        .setSingleChoiceItems(itemLabels, checked, new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface dialog, int which) {
+                                dialog.dismiss();
+                                String chosen = itemKeys[which];
+                                applyYtQuality(chosen);
+                                toast("Đã chọn chất lượng: " + ytQualityLabel(chosen));
+                            }
+                        })
+                        .setNegativeButton("Đóng", null)
+                        .show();
             }
         });
     }
@@ -1091,17 +1331,21 @@ public class MainActivity extends Activity {
     private void handleStageTap() {
         if (!ready) {
             if (usingYtWeb) {
+                ytWebUserPaused = false;
                 evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
                 toast("Đang kích hoạt phát video…");
             }
             return;
         }
         boolean playing = isPlayingNow();
-        boolean isShowing = controls.getVisibility() == View.VISIBLE || centerOverlay.getVisibility() == View.VISIBLE;
-        if (isShowing && playing) {
+        boolean isOverlayShowing = centerOverlay.getVisibility() == View.VISIBLE
+                && (!fullscreen || controls.getVisibility() == View.VISIBLE);
+        if (isOverlayShowing) {
             handler.removeCallbacks(hideControlsRunnable);
             centerOverlay.setVisibility(View.GONE);
-            controls.setVisibility(View.GONE);
+            if (fullscreen) {
+                controls.setVisibility(View.GONE);
+            }
         } else {
             showControlsTemporarily(playing);
         }
@@ -1112,7 +1356,9 @@ public class MainActivity extends Activity {
         public void run() {
             if (ready && isPlayingNow() && !dragging) {
                 centerOverlay.setVisibility(View.GONE);
-                controls.setVisibility(View.GONE);
+                if (fullscreen) {
+                    controls.setVisibility(View.GONE);
+                }
             }
         }
     };
@@ -1216,6 +1462,7 @@ public class MainActivity extends Activity {
                 cropToFill = !cropToFill;
                 fitModeButton.setText(cropToFill ? "Tràn" : "Vừa");
                 sizeStage();
+                if (usingYtWeb) injectYtCleanPlayerJs();
                 showControlsTemporarily(isPlayingNow());
                 toast(cropToFill ? "Chế độ: Tràn viền" : "Chế độ: Vừa khung gốc");
             }
@@ -1248,7 +1495,7 @@ public class MainActivity extends Activity {
     private void askQuality() {
         if (currentId == null) return;
         if (usingYtWeb) {
-            toast("YouTube tự điều chỉnh chất lượng nét nhất theo mạng");
+            askYtWebQuality();
             return;
         }
         if (playingLocal) {
@@ -1304,8 +1551,8 @@ public class MainActivity extends Activity {
     private void updateQualityBadge(String label) {
         if (qualityButton == null) return;
         if (usingYtWeb) {
-            qualityButton.setText("Tự động");
-            qualityButton.setAlpha(0.8f);
+            qualityButton.setAlpha(1f);
+            qualityButton.setText(label != null ? label : "Tự động");
             return;
         }
         if (playingLocal) {
@@ -1365,8 +1612,8 @@ public class MainActivity extends Activity {
             DisplayMetrics screen = getResources().getDisplayMetrics();
             int width = Math.min(screen.widthPixels, screen.heightPixels);
             int tall = Math.max(screen.widthPixels, screen.heightPixels);
-            float ratio = videoWidth > 0 && videoHeight > 0 ? (float) videoHeight / videoWidth : 9f / 16;
-            p.height = Math.max(dp(180), Math.round(Math.min(width * ratio, tall * 0.52f)));
+            float ratio = videoWidth > 0 && videoHeight > 0 ? (float) videoHeight / videoWidth : 9f / 16f;
+            p.height = Math.max(dp(180), Math.round(Math.min(width * ratio, tall * 0.48f)));
             p.weight = 0;
             stage.setLayoutParams(p);
         }
@@ -1384,6 +1631,7 @@ public class MainActivity extends Activity {
                     wlp.height = sh;
                     wlp.gravity = Gravity.CENTER;
                     ytWebPlayer.setLayoutParams(wlp);
+                    injectYtCleanPlayerJs();
                     return;
                 }
 
@@ -1423,8 +1671,11 @@ public class MainActivity extends Activity {
         fullscreen = on;
         topBar.setVisibility(on ? View.GONE : View.VISIBLE);
         detailScroll.setVisibility(on ? View.GONE : View.VISIBLE);
+        if (!on) {
+            controls.setVisibility(View.VISIBLE);
+        }
         if (fitModeButton != null) {
-            fitModeButton.setVisibility(on && !usingYtWeb ? View.VISIBLE : View.GONE);
+            fitModeButton.setVisibility(on ? View.VISIBLE : View.GONE);
             fitModeButton.setText(cropToFill ? "Tràn" : "Vừa");
         }
         setRequestedOrientation(on ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -1455,6 +1706,8 @@ public class MainActivity extends Activity {
         savePosition();
         if (fullscreen) setFullscreen(false);
         sourceSequence++;
+        inBackgroundMode = false;
+        handler.removeCallbacks(bgKeepAliveRunnable);
         stopPlayer();
         PlaybackService.stop(this);
         if (mediaSession != null) mediaSession.setActive(false);
@@ -1584,7 +1837,6 @@ public class MainActivity extends Activity {
         sourceLabel.setTextColor(DIM);
         final boolean isYoutube = YtExtractor.isYouTubeUrl(item.url);
 
-        // Tab YouTube dùng trình phát nhân Chromium bọc giao diện Mốc Video (Hướng B)
         if (isYoutube) {
             playingLocal = false;
             String vid = YtExtractor.videoIdFromUrl(item.url);
@@ -1605,7 +1857,6 @@ public class MainActivity extends Activity {
             return;
         }
 
-        // Tab Facebook giữ nguyên ExoPlayer + Tải chất lượng cao
         usingYtWeb = false;
         if (ytWebPlayer != null) ytWebPlayer.setVisibility(View.GONE);
         playingLocal = fileExists(item.file);
@@ -1877,8 +2128,10 @@ public class MainActivity extends Activity {
 
         usingYtWeb = false;
         ytWebPlaying = false;
+        ytWebUserPaused = false;
         ytWebPosMs = 0;
         ytWebDurMs = 0;
+        ytSelectedQuality = "auto";
         if (ytWebPlayer != null) {
             ytWebPlayer.stopLoading();
             ytWebPlayer.loadUrl("about:blank");
@@ -1903,12 +2156,14 @@ public class MainActivity extends Activity {
         if (!ready) return;
         if (usingYtWeb) {
             if (ytWebPlaying) {
+                ytWebUserPaused = true;
                 evalYtJs("var v=document.querySelector('video');if(v)v.pause();");
                 ytWebPlaying = false;
                 savePosition();
                 syncPlayState(false, true);
                 PlaybackService.stop(this);
             } else {
+                ytWebUserPaused = false;
                 evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
                 ytWebPlaying = true;
                 applyPlaybackSpeed();
@@ -2020,6 +2275,7 @@ public class MainActivity extends Activity {
         final boolean wasPlaying = isPlayingNow();
         if (wasPlaying) {
             if (usingYtWeb) {
+                ytWebUserPaused = true;
                 evalYtJs("var v=document.querySelector('video');if(v)v.pause();");
                 ytWebPlaying = false;
             } else if (exoPlayer != null) {
@@ -2071,6 +2327,7 @@ public class MainActivity extends Activity {
             public void onDismiss(DialogInterface d) {
                 if (wasPlaying && ready && id.equals(currentId)) {
                     if (usingYtWeb) {
+                        ytWebUserPaused = false;
                         evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
                         ytWebPlaying = true;
                         applyPlaybackSpeed();
@@ -2104,6 +2361,7 @@ public class MainActivity extends Activity {
                     if (!ready) return;
                     seek(mark.at);
                     if (usingYtWeb) {
+                        ytWebUserPaused = false;
                         evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
                         ytWebPlaying = true;
                         applyPlaybackSpeed();
@@ -2310,13 +2568,12 @@ public class MainActivity extends Activity {
     private void showJob() {
         if (currentId == null) return;
         if (usingYtWeb) {
-            downloadButton.setEnabled(false);
-            downloadButton.setAlpha(0.55f);
-            downloadButton.setText("Phát trực tiếp YT");
+            downloadButton.setVisibility(View.GONE);
             progressBar.setVisibility(View.GONE);
             statusLabel.setVisibility(View.GONE);
             return;
         }
+        downloadButton.setVisibility(View.VISIBLE);
         Downloader.Job job = Downloader.jobs.get(currentId);
         boolean running = job != null && job.running;
         downloadButton.setEnabled(!running && !playingLocal);
