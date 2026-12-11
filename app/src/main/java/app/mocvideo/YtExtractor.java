@@ -107,7 +107,10 @@ public final class YtExtractor {
             JSONObject thumbObj = details.optJSONObject("thumbnail");
             JSONArray thumbs = thumbObj != null ? thumbObj.optJSONArray("thumbnails") : null;
             if (thumbs != null && thumbs.length() > 0) {
-                video.thumbnail = thumbs.getJSONObject(thumbs.length() - 1).optString("url", null);
+                JSONObject lastThumb = thumbs.optJSONObject(thumbs.length() - 1);
+                if (lastThumb != null) {
+                    video.thumbnail = lastThumb.optString("url", null);
+                }
             }
         }
         if (video.title == null || video.title.isEmpty()) video.title = "YouTube " + videoId;
