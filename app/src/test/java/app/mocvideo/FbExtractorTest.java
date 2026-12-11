@@ -1,0 +1,93 @@
+package app.mocvideo;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+
+import org.junit.Test;
+
+/**
+ * Khi Facebook đổi trang: lưu mã nguồn trang bị lỗi vào src/test/resources,
+ * viết thêm một test ở đây rồi sửa FbExtractor cho đến khi đạt.
+ */
+public class FbExtractorTest {
+
+    private String page(String name) throws IOException {
+        InputStream in = getClass().getResourceAsStream("/" + name);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        in.close();
+        return out.toString("UTF-8");
+    }
+
+    @Test
+    public void readsAllStreams() throws IOException {
+        FbExtractor.Video v = FbExtractor.parse(page("page.html"), "222222222222", "x");
+        assertEquals("222222222222", v.id);
+        assertEquals("Video đích", v.title);
+        assertEquals(61000, v.durationMs);
+        assertTrue(v.hdUrl.endsWith("T_hd.mp4"));
+        assertTrue(v.sdUrl.endsWith("T_sd.mp4"));
+        assertEquals(2, v.videoStreams.size());
+        assertEquals(1, v.audioStreams.size());
+        assertEquals(1080, v.videoStreams.get(1).shortSide());
+        assertTrue(v.videoStreams.get(0).url.endsWith("?a=1&b=2"));
+    }
+
+    @Test
+    public void picksRequestedVideo() throws IOException {
+        assertTrue(FbExtractor.parse(page("two.html"), "222222222222", "x").hdUrl.endsWith("T_hd.mp4"));
+        try {
+            FbExtractor.parse(page("two.html"), "444444444444", "x");
+            fail("không được lấy nhầm video khác");
+        } catch (FbExtractor.ExtractException expected) {
+            // đúng
+        }
+    }
+
+    @Test
+    public void readsNewDeliveryFormat() throws IOException {
+        FbExtractor.Video v = FbExtractor.parse(page("new.html"), null, "x");
+        assertEquals("333333333333", v.id);
+        assertEquals("Tiêu đề & thử", v.title);
+        assertTrue(v.hdUrl.endsWith("N_hd.mp4"));
+        assertTrue(v.sdUrl.endsWith("N_sd.mp4"));
+        assertEquals(2, v.videoStreams.size());
+    }
+
+    @Test
+    public void reportsLoginWall() {
+        try {
+            FbExtractor.parse("<html><form id=\"login_form\"></form></html>", "1", "x");
+            fail();
+        } catch (FbExtractor.ExtractException e) {
+            assertTrue(e.getMessage().contains("đăng nhập"));
+        }
+    }
+
+    @Test
+    public void findsFacebookLinks() {
+        assertEquals("https://www.facebook.com/share/v/AbC/?mibextid=x",
+                FbExtractor.findLink("Xem nè https://www.facebook.com/share/v/AbC/?mibextid=x nha"));
+        assertEquals("https://fb.watch/abc/", FbExtractor.findLink("fb.watch/abc/"));
+        assertNull(FbExtractor.findLink("https://notfacebook.com/a"));
+        assertNull(FbExtractor.findLink("https://facebook.com.evil.com/a"));
+        assertFalse(FbExtractor.isFacebookUrl("https://evil.com/?u=facebook.com"));
+    }
+
+    @Test
+    public void readsVideoIdFromLink() {
+        assertEquals("123456", FbExtractor.videoIdFromUrl("https://www.facebook.com/reel/123456"));
+        assertEquals("123456", FbExtractor.videoIdFromUrl("https://www.facebook.com/watch/?v=123456"));
+        assertEquals("123456", FbExtractor.videoIdFromUrl("https://www.facebook.com/a/videos/ten/123456/"));
+        assertNull(FbExtractor.videoIdFromUrl("https://www.facebook.com/groups/1/posts/2"));
+    }
+}

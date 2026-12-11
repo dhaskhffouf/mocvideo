@@ -1,0 +1,58 @@
+# Mốc Video
+
+App Android xem video Facebook công khai, nhớ mốc thời gian, tải về chất lượng cao.
+Viết bằng Java thuần, không dùng thư viện ngoài. Android 8 trở lên.
+
+## Mở bằng Android Studio
+
+1. Giải nén, trong Android Studio chọn **File > Open** rồi chọn thư mục `MocVideo`.
+2. Chờ Gradle sync (lần đầu cần mạng để tải Gradle 8.14.3 và Android Gradle Plugin 8.13.0).
+   Nếu thiếu SDK 36, bấm vào đường link cài đặt trong thông báo lỗi.
+3. Cắm điện thoại đã bật *Gỡ lỗi USB*, bấm **Run**.
+
+Nếu sync báo lỗi phiên bản Java: **Settings > Build, Execution, Deployment > Build Tools > Gradle >
+Gradle JDK**, chọn JDK 17 hoặc 21.
+
+## Đưa lên GitHub (làm một lần)
+
+Trong Android Studio: **Git > GitHub > Share Project on GitHub**, nhớ chọn **Private**.
+
+Hoặc tạo một kho trống trên GitHub rồi chạy:
+
+```
+git remote add origin https://github.com/TEN_CUA_BAN/MocVideo.git
+git push -u origin main
+```
+
+## Cập nhật hằng ngày
+
+```
+git pull                  # lấy bản mới nhất (Android Studio: Git > Update Project)
+git add -A
+git commit -m "Mô tả thay đổi"
+git push
+```
+
+Phát hành bản mới thì tăng `versionCode` và `versionName` trong `app/build.gradle`.
+
+## Khóa ký
+
+`signing.keystore` và `keystore.properties` là khóa đã ký file `MocVideo.apk` bạn nhận trước đó.
+Nhờ vậy bản build từ Android Studio **cài đè được**, không mất mốc đã lưu.
+
+Hai file này đã nằm trong `.gitignore` nên **không lên GitHub**. Hãy sao lưu riêng; sang máy khác
+thì tự chép vào thư mục gốc của project.
+
+## Cấu trúc
+
+| File (trong `app/src/main/java/app/mocvideo`) | Việc làm |
+|---|---|
+| `MainActivity.java` | Giao diện, trình phát, mốc thời gian |
+| `FbExtractor.java` | Đọc link video từ trang Facebook (**sửa ở đây khi Facebook đổi trang**) |
+| `Downloader.java` | Tải, ghép hình và tiếng, lưu vào `Movies/MocVideo` |
+| `Http.java` | Tải trang và tải file theo đoạn |
+| `Store.java` | Cơ sở dữ liệu SQLite |
+
+Chạy test: `./gradlew test` (Windows: `gradlew.bat test`).
+
+Chỉ tải video bạn có quyền lưu.

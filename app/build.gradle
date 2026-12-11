@@ -1,0 +1,62 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Khóa ký riêng (không nằm trên git). Không có file này thì dùng khóa debug mặc định.
+def keyFile = rootProject.file('keystore.properties')
+def keys = new Properties()
+if (keyFile.exists()) {
+    keyFile.withInputStream { keys.load(it) }
+}
+
+android {
+    namespace 'app.mocvideo'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'app.mocvideo'
+        minSdk 26
+        targetSdk 34
+        // Mỗi lần phát hành bản mới thì tăng hai số này
+        versionCode 2
+        versionName '1.1'
+    }
+
+    signingConfigs {
+        if (keyFile.exists()) {
+            mocvideo {
+                storeFile rootProject.file(keys['storeFile'])
+                storePassword keys['storePassword']
+                keyAlias keys['keyAlias']
+                keyPassword keys['keyPassword']
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            if (keyFile.exists()) signingConfig signingConfigs.mocvideo
+        }
+        release {
+            minifyEnabled false
+            if (keyFile.exists()) signingConfig signingConfigs.mocvideo
+        }
+    }
+
+    lint {
+        // App cài tay, không lên CH Play nên không bắt buộc targetSdk mới nhất
+        disable 'ExpiredTargetSdkVersion', 'OldTargetApi'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+        encoding 'UTF-8'
+    }
+}
+
+dependencies {
+    // App không dùng thư viện ngoài. Hai dòng này chỉ dành cho unit test.
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+}
