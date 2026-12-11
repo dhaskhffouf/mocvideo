@@ -51,12 +51,12 @@ keyPassword=...
 ```
 
 **Mỗi bản mới**
-1. Tăng `versionCode`, `versionName` trong `app/build.gradle`.
-2. Commit.
-3. Gõ ở Terminal: `.\gradlew phatHanh`
+1. Commit thay đổi.
+2. Gõ ở Terminal: `.\gradlew phatHanh`
 
-Lệnh này push code, build APK đã ký và tạo Release `v<versionName>` kèm APK. Nó dừng lại nếu khóa ký
-khác khóa của bản đang cài.
+Lệnh này tự tăng `versionCode`, `versionName` (2.9 -> 3.0), build APK đã ký, push code và tạo Release kèm APK.
+Nếu bạn đã tự sửa số phiên bản chưa phát hành thì nó giữ nguyên số đó. Nó dừng lại nếu khóa ký khác khóa của
+bản đang cài, còn thay đổi chưa commit, hoặc chưa có gì mới từ bản trước.
 
 ## Khóa ký
 

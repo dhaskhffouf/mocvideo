@@ -17,7 +17,7 @@ android {
         applicationId 'app.mocvideo'
         minSdk 26
         targetSdk 34
-        // Mỗi lần phát hành bản mới thì tăng hai số này
+        // .\gradlew phatHanh tự tăng hai số này (muốn nhảy số thì sửa tay trước khi chạy)
         versionCode 20
         versionName '2.9'
     }
