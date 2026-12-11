@@ -3,6 +3,7 @@ package app.mocvideo;
 import android.os.Handler;
 import android.os.Looper;
 import android.webkit.ConsoleMessage;
+import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -37,7 +38,7 @@ import org.json.JSONObject;
 /** Đọc link video YouTube bằng trình duyệt Chromium thật (WebView ẩn) để vượt qua kiểm tra robot & poToken. */
 public final class YtExtractor {
 
-    private static final String MOBILE_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+    public static final String MOBILE_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
     private static final String WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
     private static final Pattern LINK = Pattern.compile(
@@ -57,6 +58,15 @@ public final class YtExtractor {
             return false;
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    public static String getCookiesFor(String url) {
+        try {
+            String c = CookieManager.getInstance().getCookie(url);
+            return c != null ? c : "";
+        } catch (Exception e) {
+            return "";
         }
     }
 
@@ -98,6 +108,12 @@ public final class YtExtractor {
         throw new FbExtractor.ExtractException("Không lấy được luồng phát video YouTube này (video có thể bị giới hạn độ tuổi hoặc riêng tư).");
     }
 
+    private static String stripRangeParam(String url) {
+        if (url == null) return null;
+        return url.replaceAll("([?&])range=[^&]*&?", "$1")
+                .replaceAll("[?&]$", "");
+    }
+
     /** Nạp trang YouTube di động trong WebView ẩn để lấy dữ liệu đã giải mã chữ ký & poToken thật. */
     private static FbExtractor.Video extractViaHiddenWebView(final String videoId) {
         final android.app.Application app = getApplicationContext();
@@ -116,7 +132,9 @@ public final class YtExtractor {
             @Override
             public void run() {
                 try {
+                    CookieManager.getInstance().setAcceptCookie(true);
                     final WebView wv = new WebView(app);
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
                     webViewHolder.set(wv);
                     WebSettings ws = wv.getSettings();
                     ws.setJavaScriptEnabled(true);
@@ -153,7 +171,7 @@ public final class YtExtractor {
 
                                         String vSrc = res.optString("vSrc", "");
                                         if (vSrc.startsWith("https://") && vSrc.contains("googlevideo.com")) {
-                                            directStreamUrlRef.set(vSrc);
+                                            directStreamUrlRef.set(stripRangeParam(vSrc));
                                         }
 
                                         JSONObject pr = res.optJSONObject("player");
@@ -191,8 +209,8 @@ public final class YtExtractor {
                                     hlsUrlRef.set(u);
                                     if (playerJsonRef.get() != null) latch.countDown();
                                 } else if (u.contains("googlevideo.com/videoplayback")) {
-                                    if (!u.contains("mime=audio")) {
-                                        directStreamUrlRef.set(u);
+                                    if (!u.contains("mime=audio") && !u.contains("mime%3Daudio")) {
+                                        directStreamUrlRef.set(stripRangeParam(u));
                                     }
                                 }
                             } catch (Exception ignored) {
@@ -221,6 +239,10 @@ public final class YtExtractor {
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
+                try {
+                    CookieManager.getInstance().flush();
+                } catch (Exception ignored) {
+                }
                 WebView wv = webViewHolder.get();
                 if (wv != null) {
                     try {
@@ -233,7 +255,6 @@ public final class YtExtractor {
             }
         });
 
-        // Ưu tiên phân tích từ ytInitialPlayerResponse nếu bắt được
         String pJson = playerJsonRef.get();
         if (pJson != null) {
             FbExtractor.Video parsed = parsePlayerJson(videoId, pJson);
@@ -242,7 +263,6 @@ public final class YtExtractor {
             }
         }
 
-        // Nếu playerResponse bị ẩn URL nhưng trình duyệt đã tự phát được luồng thật
         String hls = hlsUrlRef.get();
         String direct = directStreamUrlRef.get();
         if (hls != null || direct != null) {

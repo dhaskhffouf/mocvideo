@@ -118,6 +118,7 @@ public class MainActivity extends Activity {
 
     private String currentId;
     private ExoPlayer exoPlayer;
+    private DefaultHttpDataSource.Factory httpDataSourceFactory;
     private DefaultDataSource.Factory dataSourceFactory;
     private boolean ready, autoPlay, playingLocal, fullscreen, dragging;
     private boolean jobWasRunning, homeWasBusy, showingPause;
@@ -1188,7 +1189,27 @@ public class MainActivity extends Activity {
         }.start();
     }
 
+    private void configureStreamHeaders(boolean isYoutube) {
+        if (httpDataSourceFactory == null) return;
+        Map<String, String> headers = new HashMap<String, String>();
+        if (isYoutube) {
+            httpDataSourceFactory.setUserAgent(YtExtractor.MOBILE_UA);
+            headers.put("Origin", "https://m.youtube.com");
+            headers.put("Referer", "https://m.youtube.com/");
+            String cookies = YtExtractor.getCookiesFor("https://m.youtube.com/");
+            if (!cookies.isEmpty()) {
+                headers.put("Cookie", cookies);
+            }
+        } else {
+            httpDataSourceFactory.setUserAgent(STREAM_UA);
+        }
+        httpDataSourceFactory.setDefaultRequestProperties(headers);
+    }
+
     private void playStream(FbExtractor.Video found) {
+        boolean isYoutube = "yt".equals(found.platform) || YtExtractor.isYouTubeUrl(found.sourceUrl);
+        configureStreamHeaders(isYoutube);
+
         FbExtractor.Stream dashVideo = found.videoStreamForLabel(selectedQuality);
         FbExtractor.Stream dashAudio = found.bestAudioStream();
 
@@ -1240,12 +1261,12 @@ public class MainActivity extends Activity {
     // ---------------------------------------------------------------- trình phát ExoPlayer
 
     private void initExoPlayer() {
-        DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
+        httpDataSourceFactory = new DefaultHttpDataSource.Factory()
                 .setUserAgent(STREAM_UA)
                 .setAllowCrossProtocolRedirects(true)
                 .setConnectTimeoutMs(20000)
                 .setReadTimeoutMs(30000);
-        dataSourceFactory = new DefaultDataSource.Factory(this, httpFactory);
+        dataSourceFactory = new DefaultDataSource.Factory(this, httpDataSourceFactory);
 
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
                 .setBufferDurationsMs(15000, 50000, 1500, 3000)
