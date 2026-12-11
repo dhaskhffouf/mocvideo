@@ -39,6 +39,7 @@ public final class FbExtractor {
         public String id;
         public String title;
         public String hdUrl, sdUrl;
+        public String thumbnail;
         public long durationMs;
         public final List<Stream> videoStreams = new ArrayList<Stream>();
         public final List<Stream> audioStreams = new ArrayList<Stream>();
@@ -166,7 +167,13 @@ public final class FbExtractor {
         }
         if (video.title == null) video.title = pageTitle(html);
         if (video.title == null) video.title = "Video " + video.id;
-        video.title = video.title.replaceAll("\\s+", " ").trim();
+        if (video.thumbnail == null) {
+            String image = metaContent(html, "og:image");
+            if (image != null && image.startsWith("https://") && image.matches("(?i).*\\.(jpg|jpeg|png).*")) {
+                video.thumbnail = image;
+            }
+        }
+        video.title = cleanTitle(video.title.replaceAll("\\s+", " ").trim());
         if (video.title.length() > 160) video.title = video.title.substring(0, 160).trim() + "…";
         return video;
     }
@@ -221,6 +228,12 @@ public final class FbExtractor {
             }
         }
 
+        if (v.thumbnail == null) {
+            JSONObject preferred = o.optJSONObject("preferred_thumbnail");
+            JSONObject image = preferred != null ? preferred.optJSONObject("image") : o.optJSONObject("thumbnailImage");
+            if (image != null && image.optString("uri").startsWith("https://")) v.thumbnail = image.optString("uri");
+        }
+
         if (v.durationMs == 0) {
             long ms = o.optLong("playable_duration_in_ms");
             if (ms == 0) ms = (long) (o.optDouble("length_in_second", 0) * 1000);
@@ -232,7 +245,9 @@ public final class FbExtractor {
             if (name instanceof String && ((String) name).length() > 0) v.title = (String) name;
             else if (desc != null && desc.optString("text").length() > 0) v.title = desc.optString("text");
         }
-        if (v.hasMedia() || v.title != null || v.durationMs > 0 || !v.audioStreams.isEmpty()) found.put(key, v);
+        if (v.hasMedia() || v.title != null || v.thumbnail != null || v.durationMs > 0 || !v.audioStreams.isEmpty()) {
+            found.put(key, v);
+        }
 
         Iterator<?> keys = o.keys();
         while (keys.hasNext()) {
@@ -312,6 +327,19 @@ public final class FbExtractor {
         s.height = h;
         s.bandwidth = bandwidth;
         list.add(s);
+    }
+
+    private static String metaContent(String html, String property) {
+        Matcher m = Pattern.compile("<meta[^>]+property=\"" + property + "\"[^>]+content=\"([^\"]*)\"").matcher(html);
+        return m.find() ? unescape(m.group(1)) : null;
+    }
+
+    /** Bỏ phần "392K views · 7.5K reactions |" mà Facebook ghép vào đầu tiêu đề. */
+    public static String cleanTitle(String title) {
+        if (title == null) return "";
+        String rest = title.replaceFirst("(?i)^[\\s\u00a0]*(?:[\\d.,]+[KMB]?[\\s\u00a0]+(?:views?|reactions?|comments?|shares?|plays?)"
+                + "[\\s\u00a0]*(?:·[\\s\u00a0]*)?)+\\|\\s*", "").trim();
+        return rest.length() > 0 ? rest : title;
     }
 
     private static String pageTitle(String html) {

@@ -47,7 +47,8 @@ thì tự chép vào thư mục gốc của project.
 
 | File (trong `app/src/main/java/app/mocvideo`) | Việc làm |
 |---|---|
-| `MainActivity.java` | Giao diện, trình phát, mốc thời gian |
+| `MainActivity.java` | Màn Trang chủ và màn xem, trình phát, mốc thời gian |
+| `Ui.java` | Màu sắc và nút bấm dùng chung |
 | `FbExtractor.java` | Đọc link video từ trang Facebook (**sửa ở đây khi Facebook đổi trang**) |
 | `Downloader.java` | Tải, ghép hình và tiếng, lưu vào `Movies/MocVideo` |
 | `Http.java` | Tải trang và tải file theo đoạn |

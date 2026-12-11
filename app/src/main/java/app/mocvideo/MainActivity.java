@@ -1,5 +1,7 @@
 package app.mocvideo;
 
+import static app.mocvideo.Ui.*;
+
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -10,9 +12,10 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
-import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
-import android.graphics.drawable.GradientDrawable;
+import android.graphics.Typeface;
 import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
@@ -20,6 +23,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.ParcelFileDescriptor;
 import android.text.InputType;
+import android.text.TextUtils;
+import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.SurfaceHolder;
@@ -27,9 +32,9 @@ import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
-import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -47,27 +52,32 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+/** Hai màn hình: Trang chủ (chọn video) và màn xem. */
 public class MainActivity extends Activity {
-    private static final int BG = 0xff101217, PANEL = 0xff191c24, ACCENT = 0xff4c8dff,
-            TEXT = 0xffe8eaf0, DIM = 0xff9aa1b1, MARK = 0xffffc24c, ERROR = 0xffff8585;
-
     private final Handler handler = new Handler();
     private final Map<String, FbExtractor.Video> resolved = new HashMap<String, FbExtractor.Video>();
+    private final Map<String, TextView> jobLabels = new HashMap<String, TextView>();
     private Store store;
 
-    private LinearLayout inputRow, controls, markRow, details, marksBox, libraryBox;
-    private EditText linkInput, noteInput;
-    private Button openButton, playButton, markButton, quickMarkButton, downloadButton;
+    // Trang chủ
+    private LinearLayout homeScreen, libraryBox;
+    private EditText linkInput;
+    private TextView openButton, libraryHeader;
+
+    // Màn xem
+    private LinearLayout playerScreen, topBar, controls, marksBox;
+    private ScrollView detailScroll;
     private FrameLayout stage;
     private VideoView video;
     private SeekBar seekBar;
-    private TextView timeLabel, titleLabel, sourceLabel, statusLabel;
     private ProgressBar progressBar;
-    private ScrollView scroll;
+    private ImageView playButton;
+    private TextView titleLabel, sourceLabel, statusLabel, marksHeader, downloadButton, timeNow, timeTotal;
 
-    private String currentId;
+    private String currentId;      // null = đang ở Trang chủ
     private MediaPlayer player;
-    private boolean ready, pendingSeek, autoPlay, playingLocal, fullscreen, dragging, jobWasRunning;
+    private boolean ready, pendingSeek, autoPlay, playingLocal, fullscreen, dragging;
+    private boolean jobWasRunning, homeWasBusy, showingPause;
     private int resumeAt, videoWidth, videoHeight;
     private long lastSave;
     private int openSequence, sourceSequence;
@@ -81,7 +91,6 @@ public class MainActivity extends Activity {
         store = Store.get(this);
         buildUi();
         if (!Downloader.anyRunning()) Downloader.delete(new File(getFilesDir(), "tmp"));
-        refreshLibrary();
         showLastCrash();
         if (state == null) handleShare(getIntent());
     }
@@ -102,6 +111,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (currentId == null) refreshLibrary();
         handler.removeCallbacks(tick);
         handler.post(tick);
     }
@@ -117,18 +127,48 @@ public class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         if (fullscreen) setFullscreen(false);
+        else if (currentId != null) showHome();
         else super.onBackPressed();
     }
 
-    // ---------------------------------------------------------------- giao diện
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && fullscreen) applySystemBars();   // sau khi đóng hộp thoại
+    }
+
+    // ---------------------------------------------------------------- dựng giao diện
 
     private void buildUi() {
-        LinearLayout root = column();
+        FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(BG);
+        root.setFocusableInTouchMode(true);   // để bàn phím không tự bật khi mở app
+        homeScreen = buildHome();
+        playerScreen = buildPlayer();
+        playerScreen.setVisibility(View.GONE);
+        root.addView(homeScreen, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(playerScreen, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(root);
+    }
 
-        inputRow = row();
-        inputRow.setPadding(dp(10), dp(8), dp(10), dp(8));
-        linkInput = input("Dán link video / reel Facebook");
+    private LinearLayout buildHome() {
+        LinearLayout screen = column(this);
+        screen.setPadding(dp(14), dp(14), dp(14), 0);
+
+        TextView name = label(this, "Mốc Video", 22, TEXT);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        screen.addView(name);
+
+        LinearLayout inputRow = row(this);
+        linkInput = new EditText(this);
+        linkInput.setHint("Dán link Facebook");
+        linkInput.setSingleLine(true);
+        linkInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        linkInput.setTextSize(14);
+        linkInput.setTextColor(TEXT);
+        linkInput.setHintTextColor(DIM);
+        linkInput.setBackground(round(this, PANEL, 20));
+        linkInput.setPadding(dp(16), 0, dp(16), 0);
         linkInput.setImeOptions(EditorInfo.IME_ACTION_GO);
         linkInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
             @Override
@@ -137,27 +177,57 @@ public class MainActivity extends Activity {
                 return true;
             }
         });
-        inputRow.addView(linkInput, new LinearLayout.LayoutParams(0, dp(46), 1));
-        inputRow.addView(button("Dán", PANEL, new View.OnClickListener() {
+        inputRow.addView(linkInput, new LinearLayout.LayoutParams(0, dp(40), 1));
+        inputRow.addView(pill(this, "Dán", PANEL, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                ClipboardManager clip = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                ClipData data = clip.getPrimaryClip();
-                if (data != null && data.getItemCount() > 0) {
-                    CharSequence text = data.getItemAt(0).coerceToText(MainActivity.this);
-                    linkInput.setText(text);
-                    openLink(String.valueOf(text));
-                }
+                pasteAndOpen();
             }
-        }));
-        openButton = button("Mở", ACCENT, new View.OnClickListener() {
+        }), size(this, -2, 40, 8));
+        openButton = pill(this, "Mở", ACCENT, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 openLink(linkInput.getText().toString());
             }
         });
-        inputRow.addView(openButton);
-        root.addView(inputRow);
+        inputRow.addView(openButton, size(this, -2, 40, 8));
+        LinearLayout.LayoutParams below = new LinearLayout.LayoutParams(-1, -2);
+        below.topMargin = dp(12);
+        screen.addView(inputRow, below);
+
+        libraryHeader = label(this, "Video đã xem", 13, DIM);
+        libraryHeader.setPadding(dp(2), dp(18), 0, 0);
+        screen.addView(libraryHeader);
+
+        ScrollView scroll = new ScrollView(this);
+        libraryBox = column(this);
+        libraryBox.setPadding(0, 0, 0, dp(16));
+        scroll.addView(libraryBox);
+        screen.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        return screen;
+    }
+
+    private LinearLayout buildPlayer() {
+        LinearLayout screen = column(this);
+
+        topBar = row(this);
+        topBar.setPadding(dp(10), dp(8), dp(10), dp(8));
+        TextView back = pill(this, "Trang chủ", PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showHome();
+            }
+        });
+        back.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_back, 0, 0, 0);
+        back.setPadding(dp(8), 0, dp(14), 0);
+        topBar.addView(back, size(this, -2, 36, 0));
+        titleLabel = label(this, "", 13, DIM);
+        titleLabel.setMaxLines(2);
+        titleLabel.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, -2, 1);
+        titleParams.leftMargin = dp(10);
+        topBar.addView(titleLabel, titleParams);
+        screen.addView(topBar);
 
         stage = new FrameLayout(this);
         stage.setBackgroundColor(Color.BLACK);
@@ -166,28 +236,60 @@ public class MainActivity extends Activity {
         stage.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                togglePlay();
+                if (!fullscreen) togglePlay();
+                else controls.setVisibility(controls.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
             }
         });
-        stage.setVisibility(View.GONE);
-        root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 0.45f));
+        screen.addView(stage, new LinearLayout.LayoutParams(-1, dp(220)));
         setUpPlayer();
 
-        controls = row();
-        controls.setPadding(dp(6), dp(2), dp(6), dp(2));
-        playButton = button("▶", PANEL, new View.OnClickListener() {
+        controls = buildControls();
+        screen.addView(controls);
+
+        detailScroll = new ScrollView(this);
+        LinearLayout details = column(this);
+        details.setPadding(dp(12), dp(6), dp(12), dp(16));
+
+        downloadButton = pill(this, "Tải về chất lượng cao", PANEL, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                togglePlay();
+                download();
             }
         });
-        controls.addView(playButton);
-        controls.addView(button("-10", PANEL, jumpBy(-10000)));
+        downloadButton.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_download, 0, 0, 0);
+        details.addView(downloadButton, size(this, -2, 38, 0));
+        sourceLabel = label(this, "", 12, DIM);
+        sourceLabel.setPadding(dp(2), dp(6), 0, 0);
+        details.addView(sourceLabel);
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setVisibility(View.GONE);
+        details.addView(progressBar, new LinearLayout.LayoutParams(-1, -2));
+        statusLabel = label(this, "", 12, DIM);
+        statusLabel.setPadding(dp(2), dp(2), 0, 0);
+        details.addView(statusLabel);
+        marksHeader = label(this, "", 13, DIM);
+        marksHeader.setPadding(dp(2), dp(14), 0, dp(2));
+        details.addView(marksHeader);
+        marksBox = column(this);
+        details.addView(marksBox);
+
+        detailScroll.addView(details);
+        screen.addView(detailScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        return screen;
+    }
+
+    private LinearLayout buildControls() {
+        LinearLayout box = column(this);
+        box.setPadding(dp(10), dp(4), dp(10), dp(6));
+
+        LinearLayout seekRow = row(this);
+        timeNow = label(this, "0:00", 12, TEXT);
         seekBar = new SeekBar(this);
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                if (fromUser) timeLabel.setText(time(value));
+                if (fromUser) timeNow.setText(time(value));
             }
 
             @Override
@@ -201,93 +303,99 @@ public class MainActivity extends Activity {
                 seek(bar.getProgress());
             }
         });
-        controls.addView(seekBar, new LinearLayout.LayoutParams(0, -2, 1));
-        timeLabel = label("0:00", 12, DIM);
-        controls.addView(timeLabel);
-        controls.addView(button("+10", PANEL, jumpBy(10000)));
-        quickMarkButton = button("+Mốc", ACCENT, new View.OnClickListener() {
+        timeTotal = label(this, "0:00", 12, DIM);
+        seekRow.addView(timeNow);
+        seekRow.addView(seekBar, new LinearLayout.LayoutParams(0, -2, 1));
+        seekRow.addView(timeTotal);
+        box.addView(seekRow, new LinearLayout.LayoutParams(-1, dp(32)));
+
+        LinearLayout buttons = row(this);
+        buttons.addView(jumpButton("-10s", -10000), size(this, -2, 40, 0));
+        playButton = icon(this, R.drawable.ic_play, ACCENT, "Phát hoặc tạm dừng", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                addMark();
+                togglePlay();
             }
         });
-        quickMarkButton.setVisibility(View.GONE);
-        controls.addView(quickMarkButton);
-        controls.addView(button("⛶", PANEL, new View.OnClickListener() {
+        buttons.addView(playButton, size(this, 52, 40, 6));
+        buttons.addView(jumpButton("+10s", 10000), size(this, -2, 40, 6));
+        buttons.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        TextView mark = pill(this, "Đánh dấu", PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                askMark();
+            }
+        });
+        mark.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_bookmark, 0, 0, 0);
+        buttons.addView(mark, size(this, -2, 40, 6));
+        buttons.addView(icon(this, R.drawable.ic_expand, PANEL, "Toàn màn hình", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 setFullscreen(!fullscreen);
             }
-        }));
-        controls.setVisibility(View.GONE);
-        root.addView(controls);
+        }), size(this, 40, 40, 6));
+        box.addView(buttons);
+        return box;
+    }
 
-        markRow = row();
-        markRow.setPadding(dp(10), dp(4), dp(10), dp(4));
-        noteInput = input("Ghi chú cho mốc (không bắt buộc)");
-        markRow.addView(noteInput, new LinearLayout.LayoutParams(0, dp(46), 1));
-        markButton = button("Đánh dấu", ACCENT, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                addMark();
-            }
-        });
-        markRow.addView(markButton);
-        markRow.setVisibility(View.GONE);
-        root.addView(markRow);
-
-        scroll = new ScrollView(this);
-        LinearLayout content = column();
-        content.setPadding(dp(10), dp(6), dp(10), dp(16));
-
-        details = column();
-        titleLabel = label("", 17, TEXT);
-        details.addView(titleLabel);
-        sourceLabel = label("", 13, DIM);
-        details.addView(sourceLabel);
-        downloadButton = button("Tải về chất lượng cao", ACCENT, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                download();
-            }
-        });
-        details.addView(downloadButton, new LinearLayout.LayoutParams(-1, dp(48)));
-        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        progressBar.setMax(100);
-        progressBar.setVisibility(View.GONE);
-        details.addView(progressBar, new LinearLayout.LayoutParams(-1, -2));
-        statusLabel = label("", 13, DIM);
-        details.addView(statusLabel);
-        marksBox = column();
-        details.addView(marksBox);
-        details.setVisibility(View.GONE);
-        content.addView(details);
-
-        content.addView(label("Video đã xem", 14, DIM));
-        libraryBox = column();
-        content.addView(libraryBox);
-        scroll.addView(content);
-        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 0.55f));
-
-        root.setFocusableInTouchMode(true);   // để bàn phím không tự bật khi mở app
-        setContentView(root);
+    /** Khung video cao vừa đúng tỉ lệ để không thừa viền đen. */
+    private void sizeStage() {
+        LinearLayout.LayoutParams p = (LinearLayout.LayoutParams) stage.getLayoutParams();
+        if (fullscreen) {
+            p.height = 0;
+            p.weight = 1;
+        } else {
+            DisplayMetrics screen = getResources().getDisplayMetrics();
+            int width = Math.min(screen.widthPixels, screen.heightPixels);
+            int tall = Math.max(screen.widthPixels, screen.heightPixels);
+            float ratio = videoWidth > 0 && videoHeight > 0 ? (float) videoHeight / videoWidth : 9f / 16;
+            p.height = Math.max(dp(180), Math.round(Math.min(width * ratio, tall * 0.52f)));
+            p.weight = 0;
+        }
+        stage.setLayoutParams(p);
     }
 
     private void setFullscreen(boolean on) {
         fullscreen = on;
-        int visibility = on ? View.GONE : View.VISIBLE;
-        inputRow.setVisibility(visibility);
-        scroll.setVisibility(visibility);
-        markRow.setVisibility(on || currentId == null ? View.GONE : View.VISIBLE);
-        quickMarkButton.setVisibility(on ? View.VISIBLE : View.GONE);
+        topBar.setVisibility(on ? View.GONE : View.VISIBLE);
+        detailScroll.setVisibility(on ? View.GONE : View.VISIBLE);
+        controls.setVisibility(View.VISIBLE);
         setRequestedOrientation(on && videoWidth > videoHeight ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
-        getWindow().getDecorView().setSystemUiVisibility(on
+        applySystemBars();
+        sizeStage();
+    }
+
+    private void applySystemBars() {
+        getWindow().getDecorView().setSystemUiVisibility(fullscreen
                 ? View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
                 | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION : 0);
     }
 
+    private void showHome() {
+        savePosition();
+        if (fullscreen) setFullscreen(false);
+        sourceSequence++;
+        stopPlayer();
+        currentId = null;
+        playerScreen.setVisibility(View.GONE);
+        homeScreen.setVisibility(View.VISIBLE);
+        refreshLibrary();
+    }
+
     // ---------------------------------------------------------------- mở video
+
+    private void pasteAndOpen() {
+        ClipboardManager clip = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        ClipData data = clip.getPrimaryClip();
+        if (data == null || data.getItemCount() == 0) {
+            toast("Chưa sao chép link nào");
+            return;
+        }
+        CharSequence text = data.getItemAt(0).coerceToText(this);
+        linkInput.setText(text);
+        openLink(String.valueOf(text));
+    }
 
     private void openLink(String text) {
         final String link = FbExtractor.findLink(text);
@@ -298,6 +406,7 @@ public class MainActivity extends Activity {
         hideKeyboard();
         openButton.setEnabled(false);
         openButton.setText("…");
+        if (currentId != null) toast("Đang mở video mới…");
         final int sequence = ++openSequence;
         new Thread() {
             @Override
@@ -323,6 +432,7 @@ public class MainActivity extends Activity {
                         savePosition();
                         resolved.put(found.id, found);
                         store.upsert(found.id, link, found.title, found.durationMs);
+                        fetchThumbnail(found.id, found.thumbnail);
                         linkInput.setText("");
                         openVideo(found.id);
                     }
@@ -344,24 +454,25 @@ public class MainActivity extends Activity {
         openSequence++;
         sourceSequence++;
         resetOpenButton();
+        hideKeyboard();
         stopPlayer();
         store.savePosition(id, item.position, 0);   // đưa video này lên đầu danh sách
         currentId = id;
         resumeAt = item.position;
         autoPlay = true;
         jobWasRunning = false;
-        titleLabel.setText(item.title);
-        noteInput.setText("");
-        details.setVisibility(View.VISIBLE);
-        stage.setVisibility(View.VISIBLE);
-        controls.setVisibility(View.VISIBLE);
-        markRow.setVisibility(View.VISIBLE);
+        videoWidth = 0;
+        videoHeight = 0;
+        titleLabel.setText(FbExtractor.cleanTitle(item.title));
+        homeScreen.setVisibility(View.GONE);
+        playerScreen.setVisibility(View.VISIBLE);
+        sizeStage();
         seekBar.setMax(Math.max(1, item.duration));
         seekBar.setProgress(item.position);
-        timeLabel.setText(time(item.position));
+        timeNow.setText(time(item.position));
+        timeTotal.setText(time(item.duration));
         refreshMarks();
-        refreshLibrary();
-        scroll.scrollTo(0, 0);
+        detailScroll.scrollTo(0, 0);
         loadSource(item);
         showJob();
     }
@@ -404,6 +515,7 @@ public class MainActivity extends Activity {
                             sourceLabel.setText(problem);
                         } else {
                             resolved.put(item.id, found);
+                            fetchThumbnail(item.id, found.thumbnail);
                             playStream(found);
                         }
                     }
@@ -418,7 +530,7 @@ public class MainActivity extends Activity {
             sourceLabel.setText("Video này không xem trực tiếp được. Bấm tải về rồi xem.");
             return;
         }
-        sourceLabel.setText("Đang xem trực tiếp. Tải về để xem bản nét nhất.");
+        sourceLabel.setText("Đang xem trực tiếp · tải về để xem nét nhất");
         video.setVisibility(View.VISIBLE);
         video.setVideoURI(Uri.parse(url));
     }
@@ -434,6 +546,7 @@ public class MainActivity extends Activity {
                 pendingSeek = false;
                 videoWidth = mp.getVideoWidth();
                 videoHeight = mp.getVideoHeight();
+                sizeStage();
                 mp.setOnSeekCompleteListener(new MediaPlayer.OnSeekCompleteListener() {
                     @Override
                     public void onSeekComplete(MediaPlayer m) {
@@ -441,7 +554,10 @@ public class MainActivity extends Activity {
                     }
                 });
                 int duration = video.getDuration();
-                if (duration > 0) seekBar.setMax(duration);
+                if (duration > 0) {
+                    seekBar.setMax(duration);
+                    timeTotal.setText(time(duration));
+                }
                 // xem gần hết rồi thì phát lại từ đầu
                 if (resumeAt > 0 && (duration <= 0 || resumeAt < duration - 3000)) seek(resumeAt);
                 if (autoPlay) video.start();
@@ -457,7 +573,7 @@ public class MainActivity extends Activity {
                 sourceLabel.setTextColor(ERROR);
                 sourceLabel.setText("Không phát được (mã " + what + "/" + extra + "). "
                         + (playingLocal ? "Hãy mở file trong Thư viện của máy."
-                        : "Chọn lại video trong danh sách, hoặc tải về rồi xem."));
+                        : "Về Trang chủ rồi chọn lại, hoặc tải về rồi xem."));
                 return true;
             }
         });
@@ -491,7 +607,6 @@ public class MainActivity extends Activity {
         if (video.isPlaying()) {
             video.pause();
             savePosition();
-            refreshLibrary();
         } else {
             video.start();
         }
@@ -514,17 +629,19 @@ public class MainActivity extends Activity {
             video.seekTo(ms);
         }
         seekBar.setProgress(ms);
-        timeLabel.setText(time(ms));
+        timeNow.setText(time(ms));
         store.savePosition(currentId, ms, duration);
     }
 
-    private View.OnClickListener jumpBy(final int delta) {
-        return new View.OnClickListener() {
+    private TextView jumpButton(String text, final int delta) {
+        TextView button = pill(this, text, PANEL, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 if (ready) seek(position() + delta);
             }
-        };
+        });
+        button.setPadding(dp(8), 0, dp(8), 0);
+        return button;
     }
 
     private void savePosition() {
@@ -537,16 +654,26 @@ public class MainActivity extends Activity {
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
-            boolean playing = ready && video.isPlaying();
-            if (ready && !dragging) {
-                int at = position();
-                seekBar.setProgress(at);
-                timeLabel.setText(time(at));
-                markButton.setText("Đánh dấu " + time(at));
-                if (playing && System.currentTimeMillis() - lastSave > 3000) savePosition();
+            boolean playing = false;
+            if (currentId == null) {
+                updateHomeJobs();
+                boolean busy = Downloader.anyRunning();
+                if (homeWasBusy && !busy) refreshLibrary();
+                homeWasBusy = busy;
+            } else {
+                playing = ready && video.isPlaying();
+                if (ready && !dragging) {
+                    int at = position();
+                    seekBar.setProgress(at);
+                    timeNow.setText(time(at));
+                    if (playing && System.currentTimeMillis() - lastSave > 3000) savePosition();
+                }
+                if (playing != showingPause) {
+                    showingPause = playing;
+                    playButton.setImageResource(playing ? R.drawable.ic_pause : R.drawable.ic_play);
+                }
+                showJob();
             }
-            playButton.setText(playing ? "❚❚" : "▶");
-            showJob();
             if (playing || Downloader.anyRunning()) {
                 getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             } else {
@@ -558,39 +685,93 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- mốc thời gian
 
-    private void addMark() {
+    /** Ghi lại thời điểm ngay khi bấm, rồi mới hỏi ghi chú. */
+    private void askMark() {
         if (currentId == null || !ready) {
             toast("Đợi video phát rồi đánh dấu");
             return;
         }
-        store.addMark(currentId, position(), noteInput.getText().toString().trim());
-        noteInput.setText("");
-        hideKeyboard();
-        refreshMarks();
-        toast("Đã lưu mốc");
+        final String id = currentId;
+        final int at = position();
+        final boolean wasPlaying = video.isPlaying();
+        if (wasPlaying) video.pause();
+
+        final EditText note = new EditText(this);
+        note.setHint("Ghi chú (không bắt buộc)");
+        note.setSingleLine(true);
+        note.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        note.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setPadding(dp(20), dp(4), dp(20), 0);
+        wrap.addView(note);
+
+        final Runnable save = new Runnable() {
+            @Override
+            public void run() {
+                store.addMark(id, at, note.getText().toString().trim());
+                if (id.equals(currentId)) refreshMarks();
+                toast("Đã lưu mốc " + time(at));
+            }
+        };
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Đánh dấu " + time(at))
+                .setView(wrap)
+                .setNegativeButton("Hủy", null)
+                .setPositiveButton("Lưu", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        save.run();
+                    }
+                })
+                .create();
+        note.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView v, int action, KeyEvent event) {
+                if (dialog.isShowing()) {
+                    save.run();
+                    dialog.dismiss();
+                }
+                return true;
+            }
+        });
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface d) {
+                if (wasPlaying && ready && id.equals(currentId)) video.start();
+            }
+        });
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        note.requestFocus();
+        dialog.show();
     }
 
     private void refreshMarks() {
         marksBox.removeAllViews();
         if (currentId == null) return;
         List<Store.Mark> marks = store.marks(currentId);
+        marksHeader.setText(marks.isEmpty() ? "Chưa có mốc. Bấm \"Đánh dấu\" khi đang xem."
+                : "Mốc đã lưu (" + marks.size() + ")");
         for (final Store.Mark mark : marks) {
-            View.OnClickListener jump = new View.OnClickListener() {
+            LinearLayout line = row(this);
+            line.setBackground(pressable(this, PANEL, 10));
+            line.setPadding(dp(12), dp(2), dp(4), dp(2));
+            line.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     if (!ready) return;
                     seek(mark.at);
                     video.start();
                 }
-            };
-            LinearLayout line = card();
-            Button chip = button(time(mark.at), BG, jump);
-            chip.setTextColor(MARK);
-            line.addView(chip);
-            TextView note = label(mark.note.length() > 0 ? mark.note : "(không ghi chú)", 15, TEXT);
-            note.setOnClickListener(jump);
+            });
+            TextView at = label(this, time(mark.at), 13, MARK);
+            at.setTypeface(Typeface.DEFAULT_BOLD);
+            at.setMinWidth(dp(56));
+            line.addView(at);
+            TextView note = label(this, mark.note.length() > 0 ? mark.note : "(không ghi chú)", 14,
+                    mark.note.length() > 0 ? TEXT : DIM);
+            note.setPadding(dp(6), dp(6), 0, dp(6));
             line.addView(note, new LinearLayout.LayoutParams(0, -2, 1));
-            line.addView(button("✕", PANEL, new View.OnClickListener() {
+            line.addView(icon(this, R.drawable.ic_close, 0, "Xóa mốc", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     confirm("Xóa mốc " + time(mark.at) + "?", new Runnable() {
@@ -601,69 +782,147 @@ public class MainActivity extends Activity {
                         }
                     });
                 }
-            }));
-            marksBox.addView(line, spaced());
+            }), size(this, 36, 36, 0));
+            marksBox.addView(line, spaced(6));
         }
     }
 
-    // ---------------------------------------------------------------- thư viện
+    // ---------------------------------------------------------------- danh sách ở Trang chủ
 
     private void refreshLibrary() {
         libraryBox.removeAllViews();
+        jobLabels.clear();
         List<Store.Item> items = store.list();
+        libraryHeader.setText(items.isEmpty() ? "Video đã xem" : "Video đã xem (" + items.size() + ")");
         if (items.isEmpty()) {
-            libraryBox.addView(label("Chưa có video. Dán link ở trên, hoặc trong app Facebook bấm "
-                    + "Chia sẻ rồi chọn Mốc Video.", 14, DIM));
+            TextView hint = label(this, "Chưa có video. Dán link ở trên, hoặc trong app Facebook bấm "
+                    + "Chia sẻ rồi chọn Mốc Video.", 14, DIM);
+            hint.setPadding(dp(2), dp(10), 0, 0);
+            libraryBox.addView(hint);
         }
-        for (final Store.Item item : items) {
-            LinearLayout line = card();
-            if (item.id.equals(currentId)) ((GradientDrawable) line.getBackground()).setStroke(dp(1), ACCENT);
-            LinearLayout info = column();
-            TextView title = label(item.title, 14, TEXT);
-            title.setMaxLines(2);
-            info.addView(title);
-            info.addView(label(time(item.position) + " / " + time(item.duration)
-                    + (fileExists(item.file) ? " · đã tải" : ""), 12, DIM));
-            ProgressBar watched = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-            watched.setMax(Math.max(1, item.duration));
-            watched.setProgress(item.position);
-            watched.setProgressTintList(ColorStateList.valueOf(ACCENT));
-            info.addView(watched, new LinearLayout.LayoutParams(-1, dp(8)));
-            info.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    openVideo(item.id);
-                }
-            });
-            line.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
-            line.addView(button("✕", PANEL, new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    confirm("Xóa video này và các mốc khỏi danh sách? File đã tải vẫn được giữ.", new Runnable() {
-                        @Override
-                        public void run() {
-                            if (item.id.equals(currentId)) closePlayer();
-                            store.delete(item.id);
-                            resolved.remove(item.id);
-                            refreshLibrary();
-                        }
-                    });
-                }
-            }));
-            libraryBox.addView(line, spaced());
+        for (Store.Item item : items) libraryBox.addView(libraryCard(item), spaced(8));
+        updateHomeJobs();
+    }
+
+    private View libraryCard(final Store.Item item) {
+        LinearLayout card = row(this);
+        card.setBackground(pressable(this, PANEL, 12));
+        card.setPadding(dp(8), dp(8), dp(2), dp(8));
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openVideo(item.id);
+            }
+        });
+
+        ImageView picture = new ImageView(this);
+        picture.setBackground(round(this, PANEL_HI, 8));
+        picture.setClipToOutline(true);
+        Bitmap bitmap = thumbnail(item.id);
+        if (bitmap != null) {
+            picture.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            picture.setImageBitmap(bitmap);
+        } else {
+            picture.setScaleType(ImageView.ScaleType.CENTER);
+            picture.setImageResource(R.drawable.ic_play);
+        }
+        card.addView(picture, size(this, 104, 64, 0));
+
+        LinearLayout info = column(this);
+        TextView title = label(this, FbExtractor.cleanTitle(item.title), 14, TEXT);
+        title.setMaxLines(2);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(title);
+        info.addView(label(this, time(item.position) + " / " + time(item.duration)
+                + (fileExists(item.file) ? " · đã tải" : ""), 12, DIM));
+        TextView job = label(this, "", 12, ACCENT);
+        job.setVisibility(View.GONE);
+        info.addView(job);
+        jobLabels.put(item.id, job);
+
+        float watched = item.duration > 0 ? Math.min(1f, (float) item.position / item.duration) : 0f;
+        LinearLayout bar = row(this);
+        bar.setBackground(round(this, PANEL_HI, 2));
+        View done = new View(this);
+        done.setBackground(round(this, ACCENT, 2));
+        bar.addView(done, new LinearLayout.LayoutParams(0, -1, watched));
+        bar.addView(new View(this), new LinearLayout.LayoutParams(0, -1, 1f - watched));
+        LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(-1, dp(3));
+        barParams.topMargin = dp(5);
+        info.addView(bar, barParams);
+
+        LinearLayout.LayoutParams infoParams = new LinearLayout.LayoutParams(0, -2, 1);
+        infoParams.leftMargin = dp(10);
+        card.addView(info, infoParams);
+
+        card.addView(icon(this, R.drawable.ic_close, 0, "Xóa video", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                confirm("Xóa video này và các mốc khỏi danh sách? File đã tải vẫn được giữ.", new Runnable() {
+                    @Override
+                    public void run() {
+                        store.delete(item.id);
+                        resolved.remove(item.id);
+                        thumbFile(item.id).delete();
+                        refreshLibrary();
+                    }
+                });
+            }
+        }), size(this, 36, 36, 0));
+        return card;
+    }
+
+    private void updateHomeJobs() {
+        for (Map.Entry<String, TextView> entry : jobLabels.entrySet()) {
+            Downloader.Job job = Downloader.jobs.get(entry.getKey());
+            boolean show = job != null && (job.running || job.failed);
+            TextView view = entry.getValue();
+            view.setVisibility(show ? View.VISIBLE : View.GONE);
+            if (show) {
+                view.setTextColor(job.failed ? ERROR : ACCENT);
+                view.setText(job.step + (job.running && job.percent >= 0 ? " " + job.percent + "%" : ""));
+            }
         }
     }
 
-    private void closePlayer() {
-        openSequence++;
-        sourceSequence++;
-        resetOpenButton();
-        stopPlayer();
-        currentId = null;
-        details.setVisibility(View.GONE);
-        stage.setVisibility(View.GONE);
-        controls.setVisibility(View.GONE);
-        markRow.setVisibility(View.GONE);
+    private File thumbFile(String id) {
+        return new File(getFilesDir(), "thumbs/" + id + ".jpg");
+    }
+
+    private Bitmap thumbnail(String id) {
+        File file = thumbFile(id);
+        if (!file.isFile()) return null;
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(file.getPath(), options);
+        options.inSampleSize = 1;
+        while (options.outWidth / (options.inSampleSize * 2) >= dp(104)) options.inSampleSize *= 2;
+        options.inJustDecodeBounds = false;
+        return BitmapFactory.decodeFile(file.getPath(), options);
+    }
+
+    private void fetchThumbnail(String id, final String url) {
+        final File target = thumbFile(id);
+        if (url == null || target.isFile()) return;
+        new Thread() {
+            @Override
+            public void run() {
+                File part = new File(target.getPath() + ".part");
+                try {
+                    target.getParentFile().mkdirs();
+                    Http.download(url, part, null);
+                    if (!part.renameTo(target)) return;
+                    handler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!isFinishing() && currentId == null) refreshLibrary();
+                        }
+                    });
+                } catch (Exception ignored) {
+                    part.delete();   // không có ảnh thì hiện biểu tượng
+                }
+            }
+        }.start();
     }
 
     // ---------------------------------------------------------------- tải về
@@ -691,16 +950,19 @@ public class MainActivity extends Activity {
         Downloader.Job job = Downloader.jobs.get(currentId);
         boolean running = job != null && job.running;
         downloadButton.setEnabled(!running && !playingLocal);
-        downloadButton.setText(playingLocal ? "Đã tải về ✓" : "Tải về chất lượng cao");
+        downloadButton.setAlpha(running || playingLocal ? 0.55f : 1f);
+        downloadButton.setText(playingLocal ? "Đã tải về" : running ? "Đang tải…" : "Tải về chất lượng cao");
         progressBar.setVisibility(running ? View.VISIBLE : View.GONE);
         if (running) {
             progressBar.setIndeterminate(job.percent < 0);
             if (job.percent >= 0) progressBar.setProgress(job.percent);
         }
-        statusLabel.setTextColor(job != null && job.failed ? ERROR : DIM);
-        statusLabel.setText(job == null ? "" : job.step
-                + (running && job.percent >= 0 ? " " + job.percent + "%" : "")
-                + (running ? "\nGiữ app đang mở cho đến khi tải xong." : ""));
+        statusLabel.setVisibility(job == null ? View.GONE : View.VISIBLE);
+        if (job != null) {
+            statusLabel.setTextColor(job.failed ? ERROR : DIM);
+            statusLabel.setText(job.step + (running && job.percent >= 0 ? " " + job.percent + "%" : "")
+                    + (running ? "\nGiữ app đang mở cho đến khi tải xong." : ""));
+        }
         // Tải xong: chuyển sang file nét mà không mất chỗ đang xem
         if (jobWasRunning && !running && job != null && !job.failed) {
             jobWasRunning = false;
@@ -711,7 +973,6 @@ public class MainActivity extends Activity {
                 stopPlayer();
                 autoPlay = wasPlaying;
                 loadSource(item);
-                refreshLibrary();
             }
         }
         jobWasRunning = running;
@@ -793,72 +1054,16 @@ public class MainActivity extends Activity {
         return e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
     }
 
-    // ---------------------------------------------------------------- tiện ích giao diện
+    // ---------------------------------------------------------------- tiện ích
 
     private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
+        return Ui.dp(this, value);
     }
 
-    private LinearLayout column() {
-        LinearLayout l = new LinearLayout(this);
-        l.setOrientation(LinearLayout.VERTICAL);
-        return l;
-    }
-
-    private LinearLayout row() {
-        LinearLayout l = new LinearLayout(this);
-        l.setGravity(Gravity.CENTER_VERTICAL);
-        return l;
-    }
-
-    private LinearLayout card() {
-        LinearLayout l = row();
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(PANEL);
-        shape.setCornerRadius(dp(8));
-        l.setBackground(shape);
-        l.setPadding(dp(8), dp(6), dp(4), dp(6));
-        return l;
-    }
-
-    private LinearLayout.LayoutParams spaced() {
+    private LinearLayout.LayoutParams spaced(int top) {
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
-        p.topMargin = dp(6);
+        p.topMargin = dp(top);
         return p;
-    }
-
-    private TextView label(String text, int sp, int color) {
-        TextView t = new TextView(this);
-        t.setText(text);
-        t.setTextSize(sp);
-        t.setTextColor(color);
-        t.setPadding(dp(4), dp(3), dp(4), dp(3));
-        return t;
-    }
-
-    private EditText input(String hint) {
-        EditText e = new EditText(this);
-        e.setHint(hint);
-        e.setSingleLine(true);
-        e.setInputType(InputType.TYPE_CLASS_TEXT);
-        e.setTextSize(14);
-        e.setTextColor(TEXT);
-        e.setHintTextColor(DIM);
-        return e;
-    }
-
-    private Button button(String text, int color, View.OnClickListener listener) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setAllCaps(false);
-        b.setTextColor(TEXT);
-        b.setBackgroundTintList(new ColorStateList(
-                new int[][]{{-android.R.attr.state_enabled}, {}}, new int[]{PANEL, color}));
-        b.setMinWidth(dp(42));
-        b.setMinimumWidth(dp(42));
-        b.setPadding(dp(8), 0, dp(8), 0);
-        b.setOnClickListener(listener);
-        return b;
     }
 
     private void confirm(String question, final Runnable action) {

@@ -64,6 +64,24 @@ public class FbExtractorTest {
     }
 
     @Test
+    public void removesViewCountsFromTitle() {
+        assertEquals("hài vãi | Review Tumlum",
+                FbExtractor.cleanTitle("392K views · 7.5K reactions | hài vãi | Review Tumlum"));
+        assertEquals("Một video", FbExtractor.cleanTitle("1,234 views | Một video"));
+        assertEquals("10 views of Hanoi | A", FbExtractor.cleanTitle("10 views of Hanoi | A"));
+        assertEquals("Tiêu đề thường", FbExtractor.cleanTitle("Tiêu đề thường"));
+    }
+
+    @Test
+    public void findsThumbnail() throws IOException {
+        String json = "{\"__typename\":\"Video\",\"id\":\"555555555\","
+                + "\"browser_native_sd_url\":\"https://video.xx.fbcdn.net/a.mp4\","
+                + "\"preferred_thumbnail\":{\"image\":{\"uri\":\"https://scontent.xx.fbcdn.net/t.jpg\"}}}";
+        String html = "<script type=\"application/json\">" + json + "</script>";
+        assertEquals("https://scontent.xx.fbcdn.net/t.jpg", FbExtractor.parse(html, "555555555", "x").thumbnail);
+    }
+
+    @Test
     public void reportsLoginWall() {
         try {
             FbExtractor.parse("<html><form id=\"login_form\"></form></html>", "1", "x");
