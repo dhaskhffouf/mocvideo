@@ -116,6 +116,8 @@ public final class YtExtractor {
         } catch (Exception ignored) {
         }
 
+        String category = null, channel = null;
+
         // 2. Lấy thêm thời lượng & tiêu đề chuẩn qua youtubei/v1/player (không cần lấy stream URL)
         try {
             String payload = "{"
@@ -136,11 +138,16 @@ public final class YtExtractor {
                     if (!t.isEmpty()) video.title = t;
                     long sec = details.optLong("lengthSeconds", 0);
                     if (sec > 0) video.durationMs = sec * 1000L;
+                    channel = details.optString("author", null);
                 }
+                JSONObject micro = root.optJSONObject("microformat");
+                micro = micro == null ? null : micro.optJSONObject("playerMicroformatRenderer");
+                if (micro != null) category = micro.optString("category", null);
             }
         } catch (Exception ignored) {
         }
 
+        video.isMusic = MediaKind.isMusic(video.title, category, channel);
         return video;
     }
 

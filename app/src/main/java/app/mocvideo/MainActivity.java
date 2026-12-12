@@ -196,7 +196,9 @@ public class MainActivity extends Activity {
 
     // Chất lượng & Tốc độ phát & Tràn viền & Chạy nền YouTube
     private String selectedQuality;
-    private float playbackSpeed = 1.0f;
+    private float playbackSpeed = 1.0f; // tốc độ đã lưu, chỉ dùng cho phim/truyện
+    private float musicSpeed = 1.0f; // nhạc luôn bắt đầu 1x, chỉnh giữa chừng chỉ áp cho bài đang nghe
+    private boolean currentIsMusic;
     private boolean cropToFill = true;
     private boolean ytBgPlayEnabled = true;
     private boolean currentIsYoutube = false;
@@ -722,7 +724,7 @@ public class MainActivity extends Activity {
         PlaybackState pb = new PlaybackState.Builder()
                 .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE
                         | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS)
-                .setState(state, pos, playbackSpeed)
+                .setState(state, pos, effectiveSpeed())
                 .build();
         mediaSession.setPlaybackState(pb);
     }
@@ -1304,7 +1306,7 @@ public class MainActivity extends Activity {
                 + "  var playBtn = document.querySelector('.ytp-large-play-button,button[aria-label*=\"Phát\"],button[aria-label*=\"Play\"]');"
                 + "  if (v.paused && playBtn && v.currentTime === 0) { try { playBtn.click(); } catch(e){} }"
                 + "  if (v.muted) v.muted = false;"
-                + "  if (v.readyState > 0 && Math.abs(v.playbackRate - " + playbackSpeed + ") > 0.01) v.playbackRate = " + playbackSpeed + ";"
+                + "  if (v.readyState > 0 && Math.abs(v.playbackRate - " + effectiveSpeed() + ") > 0.01) v.playbackRate = " + effectiveSpeed() + ";"
                 + JS_PAGE_VIDEO_ID
                 + "  var dur = (v.duration && isFinite(v.duration)) ? Math.round(v.duration * 1000) : 0;"
                 + "  var cur = (v.currentTime && isFinite(v.currentTime)) ? Math.round(v.currentTime * 1000) : 0;"
@@ -1496,6 +1498,7 @@ public class MainActivity extends Activity {
                             if (currentId == null) refreshLibrary();
                             return;
                         }
+                        refreshKind(); // có danh mục và kênh thật thì đoán lại nhạc hay phim
                         if (named) titleLabel.setText(FbExtractor.cleanTitle(found.title));
                         if (inBackgroundMode) {
                             PlaybackService.update(MainActivity.this, titleLabel.getText().toString(), ytWebPlaying);
@@ -1858,7 +1861,7 @@ public class MainActivity extends Activity {
 
         buttons.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
 
-        speedButton = pill(this, speedLabelFor(playbackSpeed), PANEL, new View.OnClickListener() {
+        speedButton = pill(this, speedButtonText(), PANEL, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 askSpeed();
@@ -2383,26 +2386,75 @@ public class MainActivity extends Activity {
         qualityButton.setText(label != null ? label : "HD");
     }
 
+    private float effectiveSpeed() {
+        return currentIsMusic ? musicSpeed : playbackSpeed;
+    }
+
+    private String speedButtonText() {
+        return speedLabelFor(effectiveSpeed()) + (currentIsMusic ? " ♪" : "");
+    }
+
+    /** Đoán nhạc hay phim/truyện cho video đang xem (người dùng đã chọn tay thì theo lựa chọn đó). */
+    private void refreshKind() {
+        boolean music = false;
+        if (currentId != null) {
+            String chosen = prefs.getString("kind:" + currentId, null);
+            if ("music".equals(chosen)) {
+                music = true;
+            } else if (!"video".equals(chosen)) {
+                FbExtractor.Video v = resolved.get(currentId);
+                Store.Item item = store.item(currentId);
+                String title = v != null && v.title != null ? v.title : (item != null ? item.title : null);
+                music = (v != null && v.isMusic) || MediaKind.isMusic(title, null, null);
+            }
+        }
+        boolean changed = music != currentIsMusic;
+        currentIsMusic = music;
+        if (changed) {
+            musicSpeed = 1.0f;
+            if (speedButton != null) speedButton.setText(speedButtonText());
+            applyPlaybackSpeed();
+        }
+    }
+
     private void askSpeed() {
+        if (currentId == null) return;
         showControlsTemporarily(isPlayingNow());
+        final float now = effectiveSpeed();
         int checked = 2;
         for (int i = 0; i < SPEEDS.length; i++) {
-            if (Math.abs(SPEEDS[i] - playbackSpeed) < 0.01f) {
+            if (Math.abs(SPEEDS[i] - now) < 0.01f) {
                 checked = i;
                 break;
             }
         }
+        final String videoId = currentId;
+        final boolean wasMusic = currentIsMusic;
         new AlertDialog.Builder(this)
-                .setTitle("Tốc độ phát")
+                .setTitle(wasMusic ? "Tốc độ phát (nhạc, không lưu)" : "Tốc độ phát")
                 .setSingleChoiceItems(SPEED_LABELS, checked, new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
                         dialog.dismiss();
-                        playbackSpeed = SPEEDS[which];
-                        prefs.edit().putFloat(KEY_PLAYBACK_SPEED, playbackSpeed).apply();
-                        speedButton.setText(SPEED_LABELS[which]);
+                        if (currentIsMusic) {
+                            musicSpeed = SPEEDS[which]; // chỉ cho bài này, bài sau về 1x
+                        } else {
+                            playbackSpeed = SPEEDS[which];
+                            prefs.edit().putFloat(KEY_PLAYBACK_SPEED, playbackSpeed).apply();
+                        }
+                        speedButton.setText(speedButtonText());
                         applyPlaybackSpeed();
                         showControlsTemporarily(isPlayingNow());
+                    }
+                })
+                .setNeutralButton(wasMusic ? "Không phải nhạc" : "Đây là nhạc", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        if (!videoId.equals(currentId)) return;
+                        prefs.edit().putString("kind:" + videoId, wasMusic ? "video" : "music").apply();
+                        refreshKind();
+                        toast(wasMusic ? "Đã chuyển thành phim/truyện: dùng tốc độ đã lưu"
+                                : "Đã đánh dấu là nhạc: luôn phát 1x");
                     }
                 })
                 .setNegativeButton("Đóng", null)
@@ -2411,12 +2463,12 @@ public class MainActivity extends Activity {
 
     private void applyPlaybackSpeed() {
         if (usingYtWeb) {
-            evalYtJs("var v=document.querySelector('video');if(v)v.playbackRate=" + playbackSpeed + ";");
+            evalYtJs("var v=document.querySelector('video');if(v)v.playbackRate=" + effectiveSpeed() + ";");
             updateMediaSessionState(isPlayingNow());
             return;
         }
         if (exoPlayer != null) {
-            exoPlayer.setPlaybackParameters(new PlaybackParameters(playbackSpeed));
+            exoPlayer.setPlaybackParameters(new PlaybackParameters(effectiveSpeed()));
             updateMediaSessionState(isPlayingNow());
         }
     }
@@ -2913,6 +2965,7 @@ public class MainActivity extends Activity {
         stopPlayer();
         if (!inBackgroundMode) PlaybackService.stop(this); // đang chạy nền thì giữ thông báo, chỉ đổi tiêu đề
         store.savePosition(id, item.position, 0);
+        boolean sameVideo = id.equals(currentId);
         currentId = id;
         currentIsYoutube = YtExtractor.isYouTubeUrl(item.url);
         updateBgPlayVisuals();
@@ -2926,7 +2979,9 @@ public class MainActivity extends Activity {
         videoWidth = 0;
         videoHeight = 0;
         selectedQuality = null;
-        if (speedButton != null) speedButton.setText(speedLabelFor(playbackSpeed));
+        if (!sameVideo) musicSpeed = 1.0f; // mỗi bài nhạc mới bắt đầu từ 1x
+        refreshKind();
+        if (speedButton != null) speedButton.setText(speedButtonText());
         titleLabel.setText(FbExtractor.cleanTitle(item.title));
         homeScreen.setVisibility(View.GONE);
         playerScreen.setVisibility(View.VISIBLE);

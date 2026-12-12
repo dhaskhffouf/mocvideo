@@ -78,6 +78,7 @@ public final class FbExtractor {
         public String hdUrl, sdUrl;
         public String thumbnail;
         public long durationMs;
+        public boolean isMusic; // YouTube: đoán từ danh mục, kênh và tiêu đề (xem MediaKind)
         public String sourceUrl;
         public String rawHtml;
         public final List<Stream> videoStreams = new ArrayList<Stream>();
