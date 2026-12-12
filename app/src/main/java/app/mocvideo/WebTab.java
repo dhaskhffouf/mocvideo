@@ -67,7 +67,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class WebTab extends LinearLayout {
     private static final String PREF_FILE = "mocvideo_web";
     private static final String K_DESKTOP = "desktop", K_ENGINE = "engine", K_ALLOW = "ad_allow", K_ASKED = "lock_asked",
-            K_GUARD = "nav_guard", HIDE_PREFIX = "hide:";
+            K_GUARD = "nav_guard", K_HISTORY = "history", K_HISTORY_ON = "history_on", HIDE_PREFIX = "hide:";
     private static final String START_PAGE = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
             + "<style>body{background:#0f1116;color:#8f97a8;font:16px sans-serif;display:flex;align-items:center;"
             + "justify-content:center;height:100vh;margin:0;text-align:center;line-height:1.6}</style></head>"
@@ -76,6 +76,7 @@ final class WebTab extends LinearLayout {
     private final Activity activity;
     private final SharedPreferences prefs;
     private final TabLock lock;
+    private final WebHistory history;
     private final AdBlocker adBlocker = new AdBlocker();
     private final Handler handler = new Handler(Looper.getMainLooper());
 
@@ -126,6 +127,17 @@ final class WebTab extends LinearLayout {
         this.activity = activity;
         this.prefs = activity.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE);
         this.lock = new TabLock(prefs);
+        this.history = new WebHistory(new WebHistory.Storage() {
+            @Override
+            public String load() {
+                return prefs.getString(K_HISTORY, null);
+            }
+
+            @Override
+            public void save(String json) {
+                prefs.edit().putString(K_HISTORY, json).apply();
+            }
+        });
         adAllow = new HashSet<String>(prefs.getStringSet(K_ALLOW, new HashSet<String>()));
         setOrientation(VERTICAL);
         setVisibility(View.GONE);
@@ -464,7 +476,14 @@ final class WebTab extends LinearLayout {
             }
 
             @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                // Cả chuyển trang thường lẫn trang đơn (SPA) đổi địa chỉ mà không tải lại
+                if (!isReload) recordVisit(url, null);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
+                recordVisit(url, view.getTitle());
                 progress.setVisibility(View.GONE);
                 showAddress(url);
                 updateNav();
@@ -487,6 +506,11 @@ final class WebTab extends LinearLayout {
             }
         });
         v.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onReceivedTitle(WebView view, String title) {
+                if (historyOn()) history.updateTitle(view.getUrl(), title);
+            }
+
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
                 progress.setProgress(Math.max(5, newProgress));
@@ -568,6 +592,151 @@ final class WebTab extends LinearLayout {
 
     private void pauseMedia() {
         web.evaluateJavascript("document.querySelectorAll('video,audio').forEach(function(m){try{m.pause()}catch(e){}})", null);
+    }
+
+    // ---------------------------------------------------------------- lịch sử
+
+    private boolean historyOn() {
+        return !locked && prefs.getBoolean(K_HISTORY_ON, true);
+    }
+
+    private void recordVisit(String url, String title) {
+        if (historyOn()) history.record(url, title, System.currentTimeMillis());
+    }
+
+    /** Hộp thoại lịch sử: tìm, chạm để mở, nút ✕ xóa từng mục, "Xóa tất cả". Tự đóng khi tab khóa lại. */
+    private void showHistory() {
+        final LinearLayout box = column(activity);
+        box.setPadding(dp(activity, 16), dp(activity, 8), dp(activity, 16), 0);
+
+        final EditText search = new EditText(activity);
+        search.setHint("Tìm trong lịch sử");
+        search.setSingleLine(true);
+        search.setTextSize(14);
+        search.setTextColor(TEXT);
+        search.setHintTextColor(DIM);
+        search.setBackground(round(activity, PANEL, 20));
+        search.setPadding(dp(activity, 16), 0, dp(activity, 16), 0);
+        box.addView(search, new LinearLayout.LayoutParams(-1, dp(activity, 40)));
+
+        final LinearLayout list = column(activity);
+        android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
+        scroll.addView(list);
+        int height = (int) (activity.getResources().getDisplayMetrics().heightPixels * 0.55f);
+        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(-1, height);
+        scrollParams.topMargin = dp(activity, 8);
+        box.addView(scroll, scrollParams);
+
+        final AlertDialog[] self = new AlertDialog[1];
+        final Runnable[] render = new Runnable[1];
+        render[0] = new Runnable() {
+            @Override
+            public void run() {
+                list.removeAllViews();
+                String filter = search.getText().toString();
+                List<WebHistory.Entry> entries = history.list(filter);
+                if (entries.isEmpty()) {
+                    TextView none = label(activity, filter.trim().isEmpty() ? "Chưa có lịch sử." : "Không tìm thấy.", 14, DIM);
+                    none.setPadding(dp(activity, 4), dp(activity, 16), 0, 0);
+                    list.addView(none);
+                    return;
+                }
+                long now = System.currentTimeMillis();
+                java.util.TimeZone zone = java.util.TimeZone.getDefault();
+                String lastDay = "";
+                int shownRows = 0;
+                for (final WebHistory.Entry e : entries) {
+                    if (shownRows++ >= 200) break; // danh sách dài thì tìm để thu hẹp
+                    String day = WebHistory.dayLabel(e.time, now, zone);
+                    if (!day.equals(lastDay)) {
+                        lastDay = day;
+                        TextView head = label(activity, day, 12, ACCENT);
+                        head.setPadding(dp(activity, 4), dp(activity, 12), 0, dp(activity, 2));
+                        list.addView(head);
+                    }
+                    LinearLayout line = row(activity);
+                    line.setBackground(pressable(activity, PANEL, 10));
+                    line.setPadding(dp(activity, 10), dp(activity, 6), 0, dp(activity, 6));
+                    line.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            if (self[0] != null) self[0].dismiss();
+                            web.loadUrl(e.url);
+                        }
+                    });
+                    LinearLayout text = column(activity);
+                    TextView title = label(activity, e.title, 14, TEXT);
+                    title.setSingleLine(true);
+                    title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                    text.addView(title);
+                    TextView sub = label(activity, e.url.replaceFirst("^https?://", ""), 11, DIM);
+                    sub.setSingleLine(true);
+                    sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                    text.addView(sub);
+                    line.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
+                    line.addView(icon(activity, R.drawable.ic_close, 0, "Xóa mục này", new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            history.remove(e.url);
+                            render[0].run();
+                        }
+                    }), size(activity, 36, 36, 0));
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                    lp.topMargin = dp(activity, 4);
+                    list.addView(line, lp);
+                }
+            }
+        };
+        search.addTextChangedListener(new android.text.TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void afterTextChanged(android.text.Editable e) {
+                render[0].run();
+            }
+        });
+        render[0].run();
+
+        AlertDialog dialog = new AlertDialog.Builder(activity)
+                .setTitle("Lịch sử duyệt web")
+                .setView(box)
+                .setNeutralButton("Xóa tất cả", null)
+                .setNegativeButton("Đóng", null)
+                .create();
+        self[0] = dialog;
+        // Khi tab có khóa, chặn chụp màn hình cả hộp thoại này (cửa sổ riêng, không nằm trong cờ của Activity)
+        if (lock.isEnabled() && dialog.getWindow() != null) {
+            dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }
+        showDialog(dialog);
+        // Giữ hộp thoại khi bấm "Xóa tất cả" để hỏi lại trước
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (history.size() == 0) {
+                    toast("Chưa có lịch sử để xóa");
+                    return;
+                }
+                showDialog(new AlertDialog.Builder(activity)
+                        .setMessage("Xóa toàn bộ lịch sử duyệt web đã lưu?")
+                        .setNegativeButton("Hủy", null)
+                        .setPositiveButton("Xóa", new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface d, int which) {
+                                history.clear();
+                                render[0].run();
+                                toast("Đã xóa lịch sử");
+                            }
+                        })
+                        .create());
+            }
+        });
     }
 
     private void go(String input) {
@@ -1021,10 +1190,27 @@ final class WebTab extends LinearLayout {
                 updateAdList();
             }
         });
+        labels.add("Lịch sử duyệt web (" + history.size() + ")");
+        actions.add(new Runnable() {
+            @Override
+            public void run() {
+                showHistory();
+            }
+        });
+        final boolean histOn = prefs.getBoolean(K_HISTORY_ON, true);
+        labels.add("Lưu lịch sử: " + (histOn ? "BẬT" : "TẮT") + " (bấm để " + (histOn ? "tắt" : "bật") + ")");
+        actions.add(new Runnable() {
+            @Override
+            public void run() {
+                prefs.edit().putBoolean(K_HISTORY_ON, !histOn).apply();
+                toast(histOn ? "Đã tắt lưu lịch sử (lịch sử cũ vẫn còn, xóa trong mục Lịch sử)" : "Đã bật lưu lịch sử");
+            }
+        });
         labels.add("Xóa lịch sử và bộ nhớ đệm");
         actions.add(new Runnable() {
             @Override
             public void run() {
+                history.clear();
                 web.clearCache(true);
                 web.clearHistory();
                 updateNav();
