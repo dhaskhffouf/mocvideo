@@ -18,8 +18,8 @@ android {
         minSdk 26
         targetSdk 34
         // .\gradlew phatHanh tự tăng hai số này (muốn nhảy số thì sửa tay trước khi chạy)
-        versionCode 22
-        versionName '3.1'
+        versionCode 23
+        versionName '3.2'
     }
 
     signingConfigs {
