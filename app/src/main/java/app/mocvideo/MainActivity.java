@@ -27,8 +27,10 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.SystemClock;
 import android.os.ParcelFileDescriptor;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -168,6 +170,18 @@ public class MainActivity extends Activity {
     private List<YtExtractor.SearchItem> searchItems = new ArrayList<YtExtractor.SearchItem>();
     private boolean searchLoading;
     private int searchSeq;
+
+    // Gợi ý từ khóa dưới ô nhập và ảnh bìa kết quả
+    private LinearLayout suggestBox;
+    private int suggestSeq;
+    private boolean suppressSuggest;
+    private ThumbLoader thumbs;
+    private final Runnable suggestRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (linkInput != null) fetchSuggestions(linkInput.getText().toString().trim());
+        }
+    };
     private final ArrayList<String> playHistory = new ArrayList<String>();
     private boolean skippingBack;
 
@@ -208,6 +222,7 @@ public class MainActivity extends Activity {
         CookieManager.getInstance().setAcceptCookie(true);
         store = Store.get(this);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        thumbs = new ThumbLoader();
         seriesMemory = new SeriesMemory(new SeriesMemory.Storage() {
             @Override
             public String load() {
@@ -402,6 +417,8 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(bgIdleRunnable);
         handler.removeCallbacks(bgKeepAliveRunnable);
         handler.removeCallbacks(sleepTick);
+        handler.removeCallbacks(suggestRunnable);
+        if (thumbs != null) thumbs.shutdown();
         PlaybackService.setListener(null);
         PlaybackService.setMediaSession(null);
         PlaybackService.stop(this);
@@ -845,6 +862,26 @@ public class MainActivity extends Activity {
                 return true;
             }
         });
+        linkInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable e) {
+                onInputChanged(e.toString());
+            }
+        });
+        linkInput.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                if (!hasFocus) hideSuggestions();
+            }
+        });
         inputRow.addView(linkInput, new LinearLayout.LayoutParams(0, dp(40), 1));
         inputRow.addView(pill(this, "Dán", PANEL, new View.OnClickListener() {
             @Override
@@ -863,6 +900,13 @@ public class MainActivity extends Activity {
         below.topMargin = dp(10);
         screen.addView(inputRow, below);
         homeInputRow = inputRow;
+
+        suggestBox = column(this);
+        suggestBox.setBackground(round(this, PANEL, 14));
+        suggestBox.setVisibility(View.GONE);
+        LinearLayout.LayoutParams suggestParams = new LinearLayout.LayoutParams(-1, -2);
+        suggestParams.topMargin = dp(6);
+        screen.addView(suggestBox, suggestParams);
 
         libraryHeader = label(this, "Video Facebook đã xem", 13, DIM);
         libraryHeader.setPadding(dp(2), dp(16), 0, 0);
@@ -921,6 +965,7 @@ public class MainActivity extends Activity {
             linkInput.setHint(isYt ? "Dán link YouTube hoặc gõ từ khóa để tìm" : "Dán link Facebook (watch, reel, video)");
         }
         if (openButton != null && openButton.isEnabled()) openButton.setText(openButtonLabel());
+        if (!isYt) hideSuggestions();
         if (webTab != null) webTab.onTabVisible(isWeb);
     }
 
@@ -2516,6 +2561,7 @@ public class MainActivity extends Activity {
 
     /** Ô nhập: link thì mở video như trước; ở tab YouTube, chữ không phải link thì đem đi tìm kiếm. */
     private void submitInput(String text) {
+        hideSuggestions();
         String t = text == null ? "" : text.trim();
         boolean searchable = "yt".equals(activeTab) && !t.isEmpty()
                 && YtExtractor.findLink(t) == null && FbExtractor.findLink(t) == null
@@ -2532,6 +2578,82 @@ public class MainActivity extends Activity {
     }
 
     // ---------------------------------------------------------------- tìm kiếm YouTube
+
+    private void onInputChanged(String text) {
+        handler.removeCallbacks(suggestRunnable);
+        suggestSeq++; // bỏ kết quả gợi ý của chữ cũ đang chờ về
+        if (suppressSuggest) return;
+        String t = text.trim();
+        if (!"yt".equals(activeTab) || t.length() < 2 || YtExtractor.findLink(t) != null
+                || FbExtractor.findLink(t) != null || YtExtractor.looksLikeUrl(t)) {
+            hideSuggestions();
+            return;
+        }
+        handler.postDelayed(suggestRunnable, 250);
+    }
+
+    private void fetchSuggestions(final String text) {
+        final int seq = ++suggestSeq;
+        new Thread() {
+            @Override
+            public void run() {
+                List<String> found;
+                try {
+                    found = YtExtractor.suggest(text);
+                } catch (Throwable e) {
+                    found = new ArrayList<String>();
+                }
+                final List<String> list = found;
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing() || seq != suggestSeq || !"yt".equals(activeTab)) return;
+                        showSuggestions(list);
+                    }
+                });
+            }
+        }.start();
+    }
+
+    private void hideSuggestions() {
+        suggestSeq++;
+        handler.removeCallbacks(suggestRunnable);
+        if (suggestBox == null) return;
+        suggestBox.removeAllViews();
+        suggestBox.setVisibility(View.GONE);
+    }
+
+    private void showSuggestions(List<String> list) {
+        suggestBox.removeAllViews();
+        if (list.isEmpty()) {
+            suggestBox.setVisibility(View.GONE);
+            return;
+        }
+        for (final String suggestion : list) {
+            TextView row = label(this, suggestion, 14, TEXT);
+            row.setSingleLine(true);
+            row.setEllipsize(TextUtils.TruncateAt.END);
+            row.setPadding(dp(16), dp(11), dp(16), dp(11));
+            row.setBackground(pressable(this, PANEL, 14));
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    pickSuggestion(suggestion);
+                }
+            });
+            suggestBox.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        }
+        suggestBox.setVisibility(View.VISIBLE);
+    }
+
+    private void pickSuggestion(String suggestion) {
+        suppressSuggest = true;
+        linkInput.setText(suggestion);
+        linkInput.setSelection(suggestion.length());
+        suppressSuggest = false;
+        hideSuggestions();
+        startSearch(suggestion);
+    }
 
     private void startSearch(String query) {
         hideKeyboard();
@@ -2663,13 +2785,29 @@ public class MainActivity extends Activity {
     private View searchCard(final YtExtractor.SearchItem item) {
         LinearLayout card = row(this);
         card.setBackground(pressable(this, PANEL, 12));
-        card.setPadding(dp(12), dp(10), dp(12), dp(10));
+        card.setPadding(dp(8), dp(8), dp(12), dp(8));
         card.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 openSearchResult(item);
             }
         });
+
+        FrameLayout box = new FrameLayout(this);
+        ImageView picture = new ImageView(this);
+        picture.setBackground(round(this, PANEL_HI, 8));
+        picture.setClipToOutline(true);
+        thumbs.load(item.thumbUrl(), picture);
+        box.addView(picture, new FrameLayout.LayoutParams(-1, -1));
+        if (item.durationMs > 0) {
+            TextView dur = label(this, time((int) item.durationMs), 11, Color.WHITE);
+            dur.setBackground(round(this, 0xCC000000, 4));
+            dur.setPadding(dp(4), dp(1), dp(4), dp(1));
+            FrameLayout.LayoutParams badgePos = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
+            badgePos.setMargins(0, 0, dp(4), dp(4));
+            box.addView(dur, badgePos);
+        }
+        card.addView(box, size(this, 120, 68, 0));
 
         LinearLayout info = column(this);
         TextView title = label(this, item.title, 14, TEXT);
@@ -2680,17 +2818,13 @@ public class MainActivity extends Activity {
                 : (item.info.isEmpty() ? item.channel : item.channel + " · " + item.info);
         if (!second.isEmpty()) {
             TextView sub = label(this, second, 12, DIM);
-            sub.setSingleLine(true);
+            sub.setMaxLines(2);
             sub.setEllipsize(TextUtils.TruncateAt.END);
             info.addView(sub);
         }
-        card.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
-
-        if (item.durationMs > 0) {
-            TextView dur = label(this, time((int) item.durationMs), 12, DIM);
-            dur.setPadding(dp(10), 0, 0, 0);
-            card.addView(dur);
-        }
+        LinearLayout.LayoutParams infoParams = new LinearLayout.LayoutParams(0, -2, 1);
+        infoParams.leftMargin = dp(10);
+        card.addView(info, infoParams);
         return card;
     }
 

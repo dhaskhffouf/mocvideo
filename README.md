@@ -74,6 +74,7 @@ thì tự chép vào thư mục gốc của project.
 | `Ui.java` | Màu sắc và nút bấm dùng chung |
 | `FbExtractor.java` | Đọc link video từ trang Facebook (**sửa ở đây khi Facebook đổi trang**) |
 | `YtExtractor.java` | Thông tin video, gợi ý và tìm kiếm YouTube (không cần khóa API) |
+| `ThumbLoader.java` | Tải ảnh bìa nhỏ cho danh sách kết quả, giữ trong bộ nhớ |
 | `SeriesMemory.java` | Nhớ các tập của series để chuyển tập vẫn thấy các tập sau |
 | `Downloader.java` | Tải, ghép hình và tiếng, lưu vào `Movies/MocVideo` |
 | `Http.java` | Tải trang và tải file theo đoạn |
@@ -90,7 +91,7 @@ Chỉ tải video bạn có quyền lưu.
 
 ## Tìm kiếm, chuyển tập và vuốt
 
-- **Tìm YouTube**: ở tab YouTube, ô phía trên nhận cả link lẫn từ khóa. Link thì mở thẳng, chữ thường thì tìm và hiện danh sách kết quả (nút "Xem thêm", "Đóng kết quả" để về thư viện). Kết quả bỏ quảng cáo, Shorts, kênh và danh sách phát.
+- **Tìm YouTube**: ở tab YouTube, ô phía trên nhận cả link lẫn từ khóa. Link thì mở thẳng, chữ thường thì tìm và hiện danh sách kết quả (nút "Xem thêm", "Đóng kết quả" để về thư viện). Kết quả có ảnh bìa và thời lượng, bỏ quảng cáo, Shorts, kênh và danh sách phát. Gõ từ 2 chữ trở lên thì hiện gợi ý từ khóa bên dưới ô nhập (lấy từ `suggestqueries.google.com`), chạm một gợi ý là tìm ngay.
 - **Nhớ tập**: khi xem video có số tập (tập/phần/part/ep/p N), app nhớ các tập cùng tên đã thấy. Chuyển từ tập 1 sang tập 2 thì tập 3, 4, 5 vẫn còn trong danh sách; YouTube còn tìm bù theo tên series. Tập có số lớn hơn là "Phần tiếp" (nút Tiếp phát tập gần nhất), tập nhỏ hơn hiện nhãn "Tập trước".
 - **Vùng chết khi vuốt**: 20% phía trên khung phát (ít nhất 48dp) không nhận vuốt chỉnh sáng, âm lượng, toàn màn hình; kéo thanh thông báo xuống thì độ sáng và âm lượng trả về như cũ.
 

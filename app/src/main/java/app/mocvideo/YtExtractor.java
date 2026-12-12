@@ -342,6 +342,11 @@ public final class YtExtractor {
         public String url() {
             return "https://www.youtube.com/watch?v=" + id;
         }
+
+        /** Ảnh bìa cỡ vừa (320x180), YouTube nào cũng có. */
+        public String thumbUrl() {
+            return "https://i.ytimg.com/vi/" + id + "/mqdefault.jpg";
+        }
     }
 
     /** Một trang kết quả; continuation khác null nghĩa là còn trang sau ("Xem thêm"). */
@@ -386,6 +391,46 @@ public final class YtExtractor {
                 payload, WEB_UA, "1", CLIENT_VERSION);
         if (raw == null || raw.trim().isEmpty()) throw new IOException("YouTube không trả kết quả, kiểm tra kết nối mạng");
         return parseSearch(raw);
+    }
+
+    /** Gợi ý từ khóa khi đang gõ (tối đa 8). Lỗi mạng thì ném IOException để nơi gọi bỏ qua. */
+    public static List<String> suggest(String text) throws IOException {
+        String q = text == null ? "" : text.trim();
+        if (q.length() < 2) return new ArrayList<String>();
+        if (q.length() > 100) q = q.substring(0, 100);
+        String raw = getText("https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&hl=vi&q="
+                + java.net.URLEncoder.encode(q, "UTF-8"));
+        return parseSuggestions(raw, q);
+    }
+
+    /**
+     * Đọc phản hồi gợi ý, dạng ["từ khóa",["gợi ý 1","gợi ý 2"]] (có thể bọc trong hàm JSONP, phần tử có thể là
+     * mảng ["gợi ý",0]). Bỏ gợi ý trùng, rỗng và trùng hệt với chữ đang gõ. Hỏng thì trả danh sách rỗng.
+     */
+    static List<String> parseSuggestions(String raw, String typed) {
+        List<String> out = new ArrayList<String>();
+        if (raw == null) return out;
+        try {
+            int a = raw.indexOf('[');
+            int b = raw.lastIndexOf(']');
+            if (a < 0 || b <= a) return out;
+            JSONArray root = new JSONArray(raw.substring(a, b + 1));
+            JSONArray list = root.optJSONArray(1);
+            if (list == null) return out;
+            String typedLower = typed == null ? "" : typed.trim().toLowerCase(Locale.ROOT);
+            Set<String> seen = new HashSet<String>();
+            for (int i = 0; i < list.length() && out.size() < 8; i++) {
+                Object o = list.opt(i);
+                if (o instanceof JSONArray) o = ((JSONArray) o).opt(0);
+                if (!(o instanceof String)) continue;
+                String t = ((String) o).replaceAll("\\s+", " ").trim();
+                String key = t.toLowerCase(Locale.ROOT);
+                if (t.isEmpty() || key.equals(typedLower) || !seen.add(key)) continue;
+                out.add(t);
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
     }
 
     /** Đọc JSON kết quả tìm kiếm (cả trang đầu lẫn trang "Xem thêm"). Không ném lỗi, hỏng thì trả danh sách rỗng. */

@@ -109,4 +109,46 @@ public class YtSearchTest {
         assertFalse(YtExtractor.looksLikeUrl("cách dùng youtube.com mới"));
         assertFalse(YtExtractor.looksLikeUrl(null));
     }
+
+    @Test
+    public void thumbnailUrlFromId() throws Exception {
+        YtExtractor.SearchItem a = byId(YtExtractor.parseSearch(resource("yt_search.json")), "aaaaaaaaaa1");
+        assertEquals("https://i.ytimg.com/vi/aaaaaaaaaa1/mqdefault.jpg", a.thumbUrl());
+    }
+
+    @Test
+    public void parsesPlainSuggestions() {
+        List<String> s = YtExtractor.parseSuggestions(
+                "[\"phim hay\",[\"phim hay 2026\",\"phim hay tập 1\",\"Phim Hay\",\"phim hay 2026\",\"\"]]", "phim hay");
+        assertEquals("[phim hay 2026, phim hay tập 1]", s.toString());
+    }
+
+    @Test
+    public void parsesJsonpAndNestedSuggestions() {
+        String raw = "window.google.ac.h([\"nhạc\",[[\"nhạc trẻ\",0],[\"nhạc  lofi\",0]],{\"k\":[\"QUERY\"]}])";
+        assertEquals("[nhạc trẻ, nhạc lofi]", YtExtractor.parseSuggestions(raw, "nhạc").toString());
+    }
+
+    @Test
+    public void suggestionsCappedAtEight() {
+        StringBuilder sb = new StringBuilder("[\"a\",[");
+        for (int i = 0; i < 20; i++) sb.append(i > 0 ? "," : "").append("\"gợi ý ").append(i).append("\"");
+        sb.append("]]");
+        assertEquals(8, YtExtractor.parseSuggestions(sb.toString(), "a").size());
+    }
+
+    @Test
+    public void badSuggestionsGiveEmptyList() {
+        assertTrue(YtExtractor.parseSuggestions(null, "a").isEmpty());
+        assertTrue(YtExtractor.parseSuggestions("", "a").isEmpty());
+        assertTrue(YtExtractor.parseSuggestions("<html>lỗi</html>", "a").isEmpty());
+        assertTrue(YtExtractor.parseSuggestions("[\"a\"]", "a").isEmpty());
+        assertTrue(YtExtractor.parseSuggestions("[\"a\",\"không phải mảng\"]", "a").isEmpty());
+    }
+
+    @Test
+    public void shortTextGetsNoSuggestionRequest() throws Exception {
+        assertTrue(YtExtractor.suggest(null).isEmpty());
+        assertTrue(YtExtractor.suggest(" a ").isEmpty());
+    }
 }
