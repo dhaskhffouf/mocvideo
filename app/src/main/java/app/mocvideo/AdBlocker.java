@@ -23,7 +23,10 @@ import java.util.Locale;
  * tra bằng tìm nhị phân.
  */
 final class AdBlocker {
-    static final String UPDATE_URL = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts";
+    /** Các nguồn danh sách (đều giấy phép MIT), gộp lại thành một. */
+    static final String[] UPDATE_URLS = {
+            "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+            "https://raw.githubusercontent.com/bigdargon/hostsVN/master/hosts"};
     private static final String FILE = "adhosts.txt";
     /** Danh sách tải về ít hơn mức này thì coi là hỏng (ví dụ trang báo lỗi) và bỏ qua. */
     static final int MIN_ENTRIES = 10000;
@@ -73,28 +76,38 @@ final class AdBlocker {
         hashes = list;
     }
 
-    /** Tải bản mới từ GitHub, kiểm tra rồi mới thay. Trả về số tên miền. Gọi ở luồng nền. */
+    /** Tải bản mới từ GitHub (gộp các nguồn), kiểm tra rồi mới thay. Trả về số tên miền. Gọi ở luồng nền. */
     int update(Context context) throws IOException {
-        HttpURLConnection c = (HttpURLConnection) new URL(UPDATE_URL).openConnection();
-        c.setConnectTimeout(15000);
-        c.setReadTimeout(30000);
         File tmp = new File(context.getFilesDir(), FILE + ".tmp");
         try {
-            int code = c.getResponseCode();
-            if (code != 200) throw new IOException("GitHub trả về mã " + code);
             long total = 0;
-            InputStream in = c.getInputStream();
             OutputStream out = new FileOutputStream(tmp);
             try {
-                byte[] chunk = new byte[16384];
-                int n;
-                while ((n = in.read(chunk)) > 0) {
-                    total += n;
-                    if (total > MAX_DOWNLOAD_BYTES) throw new IOException("File tải về quá lớn");
-                    out.write(chunk, 0, n);
+                for (String address : UPDATE_URLS) {
+                    HttpURLConnection c = (HttpURLConnection) new URL(address).openConnection();
+                    c.setConnectTimeout(15000);
+                    c.setReadTimeout(30000);
+                    try {
+                        int code = c.getResponseCode();
+                        if (code != 200) throw new IOException("GitHub trả về mã " + code);
+                        InputStream in = c.getInputStream();
+                        try {
+                            byte[] chunk = new byte[16384];
+                            int n;
+                            while ((n = in.read(chunk)) > 0) {
+                                total += n;
+                                if (total > MAX_DOWNLOAD_BYTES) throw new IOException("File tải về quá lớn");
+                                out.write(chunk, 0, n);
+                            }
+                            out.write('\n');
+                        } finally {
+                            in.close();
+                        }
+                    } finally {
+                        c.disconnect();
+                    }
                 }
             } finally {
-                in.close();
                 out.close();
             }
             long[] list = parse(new FileInputStream(tmp));
@@ -104,7 +117,6 @@ final class AdBlocker {
             hashes = list;
             return list.length;
         } finally {
-            c.disconnect();
             if (tmp.exists()) tmp.delete();
         }
     }

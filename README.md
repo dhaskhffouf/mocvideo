@@ -78,6 +78,7 @@ thì tự chép vào thư mục gốc của project.
 | `Store.java` | Cơ sở dữ liệu SQLite |
 | `WebTab.java` | Tab Web: trình duyệt chặn quảng cáo, màn hình khóa |
 | `AdBlocker.java` | Tra danh sách tên miền quảng cáo, CSS ẩn khung quảng cáo |
+| `NavGuard.java` | Quyết định chặn hay cho đi khi một trang tự nhảy sang web khác |
 | `TabLock.java` | Mật khẩu khóa tab Web (băm PBKDF2, chờ lâu dần khi gõ sai) |
 | `BiometricGate.java` | Mở khóa bằng vân tay/khuôn mặt qua hộp thoại của hệ thống |
 
@@ -90,7 +91,9 @@ Chỉ tải video bạn có quyền lưu.
 Tab thứ ba trên Trang chủ, mở web bằng WebView có chặn quảng cáo (chỉ mở được trang https).
 
 - **Chặn quảng cáo**: chặn các yêu cầu tới tên miền quảng cáo/theo dõi trong `app/src/main/assets/adhosts.txt`, ẩn thêm các khung quảng cáo còn sót và chặn cửa sổ bật lên. Menu ⋮ có tắt chặn riêng từng trang và cập nhật danh sách. Chặn theo tên miền nên yếu hơn uBlock Origin; muốn chặn mạnh hơn, bật *DNS riêng tư* của Android với `dns.adguard-dns.com`.
+- **Chặn nhảy trang**: bấm nhầm vào quảng cáo hay cửa sổ bật lên không còn kéo tab sang web khác; app chỉ cho đi khi bạn chạm vào một liên kết thật, còn lại hiện thanh "Đã chặn chuyển sang ... [Mở]". Có thể tắt trong menu ⋮.
+- **Ẩn quảng cáo nổi**: tự ẩn lớp phủ trong suốt và biểu ngữ nổi của bên thứ ba (`moc_overlay.js`); menu ⋮ có "Ẩn quảng cáo nổi" để chạm vào quảng cáo cần ẩn, app nhớ cho trang đó (`moc_pick.js`).
 - **Khóa**: mở bằng vân tay/khuôn mặt trước, không được thì nhập mật khẩu. Tab khóa lại ngay khi rời app. Mật khẩu chỉ lưu dạng băm PBKDF2 trong máy; khóa này che tab Web chứ không mã hóa dữ liệu duyệt web.
 - Cookie dùng chung với tab YouTube nên đăng nhập Google ở đây cũng là đăng nhập ở tab YouTube.
 
-Danh sách tên miền lấy từ [StevenBlack/hosts](https://github.com/StevenBlack/hosts), giấy phép MIT.
+Danh sách tên miền lấy từ [StevenBlack/hosts](https://github.com/StevenBlack/hosts) và [bigdargon/hostsVN](https://github.com/bigdargon/hostsVN) (quảng cáo Việt Nam), cùng giấy phép MIT.

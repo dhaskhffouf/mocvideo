@@ -15,14 +15,17 @@ import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.ConsoleMessage;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.GeolocationPermissions;
@@ -42,7 +45,12 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONObject;
+
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.security.SecureRandom;
 import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -58,7 +66,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class WebTab extends LinearLayout {
     private static final String PREF_FILE = "mocvideo_web";
-    private static final String K_DESKTOP = "desktop", K_ENGINE = "engine", K_ALLOW = "ad_allow", K_ASKED = "lock_asked";
+    private static final String K_DESKTOP = "desktop", K_ENGINE = "engine", K_ALLOW = "ad_allow", K_ASKED = "lock_asked",
+            K_GUARD = "nav_guard", HIDE_PREFIX = "hide:";
     private static final String START_PAGE = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
             + "<style>body{background:#0f1116;color:#8f97a8;font:16px sans-serif;display:flex;align-items:center;"
             + "justify-content:center;height:100vh;margin:0;text-align:center;line-height:1.6}</style></head>"
@@ -94,6 +103,24 @@ final class WebTab extends LinearLayout {
     private WebChromeClient.CustomViewCallback customCallback;
     private int savedOrientation, savedUi;
 
+    // Chặn nhảy trang và ẩn quảng cáo nổi
+    private LinearLayout notice;
+    private TextView noticeText, noticeAction;
+    private Runnable noticeRun;
+    private final Runnable noticeHider = new Runnable() {
+        @Override
+        public void run() {
+            hideNoticeNow();
+        }
+    };
+    private long lastTouchAt;
+    private int popupsPending;
+    private volatile String overlayJs = "", pickJs = "";
+    private String hideScript = "";
+    private boolean picking;
+    private String pickNonce = "";
+    private int injectStage;
+
     WebTab(Activity activity) {
         super(activity);
         this.activity = activity;
@@ -110,6 +137,8 @@ final class WebTab extends LinearLayout {
             @Override
             public void run() {
                 adBlocker.load(WebTab.this.activity.getApplicationContext());
+                overlayJs = readAsset("moc_overlay.js");
+                pickJs = readAsset("moc_pick.js");
             }
         }.start();
     }
@@ -188,6 +217,7 @@ final class WebTab extends LinearLayout {
         addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
         web = createWebView();
         body.addView(web, new FrameLayout.LayoutParams(-1, -1));
+        buildNotice();
         buildLockOverlay();
         body.addView(lockOverlay, new FrameLayout.LayoutParams(-1, -1));
         lockOverlay.setVisibility(View.GONE);
@@ -325,6 +355,10 @@ final class WebTab extends LinearLayout {
             hideCustomView();
             return true;
         }
+        if (picking) {
+            cancelPick();
+            return true;
+        }
         if (locked) return false;
         if (web.canGoBack()) {
             web.goBack();
@@ -343,13 +377,13 @@ final class WebTab extends LinearLayout {
 
     // ---------------------------------------------------------------- WebView
 
-    @SuppressLint("SetJavaScriptEnabled")
+    @SuppressLint({"SetJavaScriptEnabled", "ClickableViewAccessibility"})
     private WebView createWebView() {
         WebView v = new WebView(activity);
         WebSettings s = v.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
-        s.setSupportMultipleWindows(false);              // target=_blank mở ngay trong tab này
+        s.setSupportMultipleWindows(guardOn());          // bật: cửa sổ mới đi qua onCreateWindow để kiểm tra; tắt: mở ngay trong tab này
         s.setJavaScriptCanOpenWindowsAutomatically(false); // chặn cửa sổ bật lên không do người dùng bấm
         s.setMediaPlaybackRequiresUserGesture(true);
         s.setSaveFormData(false);
@@ -365,6 +399,14 @@ final class WebTab extends LinearLayout {
         s.setUserAgentString(prefs.getBoolean(K_DESKTOP, false) ? desktopUserAgent() : defaultUa);
         CookieManager.getInstance().setAcceptThirdPartyCookies(v, false);
         v.setBackgroundColor(BG);
+        v.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View view, MotionEvent event) {
+                int a = event.getActionMasked();
+                if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_UP) lastTouchAt = SystemClock.uptimeMillis();
+                return false;
+            }
+        });
         v.setDownloadListener(new DownloadListener() {
             @Override
             public void onDownloadStart(String url, String userAgent, String contentDisposition, String mimeType, long length) {
@@ -389,13 +431,11 @@ final class WebTab extends LinearLayout {
                 Uri u = request.getUrl();
                 String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
                 if (scheme.equals("http") || scheme.equals("https")) {
-                    String host = u.getHost();
-                    // Trang tự chuyển hướng sang tên miền quảng cáo (không do người dùng bấm) thì chặn
-                    if (!request.hasGesture() && host != null && !adsOffHere() && adBlocker.isBlockedHost(host)) {
-                        blocked.incrementAndGet();
-                        return true;
-                    }
-                    return false;
+                    if (!request.isForMainFrame()) return false; // khung con: đã có lớp chặn theo tên miền ở shouldInterceptRequest
+                    if (allowNav(u, false, request.hasGesture())) return false;
+                    blocked.incrementAndGet();
+                    showBlocked(u);
+                    return true;
                 }
                 // intent://, market://, link mở app khác...: chặn hết. Chỉ cho gọi điện/gửi thư khi người dùng bấm.
                 if (request.hasGesture() && (scheme.equals("tel") || scheme.equals("mailto"))) {
@@ -411,6 +451,10 @@ final class WebTab extends LinearLayout {
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 pageHost = hostOf(url);
                 blocked.set(0);
+                picking = false;
+                injectStage = 0;
+                hideNoticeNow();
+                refreshHideScript();
                 showAddress(url);
                 progress.setProgress(5);
                 progress.setVisibility(locked ? View.GONE : View.VISIBLE);
@@ -446,13 +490,36 @@ final class WebTab extends LinearLayout {
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
                 progress.setProgress(Math.max(5, newProgress));
-                if (newProgress >= 15) injectCosmetic(view);
+                // Chèn script vài lần trong lúc trang tải (trang mới có thể chưa nhận lần chèn ở onPageStarted)
+                if (newProgress >= 15 && injectStage < 1) {
+                    injectStage = 1;
+                    injectCosmetic(view);
+                } else if (newProgress >= 60 && injectStage < 2) {
+                    injectStage = 2;
+                    injectCosmetic(view);
+                }
                 updateStatus();
             }
 
             @Override
             public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, android.os.Message resultMsg) {
-                return false; // không mở cửa sổ mới
+                // Cửa sổ mới không bao giờ thay trang đang xem. Mượn một WebView tạm chỉ để đọc địa chỉ đích, rồi quyết định.
+                if (locked || popupsPending >= 3 || resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) {
+                    return false;
+                }
+                catchPopup(isUserGesture, resultMsg);
+                return true;
+            }
+
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage cm) {
+                String m = cm.message();
+                String prefix = "__moc__" + pickNonce + "|";
+                if (picking && m != null && m.startsWith(prefix)) {
+                    onPicked(m.substring(prefix.length()));
+                    return true;
+                }
+                return super.onConsoleMessage(cm);
             }
 
             @Override
@@ -494,7 +561,9 @@ final class WebTab extends LinearLayout {
     }
 
     private void injectCosmetic(WebView view) {
-        if (!adsOffHere()) view.evaluateJavascript(AdBlocker.COSMETIC_JS, null);
+        String js = hideScript; // phần tử người dùng đã chọn ẩn thì luôn áp dụng
+        if (!adsOffHere()) js = AdBlocker.COSMETIC_JS + "\n" + overlayJs + "\n" + js;
+        if (!js.isEmpty()) view.evaluateJavascript(js, null);
     }
 
     private void pauseMedia() {
@@ -622,6 +691,8 @@ final class WebTab extends LinearLayout {
 
     private void showLockOverlay() {
         web.setVisibility(View.INVISIBLE);
+        if (picking) cancelPick();
+        hideNoticeNow();
         // Ẩn cả thanh địa chỉ và dòng trạng thái, nếu không URL của trang vẫn lộ ra khi đang khóa
         address.clearFocus();
         address.setText("");
@@ -912,6 +983,37 @@ final class WebTab extends LinearLayout {
                 toast("Đã đổi sang " + (google ? "DuckDuckGo" : "Google"));
             }
         });
+        if (!pageHost.isEmpty()) {
+            labels.add("Ẩn quảng cáo nổi (chạm vào để ẩn)");
+            actions.add(new Runnable() {
+                @Override
+                public void run() {
+                    startPick();
+                }
+            });
+            final int savedCount = hideSelectors().size();
+            if (savedCount > 0) {
+                labels.add("Hiện lại " + savedCount + " phần tử đã ẩn trên trang này");
+                actions.add(new Runnable() {
+                    @Override
+                    public void run() {
+                        prefs.edit().remove(HIDE_PREFIX + NavGuard.siteOf(pageHost)).apply();
+                        refreshHideScript();
+                        web.reload();
+                    }
+                });
+            }
+        }
+        final boolean guard = guardOn();
+        labels.add("Chặn nhảy trang: " + (guard ? "BẬT" : "TẮT") + " (bấm để " + (guard ? "tắt" : "bật") + ")");
+        actions.add(new Runnable() {
+            @Override
+            public void run() {
+                prefs.edit().putBoolean(K_GUARD, !guard).apply();
+                web.getSettings().setSupportMultipleWindows(!guard);
+                toast(guard ? "Đã tắt chặn nhảy trang" : "Đã bật chặn nhảy trang");
+            }
+        });
         labels.add("Cập nhật danh sách chặn quảng cáo (" + adBlocker.size() + " tên miền)");
         actions.add(new Runnable() {
             @Override
@@ -1028,6 +1130,283 @@ final class WebTab extends LinearLayout {
                 });
             }
         }.start();
+    }
+
+    // ---------------------------------------------------------------- chặn nhảy trang
+
+    private boolean guardOn() {
+        return prefs.getBoolean(K_GUARD, true);
+    }
+
+    /** Thứ nằm dưới ngón tay ở lần chạm gần nhất; anchorOut[0] nhận tên miền ghi trên liên kết (nếu là liên kết chữ). */
+    private NavGuard.Tap tapKind(String[] anchorOut) {
+        if (SystemClock.uptimeMillis() - lastTouchAt > 2500) return NavGuard.Tap.NONE;
+        WebView.HitTestResult r = web.getHitTestResult();
+        int t = r == null ? WebView.HitTestResult.UNKNOWN_TYPE : r.getType();
+        if (t == WebView.HitTestResult.SRC_ANCHOR_TYPE) {
+            anchorOut[0] = hostOf(r.getExtra());
+            return NavGuard.Tap.LINK;
+        }
+        if (t == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) return NavGuard.Tap.IMAGE_LINK;
+        return NavGuard.Tap.OTHER;
+    }
+
+    /** true = cho đi. */
+    private boolean allowNav(Uri u, boolean popup, boolean gesture) {
+        String host = u.getHost();
+        if (host == null) return false;
+        host = host.toLowerCase(Locale.ROOT);
+        if (adsOffHere()) return true;
+        boolean ad = adBlocker.isBlockedHost(host);
+        if (!guardOn()) return gesture || !ad; // chế độ cũ: chỉ chặn trang tự chuyển sang tên miền quảng cáo
+        String[] anchor = new String[1];
+        NavGuard.Tap tap = gesture ? tapKind(anchor) : NavGuard.Tap.NONE;
+        return NavGuard.allow(host, pageHost, popup, gesture, tap, anchor[0], ad);
+    }
+
+    /** Mượn một WebView tạm để đọc địa chỉ mà cửa sổ bật lên muốn mở, rồi cho đi hoặc chặn. */
+    private void catchPopup(final boolean gesture, android.os.Message resultMsg) {
+        final WebView popup = new WebView(activity);
+        popup.getSettings().setJavaScriptEnabled(false);
+        popupsPending++;
+        final boolean[] done = {false};
+        popup.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                decidePopup(popup, done, r.getUrl().toString(), gesture);
+                return true;
+            }
+
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                if (r.isForMainFrame()) {
+                    final String url = r.getUrl().toString();
+                    handler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            decidePopup(popup, done, url, gesture);
+                        }
+                    });
+                }
+                return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
+            }
+
+            @Override
+            public void onPageStarted(WebView v, String url, Bitmap favicon) {
+                decidePopup(popup, done, url, gesture);
+            }
+        });
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!done[0]) {
+                    done[0] = true;
+                    disposePopup(popup);
+                }
+            }
+        }, 6000);
+        WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+        transport.setWebView(popup);
+        resultMsg.sendToTarget();
+    }
+
+    private void decidePopup(WebView popup, boolean[] done, String url, boolean gesture) {
+        if (done[0] || url == null || url.isEmpty() || url.startsWith("about:") || url.startsWith("data:")) return;
+        done[0] = true;
+        disposePopup(popup);
+        Uri u = Uri.parse(url);
+        String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
+        if (!scheme.equals("http") && !scheme.equals("https")) return; // intent://, market://... bỏ hẳn
+        if (locked) return;
+        if (allowNav(u, true, gesture)) {
+            web.loadUrl(url);
+        } else {
+            blocked.incrementAndGet();
+            showBlocked(u);
+        }
+    }
+
+    private void disposePopup(final WebView popup) {
+        handler.post(new Runnable() {
+            @Override
+            public void run() {
+                popup.stopLoading();
+                popup.destroy();
+                popupsPending = Math.max(0, popupsPending - 1);
+            }
+        });
+    }
+
+    private void buildNotice() {
+        notice = row(activity);
+        notice.setBackground(round(activity, PANEL_HI, 12));
+        notice.setPadding(dp(activity, 12), dp(activity, 6), dp(activity, 6), dp(activity, 6));
+        noticeText = label(activity, "", 13, TEXT);
+        noticeText.setMaxLines(2);
+        noticeText.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        notice.addView(noticeText, new LinearLayout.LayoutParams(0, -2, 1));
+        noticeAction = pill(activity, "Mở", ACCENT, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Runnable r = noticeRun;
+                hideNoticeNow();
+                if (r != null) r.run();
+            }
+        });
+        notice.addView(noticeAction, size(activity, -2, 32, 8));
+        TextView close = pill(activity, "✕", PANEL, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (picking) cancelPick();
+                else hideNoticeNow();
+            }
+        });
+        close.setMinWidth(dp(activity, 32));
+        close.setPadding(0, 0, 0, 0);
+        notice.addView(close, size(activity, 32, 32, 6));
+        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        p.setMargins(dp(activity, 10), 0, dp(activity, 10), dp(activity, 12));
+        notice.setVisibility(View.GONE);
+        body.addView(notice, p);
+    }
+
+    /** Thanh nhỏ ở dưới trang. actionLabel hoặc action để null thì ẩn nút. autoHideMs = 0 là giữ tới khi đóng. */
+    private void showNotice(String text, String actionLabel, Runnable action, long autoHideMs) {
+        noticeText.setText(text);
+        noticeRun = action;
+        noticeAction.setText(actionLabel == null ? "" : actionLabel);
+        noticeAction.setVisibility(action == null ? View.GONE : View.VISIBLE);
+        notice.setVisibility(View.VISIBLE);
+        handler.removeCallbacks(noticeHider);
+        if (autoHideMs > 0) handler.postDelayed(noticeHider, autoHideMs);
+    }
+
+    private void hideNoticeNow() {
+        handler.removeCallbacks(noticeHider);
+        noticeRun = null;
+        notice.setVisibility(View.GONE);
+    }
+
+    private void showBlocked(Uri u) {
+        final String url = u.toString();
+        String host = u.getHost() == null ? url : u.getHost();
+        showNotice("Đã chặn chuyển sang " + host, "Mở", new Runnable() {
+            @Override
+            public void run() {
+                web.loadUrl(url);
+            }
+        }, 9000);
+    }
+
+    // ---------------------------------------------------------------- ẩn quảng cáo nổi
+
+    private Set<String> hideSelectors() {
+        return new HashSet<String>(prefs.getStringSet(HIDE_PREFIX + NavGuard.siteOf(pageHost), new HashSet<String>()));
+    }
+
+    /** Dựng đoạn script áp lại các phần tử người dùng đã chọn ẩn trên trang hiện tại. */
+    private void refreshHideScript() {
+        Set<String> sels = hideSelectors();
+        if (sels.isEmpty() || pageHost.isEmpty()) {
+            hideScript = "";
+            return;
+        }
+        StringBuilder sb = new StringBuilder("(function(){var a=[");
+        boolean first = true;
+        for (String sel : sels) {
+            if (!first) sb.append(',');
+            first = false;
+            sb.append(JSONObject.quote(sel));
+        }
+        sb.append("];var d=document,e=d.getElementById('__moc_hide');if(!e){e=d.createElement('style');"
+                + "e.id='__moc_hide';(d.head||d.documentElement).appendChild(e);}"
+                + "e.textContent=a.map(function(s){return s+'{display:none!important}'}).join('\\n');})();");
+        hideScript = sb.toString();
+    }
+
+    private void startPick() {
+        if (locked) return;
+        if (pageHost.isEmpty()) {
+            toast("Hãy mở một trang web trước");
+            return;
+        }
+        String script = pickJs;
+        if (script.isEmpty()) {
+            toast("Không nạp được công cụ chọn, thử lại sau vài giây");
+            return;
+        }
+        byte[] r = new byte[8];
+        new SecureRandom().nextBytes(r);
+        StringBuilder hex = new StringBuilder();
+        for (byte b : r) hex.append(String.format(Locale.ROOT, "%02x", b));
+        pickNonce = hex.toString(); // trang web không đoán được mã này nên không giả được kết quả chọn
+        picking = true;
+        showNotice("Chạm vào quảng cáo cần ẩn", "Hủy", new Runnable() {
+            @Override
+            public void run() {
+                cancelPick();
+            }
+        }, 0);
+        web.evaluateJavascript(script.replace("__NONCE__", pickNonce), null);
+    }
+
+    private void cancelPick() {
+        if (!picking) return;
+        picking = false;
+        web.evaluateJavascript("window.__mocPickStop&&window.__mocPickStop()", null);
+        hideNoticeNow();
+    }
+
+    private void onPicked(String json) {
+        picking = false;
+        try {
+            JSONObject o = new JSONObject(json);
+            if (!o.optBoolean("ok")) {
+                hideNoticeNow();
+                toast("Vùng này quá lớn, hãy chạm đúng vào quảng cáo");
+                return;
+            }
+            final String sel = o.optString("sel", "");
+            if (sel.isEmpty() || sel.length() > 300) {
+                hideNoticeNow();
+                toast("Đã ẩn, nhưng không nhớ được cho lần mở sau");
+                return;
+            }
+            final String key = HIDE_PREFIX + NavGuard.siteOf(pageHost);
+            Set<String> sels = hideSelectors();
+            if (sels.size() < 60) sels.add(sel);
+            prefs.edit().putStringSet(key, sels).apply();
+            refreshHideScript();
+            showNotice("Đã ẩn quảng cáo này", "Hoàn tác", new Runnable() {
+                @Override
+                public void run() {
+                    Set<String> now = hideSelectors();
+                    now.remove(sel);
+                    prefs.edit().putStringSet(key, now).apply();
+                    refreshHideScript();
+                    web.reload();
+                }
+            }, 8000);
+        } catch (Exception e) {
+            hideNoticeNow();
+        }
+    }
+
+    private String readAsset(String name) {
+        try {
+            InputStream in = activity.getAssets().open(name);
+            try {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                return out.toString("UTF-8");
+            } finally {
+                in.close();
+            }
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     // ---------------------------------------------------------------- tiện ích
