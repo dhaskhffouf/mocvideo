@@ -38,6 +38,38 @@
       return !el.querySelector('img,svg,video,canvas,picture,input,button,iframe,select,textarea');
     }
 
+    // Tên lớp/id kiểu giao diện trình phát (điều khiển, thanh tua, nút phát...), không bao giờ là quảng cáo
+    var PLAYER_UI = /control|plyr|jw-|jwplayer|vjs-|video-js|artplayer|(^|[\s_-])art-|dplayer|mejs|flowplayer|(^|[\s_-])fp-|shaka|seek|progress|volume|quality|setting|(^|[\s_-])(play|pause)([\s_-]|btn|button|$)/i;
+    function nameOf(el) {
+      var c = el.className;
+      if (c && typeof c !== 'string') c = c.baseVal || '';
+      return (el.id || '') + ' ' + (c || '');
+    }
+    // Phần tử thuộc trình phát video của trang: tên kiểu giao diện trình phát, hoặc nằm trong khung chứa thẻ video
+    // (cha, ông, cụ của video). Lớp chạm bật/tắt và thanh điều khiển của trình phát nằm ở đây.
+    function inPlayer(el) {
+      for (var a = el, i = 0; a && a.nodeType === 1 && i < 6; a = a.parentElement, i++) {
+        if (PLAYER_UI.test(nameOf(a))) return true;
+      }
+      var vids = document.getElementsByTagName('video');
+      for (var v = 0; v < vids.length && v < 6; v++) {
+        var w = vids[v].parentElement;
+        for (var d = 0; d < 3 && w && w !== document.body && w !== document.documentElement; d++, w = w.parentElement) {
+          if (w.contains(el)) return true;
+        }
+      }
+      return false;
+    }
+    // Không có phần tử con nào nhìn thấy được: lớp hứng cú chạm thật sự là phần tử rỗng, còn thanh điều khiển có nút bên trong
+    function emptyTree(el) {
+      var kids = el.querySelectorAll('*');
+      for (var i = 0; i < kids.length && i < 30; i++) {
+        var r = kids[i].getBoundingClientRect();
+        if (r.width >= 2 && r.height >= 2) return false;
+      }
+      return true;
+    }
+
     // Trả về lý do cần ẩn, hoặc false
     function judge(el, cs) {
       if (!el || el.nodeType !== 1 || el === document.body || el === document.documentElement) return false;
@@ -55,7 +87,8 @@
       // Liên kết trong suốt phủ lên trang hay lên trình phát
       if (el.tagName === 'A' && third(el.href) && transparent(el, cs) && area >= 0.08) return 'catcher';
       // Lớp phủ trong suốt che gần cả màn hình để hứng cú chạm đầu tiên
-      if (cs.pointerEvents !== 'none' && cs.position !== 'sticky' && area >= 0.35 && z >= 100 && transparent(el, cs)) return 'catcher';
+      if (cs.pointerEvents !== 'none' && cs.position !== 'sticky' && area >= 0.35 && z >= 100 && transparent(el, cs)
+          && emptyTree(el) && !inPlayer(el)) return 'catcher';
 
       if (cs.position === 'absolute' && z < 1000) return false;
       if (z < 100 && cs.position !== 'fixed') return false;
