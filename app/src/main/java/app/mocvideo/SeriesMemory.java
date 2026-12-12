@@ -58,6 +58,9 @@ final class SeriesMemory {
         String flat = Normalizer.normalize(base.toLowerCase(Locale.ROOT), Normalizer.Form.NFD)
                 .replaceAll("\\p{M}+", "").replace('đ', 'd').replaceAll("[^a-z0-9]+", " ").trim();
         if (flat.length() < 4) return null;
+        // Tiêu đề cùng series có thể lệch vài ký tự (dấu cách, emoji) nên tên gốc bị cắt 45 ký tự ở chỗ hơi khác nhau;
+        // chỉ lấy 30 ký tự đầu của chuỗi đã chuẩn hóa để các tập vẫn ra cùng một khóa
+        if (flat.length() > 30) flat = flat.substring(0, 30).trim();
         return (platform == null ? "fb" : platform) + "|" + flat;
     }
 
@@ -227,6 +230,7 @@ final class SeriesMemory {
         if (remembered != null && cur > 0) {
             for (Ep e : remembered) {
                 if (e.id == null || e.id.isEmpty() || e.part <= 0 || seenIds.contains(e.id)) continue;
+                if (!FbExtractor.isSameSeries(base, e.title)) continue; // khóa rút gọn có thể trùng với series khác
                 if (!seenParts.add(e.part)) continue;
                 seenIds.add(e.id);
                 boolean later = e.part > cur;

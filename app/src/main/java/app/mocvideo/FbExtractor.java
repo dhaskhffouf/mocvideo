@@ -457,11 +457,25 @@ public final class FbExtractor {
         return null;
     }
 
+    private static final String PART_WORDS = "tập|tap|phần|phan|part|episode|ep|p";
+
+    /**
+     * Tên series, bỏ số tập và phần thừa. Số tập đứng cuối ("Phim X Tập 3 | ...") thì lấy phần trước số tập;
+     * số tập đứng đầu tiêu đề ("P3 Phim X ...") thì lấy phần sau số tập.
+     */
     public static String extractBaseSeriesTitle(String title) {
         if (title == null) return "";
         String s = cleanTitle(title);
         s = s.replaceAll("#\\S+", " ");
-        s = s.replaceAll("(?i)\\b(tập|tap|phần|phan|part|ep|episode|p)\\s*\\d+.*", " ");
+        Matcher m = Pattern.compile("(?i)\\b(?:" + PART_WORDS + ")\\s*\\d+").matcher(s);
+        if (m.find()) {
+            String before = s.substring(0, m.start());
+            if (MediaKind.flat(before).trim().length() < 4) {
+                s = s.substring(m.end()).replaceFirst("^[\\s:.,\\-–—|)\\]]+", "");
+            } else {
+                s = before;
+            }
+        }
         s = s.replaceAll("(?i)\\b(full|trọn bộ|thuyết minh|vietsub|lồng tiếng|hd|1080p|720p)\\b.*", " ");
         s = s.replaceAll("[\\[\\]()【】|_-]+", " ").replaceAll("\\s+", " ").trim();
         return s.length() > 45 ? s.substring(0, 45).trim() : s;
@@ -469,7 +483,7 @@ public final class FbExtractor {
 
     public static int extractPartNumber(String title) {
         if (title == null) return -1;
-        Matcher m = Pattern.compile("(?i)\\b(?:tập|tap|phần|phan|part|ep|p)\\s*(\\d+)").matcher(title);
+        Matcher m = Pattern.compile("(?i)\\b(?:" + PART_WORDS + ")\\s*(\\d+)").matcher(title);
         if (m.find()) {
             try {
                 return Integer.parseInt(m.group(1));
@@ -482,8 +496,9 @@ public final class FbExtractor {
     /** Cùng series với tiêu đề gốc baseTitle (tiêu đề ứng viên có chứa phần tên gốc). */
     public static boolean isSameSeries(String baseTitle, String candidateTitle) {
         if (baseTitle == null || candidateTitle == null) return false;
-        String baseLower = baseTitle.toLowerCase(Locale.ROOT);
-        return baseLower.length() >= 4 && candidateTitle.toLowerCase(Locale.ROOT).contains(baseLower);
+        // So sánh sau khi bỏ dấu, ký tự lạ và biểu tượng cảm xúc, để "-", "|", emoji hay dấu cách thừa không làm lệch
+        String base = MediaKind.flat(baseTitle).trim();
+        return base.length() >= 4 && MediaKind.flat(candidateTitle).contains(base);
     }
 
     /**

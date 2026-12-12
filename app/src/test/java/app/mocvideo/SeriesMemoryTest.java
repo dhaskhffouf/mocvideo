@@ -62,6 +62,94 @@ public class SeriesMemoryTest {
         assertFalse(FbExtractor.isLikelyNextPart(base3, 3, "Phim Hay bản review"));
     }
 
+    // ---------- Số tập đứng đầu tiêu đề ("P3 Tên phim ...") ----------
+
+    private static final String P3 = "P3 Bộ này xem phải nói là đã luôn😄 hài quặn ruột luôn á các SẾP like follow #xemgihomnay";
+    private static final String P4 = "P4 Bộ này xem phải nói là đã luôn 😄 hài quặn ruột luôn á các SẾP like follow #xemgihomnay";
+
+    @Test
+    public void prefixPartNumberGivesSeriesName() {
+        String base = FbExtractor.extractBaseSeriesTitle(P3);
+        assertTrue(base, base.length() >= 20);
+        assertFalse(base, base.startsWith("P3"));
+        assertEquals(3, FbExtractor.extractPartNumber(P3));
+        assertEquals(4, FbExtractor.extractPartNumber(P4));
+    }
+
+    @Test
+    public void prefixNumberedNextEpisodeIsNextPart() {
+        String base = FbExtractor.extractBaseSeriesTitle(P3);
+        assertTrue(FbExtractor.isLikelyNextPart(base, 3, P4));
+        assertFalse(FbExtractor.isLikelyNextPart(base, 4, P3));
+        assertFalse(FbExtractor.isLikelyNextPart(base, 3,
+                "Phim Mới Siêu Hài hước P4: Cuộc sống của Sư muội Pin – Em Bé được cưng chiều"));
+        assertFalse(FbExtractor.isLikelyNextPart(base, 3,
+                "Review Phim hay : Vua và hoàng hậu núi Cương Thành😘#xemgihomnay #Phim"));
+    }
+
+    @Test
+    public void prefixNumberedSeriesAppearsAsNextInList() {
+        List<FbExtractor.RelatedItem> found = new ArrayList<FbExtractor.RelatedItem>();
+        found.add(item("rv", "Review Phim hay : Vua và hoàng hậu núi Cương Thành😘#xemgihomnay #Phim", false));
+        found.add(item("o6", "Phim Mới Siêu Hài hước P6: Cuộc sống của Sư muội Pin – Em Bé được cưng chiều", false));
+        found.add(item("p4", P4, false)); // nguồn cũ gắn cờ sai
+        List<FbExtractor.RelatedItem> list = SeriesMemory.arrange(found, null, "p3", P3);
+        assertEquals("p4", list.get(0).id);
+        assertTrue(list.get(0).isNextPart);
+        assertFalse(list.get(1).isNextPart);
+        assertEquals("p4", SeriesMemory.pickNext(list, "p3").id);
+    }
+
+    @Test
+    public void dashesAndBracketsInPrefixTitleStillMatch() {
+        String t3 = "P3 - Phim Hay (Thuyết Minh) | Chuyện Xưa";
+        String t4 = "P4: Phim Hay (Thuyết Minh) | Chuyện Xưa";
+        String base = FbExtractor.extractBaseSeriesTitle(t3);
+        assertTrue(base, base.startsWith("Phim Hay"));
+        assertTrue(FbExtractor.isLikelyNextPart(base, 3, t4));
+    }
+
+    @Test
+    public void suffixNumberingStillWorks() {
+        assertEquals("Phim Hay", FbExtractor.extractBaseSeriesTitle("Phim Hay Tập 3 | Thuyết minh"));
+        assertEquals("Phim Hay", FbExtractor.extractBaseSeriesTitle("Phim Hay - Phần 2 #phim"));
+        assertEquals("Phim Hay", FbExtractor.extractBaseSeriesTitle("Phim Hay Episode 7"));
+        assertEquals(7, FbExtractor.extractPartNumber("Phim Hay Episode 7"));
+        assertEquals("Phim Hay", FbExtractor.extractBaseSeriesTitle("Phim Hay P12"));
+    }
+
+    @Test
+    public void seriesKeyMatchesAcrossPrefixEpisodes() {
+        assertEquals(SeriesMemory.keyOf("yt", P3), SeriesMemory.keyOf("yt", P4));
+    }
+
+    @Test
+    public void prefixEpisodesRememberedAcrossTitles() {
+        SeriesMemory m = new SeriesMemory(new Mem());
+        List<FbExtractor.RelatedItem> foundOnP3 = new ArrayList<FbExtractor.RelatedItem>();
+        foundOnP3.add(item("p4", P4, true));
+        foundOnP3.add(item("p5", P4.replace("P4", "P5"), true));
+        m.remember("yt", "p3", "https://y/p3", P3, 0);
+        m.rememberFound("yt", P3, foundOnP3);
+
+        // Sang P4: lần tìm này không còn thấy P5, nhưng P3 và P5 đã nhớ
+        List<FbExtractor.RelatedItem> foundOnP4 = new ArrayList<FbExtractor.RelatedItem>();
+        foundOnP4.add(item("x", "Video lạ", false));
+        List<FbExtractor.RelatedItem> list = SeriesMemory.arrange(foundOnP4,
+                m.episodes("yt", P4), "p4", P4);
+        assertEquals("[p5, p3, x]", ids(list).toString());
+        assertTrue(list.get(0).isNextPart);
+        assertTrue(list.get(1).isPrevPart);
+    }
+
+    @Test
+    public void rememberedEpisodesOfOtherSeriesAreIgnored() {
+        List<SeriesMemory.Ep> other = new ArrayList<SeriesMemory.Ep>();
+        other.add(new SeriesMemory.Ep("z9", "https://y/z9", "P9 Một bộ phim khác hoàn toàn nhưng cùng khóa", 0, 9));
+        List<FbExtractor.RelatedItem> list = SeriesMemory.arrange(new ArrayList<FbExtractor.RelatedItem>(), other, "p3", P3);
+        assertTrue(list.isEmpty());
+    }
+
     // ---------- Khóa series ----------
 
     @Test
