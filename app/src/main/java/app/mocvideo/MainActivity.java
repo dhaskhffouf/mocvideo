@@ -142,6 +142,8 @@ public class MainActivity extends Activity {
     private long bgSince;
     /** Bao lâu sau khi rời app hoặc chuyển bài lúc chạy nền thì còn nhắc trang YouTube phát lại. */
     private long bgGraceMs = 4000;
+    /** Tạm dừng quá lâu lúc chạy nền thì nhả thông báo và trang YouTube cho đỡ tốn pin. */
+    private static final long BG_IDLE_MS = 60 * 60 * 1000L;
     /** Video YouTube vừa mở, đang chờ lấy tiêu đề. */
     private final Set<String> pendingYtInfo = new HashSet<String>();
 
@@ -238,6 +240,7 @@ public class MainActivity extends Activity {
         }
         inBackgroundMode = false;
         handler.removeCallbacks(bgKeepAliveRunnable);
+        handler.removeCallbacks(bgIdleRunnable);
         if (ytWebPlayer != null) {
             ytWebPlayer.onResume();
             ytWebPlayer.resumeTimers();
@@ -353,9 +356,27 @@ public class MainActivity extends Activity {
         }
     };
 
+    private final Runnable bgIdleRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!inBackgroundMode || isPlayingNow()) return;
+            savePosition();
+            inBackgroundMode = false;
+            handler.removeCallbacks(bgKeepAliveRunnable);
+            PlaybackService.stop(MainActivity.this);
+            if (usingYtWeb && ytWebPlayer != null) ytWebPlayer.onPause();
+        }
+    };
+
+    private void scheduleBgIdle() {
+        handler.removeCallbacks(bgIdleRunnable);
+        if (inBackgroundMode) handler.postDelayed(bgIdleRunnable, BG_IDLE_MS);
+    }
+
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(hideControlsRunnable);
+        handler.removeCallbacks(bgIdleRunnable);
         handler.removeCallbacks(bgKeepAliveRunnable);
         handler.removeCallbacks(sleepTick);
         PlaybackService.setListener(null);
@@ -417,12 +438,14 @@ public class MainActivity extends Activity {
                                 ytWebPlaying = false;
                                 savePosition();
                                 nowPlaying = false;
+                                scheduleBgIdle();
                             } else {
                                 ytWebUserPaused = false;
                                 evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
                                 ytWebPlaying = true;
                                 applyPlaybackSpeed();
                                 nowPlaying = true;
+                                handler.removeCallbacks(bgIdleRunnable);
                                 if (inBackgroundMode) {
                                     handler.removeCallbacks(bgKeepAliveRunnable);
                                     handler.post(bgKeepAliveRunnable);
@@ -2838,9 +2861,27 @@ public class MainActivity extends Activity {
                 ytWebPlaying = false;
                 savePosition();
                 syncPlayState(false, true);
-                PlaybackService.stop(this);
+                if (inBackgroundMode) {
+                    // Giữ thông báo ở trạng thái tạm dừng: nếu bỏ hẳn, Android coi app đã xong việc và có thể
+                    // dọn mất, khi đó bấm phát trên tai nghe sẽ không còn ai nhận.
+                    PlaybackService.update(this, titleLabel.getText().toString(), false);
+                    scheduleBgIdle();
+                } else {
+                    PlaybackService.stop(this);
+                }
             } else {
                 ytWebUserPaused = false;
+                handler.removeCallbacks(bgIdleRunnable);
+                if (!resumed && !inBackgroundMode && ytBgPlayEnabled && currentIsYoutube) {
+                    // Bấm phát từ tai nghe khi app đang ở nền (đã dọn chế độ nền do tạm dừng lâu hoặc hẹn giờ)
+                    inBackgroundMode = true;
+                    bgSince = SystemClock.elapsedRealtime();
+                    bgGraceMs = 4000;
+                    if (ytWebPlayer != null) {
+                        ytWebPlayer.onResume();
+                        ytWebPlayer.resumeTimers();
+                    }
+                }
                 evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
                 ytWebPlaying = true;
                 applyPlaybackSpeed();
