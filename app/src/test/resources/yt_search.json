@@ -1,0 +1,29 @@
+{
+  "contents": {"twoColumnSearchResultsRenderer": {"primaryContents": {"sectionListRenderer": {"contents": [
+    {"itemSectionRenderer": {"contents": [
+      {"adSlotRenderer": {"fulfillmentContent": {"fulfilledLayout": {"inFeedAdLayoutRenderer": {"renderingContent": {"videoRenderer": {"videoId": "ADADADADAD1", "title": {"runs": [{"text": "Quảng cáo không được hiện"}]}}}}}}}},
+      {"videoRenderer": {"videoId": "aaaaaaaaaa1", "title": {"runs": [{"text": "Phim Hay "}, {"text": "Tập 1"}]},
+        "lengthText": {"simpleText": "12:34"}, "ownerText": {"runs": [{"text": "Kênh Phim"}]},
+        "shortViewCountText": {"simpleText": "1,2 N lượt xem"}, "publishedTimeText": {"simpleText": "3 tháng trước"},
+        "navigationEndpoint": {"watchEndpoint": {"videoId": "aaaaaaaaaa1"}}}},
+      {"videoRenderer": {"videoId": "aaaaaaaaaa2", "title": {"simpleText": "Phim Hay Tập 2"},
+        "lengthText": {"simpleText": "1:02:03"}, "longBylineText": {"runs": [{"text": "Kênh Dài"}]}}},
+      {"videoRenderer": {"videoId": "shortshort1", "title": {"simpleText": "Một video Shorts"},
+        "lengthText": {"simpleText": "0:30"}, "navigationEndpoint": {"reelWatchEndpoint": {"videoId": "shortshort1"}}}},
+      {"reelShelfRenderer": {"items": [{"reelItemRenderer": {"videoId": "reelreel001"}}, {"videoRenderer": {"videoId": "reelinside01", "title": {"simpleText": "Trong kệ Shorts"}}}]}},
+      {"playlistRenderer": {"playlistId": "PL123", "title": {"simpleText": "Danh sách phát"}, "videos": [{"childVideoRenderer": {"videoId": "plplplpl001"}}]}},
+      {"channelRenderer": {"channelId": "UC123", "title": {"simpleText": "Một kênh"}}},
+      {"lockupViewModel": {"contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST", "contentId": "PL999", "metadata": {"lockupMetadataViewModel": {"title": {"content": "Playlist mới"}}}}},
+      {"lockupViewModel": {"contentType": "LOCKUP_CONTENT_TYPE_VIDEO", "contentId": "lockuplock1",
+        "contentImage": {"thumbnailViewModel": {"overlays": [{"thumbnailBottomOverlayViewModel": {"badges": [{"thumbnailBadgeViewModel": {"text": "7:05"}}]}}]}},
+        "metadata": {"lockupMetadataViewModel": {"title": {"content": "Phim Hay Tập 3"}}}}},
+      {"shelfRenderer": {"title": {"simpleText": "Mọi người cũng xem"}, "content": {"verticalListRenderer": {"items": [
+        {"videoRenderer": {"videoId": "shelfvideo1", "title": {"simpleText": "Video trong kệ"}, "lengthText": {"simpleText": "5:00"}}}
+      ]}}}},
+      {"videoRenderer": {"videoId": "aaaaaaaaaa1", "title": {"simpleText": "Phim Hay Tập 1 (trùng)"}}},
+      {"videoRenderer": {"videoId": "short", "title": {"simpleText": "Id sai độ dài"}}},
+      {"videoRenderer": {"videoId": "livelive001", "title": {"simpleText": "Phát trực tiếp"}, "lengthText": {"simpleText": "TRỰC TIẾP"}}}
+    ]}},
+    {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "TOKEN_TRANG_2", "request": "CONTINUATION_REQUEST_TYPE_SEARCH"}}}}
+  ]}}}}
+}

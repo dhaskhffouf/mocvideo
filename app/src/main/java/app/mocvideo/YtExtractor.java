@@ -3,6 +3,7 @@ package app.mocvideo;
 import android.webkit.CookieManager;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -169,6 +170,21 @@ public final class YtExtractor {
 
             walkRelated(root, baseTitle, currentPart, seenIds, results, 0);
 
+            // Tìm bù: YouTube hay chỉ gợi ý vài tập, nên tìm thêm theo tên series để lấp các tập còn thiếu
+            if (currentPart > 0 && baseTitle.length() >= 4 && countNextParts(results) < 3) {
+                try {
+                    SearchPage page = search(baseTitle, null);
+                    for (SearchItem si : page.items) {
+                        if (si.id == null || seenIds.contains(si.id)) continue;
+                        if (!FbExtractor.isSameSeries(baseTitle, si.title)) continue;
+                        seenIds.add(si.id);
+                        results.add(new FbExtractor.RelatedItem(si.id, si.url(), si.title, null, si.durationMs,
+                                FbExtractor.isLikelyNextPart(baseTitle, currentPart, si.title)));
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+
             List<FbExtractor.RelatedItem> nextParts = new ArrayList<FbExtractor.RelatedItem>();
             List<FbExtractor.RelatedItem> others = new ArrayList<FbExtractor.RelatedItem>();
             for (FbExtractor.RelatedItem item : results) {
@@ -187,10 +203,18 @@ public final class YtExtractor {
 
             List<FbExtractor.RelatedItem> finalList = new ArrayList<FbExtractor.RelatedItem>(nextParts);
             finalList.addAll(others);
-            return finalList.size() > 15 ? finalList.subList(0, 15) : finalList;
+            return finalList.size() > 30 ? finalList.subList(0, 30) : finalList;
         } catch (Exception ignored) {
             return results;
         }
+    }
+
+    private static int countNextParts(List<FbExtractor.RelatedItem> list) {
+        int c = 0;
+        for (FbExtractor.RelatedItem item : list) {
+            if (item.isNextPart) c++;
+        }
+        return c;
     }
 
     private static void walkRelated(Object node, String baseTitle, int currentPart,
@@ -298,6 +322,201 @@ public final class YtExtractor {
         } catch (Exception e) {
             return 0;
         }
+    }
+
+    // ==================== TÌM KIẾM ====================
+
+    /** Một kết quả tìm kiếm: video thường (đã bỏ quảng cáo, Shorts, kênh, danh sách phát). */
+    public static final class SearchItem {
+        public final String id, title, channel, info;
+        public final long durationMs;
+
+        public SearchItem(String id, String title, String channel, String info, long durationMs) {
+            this.id = id;
+            this.title = title;
+            this.channel = channel;
+            this.info = info;
+            this.durationMs = durationMs;
+        }
+
+        public String url() {
+            return "https://www.youtube.com/watch?v=" + id;
+        }
+    }
+
+    /** Một trang kết quả; continuation khác null nghĩa là còn trang sau ("Xem thêm"). */
+    public static final class SearchPage {
+        public final List<SearchItem> items;
+        public final String continuation;
+
+        public SearchPage(List<SearchItem> items, String continuation) {
+            this.items = items;
+            this.continuation = continuation;
+        }
+    }
+
+    private static final String CLIENT_VERSION = "2.20261201.00.00";
+
+    private static final Pattern URL_LIKE = Pattern.compile(
+            "^(?:https?://|www\\.|m\\.)\\S+$|^\\S*(?:youtube\\.com|youtu\\.be)/\\S*$",
+            Pattern.CASE_INSENSITIVE);
+
+    /** Chuỗi trông như một đường link (dù không dùng được), để không đem đi tìm kiếm nhầm. */
+    public static boolean looksLikeUrl(String text) {
+        return text != null && URL_LIKE.matcher(text.trim()).matches();
+    }
+
+    /** Tìm video trên YouTube. continuation null là trang đầu, khác null là trang kế tiếp của lần tìm trước. */
+    public static SearchPage search(String query, String continuation) throws IOException {
+        String q = query == null ? "" : query.trim();
+        if (q.length() > 200) q = q.substring(0, 200);
+        if (continuation == null && q.isEmpty()) return new SearchPage(new ArrayList<SearchItem>(), null);
+        String payload;
+        try {
+            JSONObject client = new JSONObject().put("clientName", "WEB")
+                    .put("clientVersion", CLIENT_VERSION).put("hl", "vi").put("gl", "VN");
+            JSONObject body = new JSONObject().put("context", new JSONObject().put("client", client));
+            if (continuation != null) body.put("continuation", continuation);
+            else body.put("query", q);
+            payload = body.toString();
+        } catch (JSONException e) {
+            throw new IOException("Không tạo được yêu cầu tìm kiếm");
+        }
+        String raw = postJson("https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+                payload, WEB_UA, "1", CLIENT_VERSION);
+        if (raw == null || raw.trim().isEmpty()) throw new IOException("YouTube không trả kết quả, kiểm tra kết nối mạng");
+        return parseSearch(raw);
+    }
+
+    /** Đọc JSON kết quả tìm kiếm (cả trang đầu lẫn trang "Xem thêm"). Không ném lỗi, hỏng thì trả danh sách rỗng. */
+    static SearchPage parseSearch(String raw) {
+        List<SearchItem> items = new ArrayList<SearchItem>();
+        String[] token = new String[1];
+        try {
+            walkSearch(new JSONObject(raw), items, new HashSet<String>(), token, 0);
+        } catch (Exception ignored) {
+        }
+        return new SearchPage(items, token[0]);
+    }
+
+    private static boolean skipSearchKey(String key) {
+        String k = key.toLowerCase(Locale.ROOT);
+        return k.startsWith("adslot") || k.contains("pyv") || k.contains("promoted") || k.contains("adrenderer")
+                || k.equals("reelshelfrenderer") || k.equals("shortslockupviewmodel") || k.contains("shortsshelf")
+                || k.equals("playlistrenderer") || k.equals("channelrenderer") || k.equals("radiorenderer");
+    }
+
+    private static void walkSearch(Object node, List<SearchItem> out, Set<String> seen, String[] token, int depth) {
+        if (depth > 40) return;
+        if (node instanceof JSONArray) {
+            JSONArray arr = (JSONArray) node;
+            for (int i = 0; i < arr.length(); i++) walkSearch(arr.opt(i), out, seen, token, depth + 1);
+            return;
+        }
+        if (!(node instanceof JSONObject)) return;
+        JSONObject o = (JSONObject) node;
+        Iterator<?> keys = o.keys();
+        while (keys.hasNext()) {
+            String key = (String) keys.next();
+            Object child = o.opt(key);
+            if (skipSearchKey(key)) continue;
+            if (key.equals("videoRenderer") && child instanceof JSONObject) {
+                addVideoRenderer((JSONObject) child, out, seen);
+            } else if (key.equals("lockupViewModel") && child instanceof JSONObject) {
+                addLockup((JSONObject) child, out, seen);
+            } else if (key.equals("continuationItemRenderer") && child instanceof JSONObject) {
+                JSONObject cmd = ((JSONObject) child).optJSONObject("continuationEndpoint");
+                cmd = cmd == null ? null : cmd.optJSONObject("continuationCommand");
+                String t = cmd == null ? "" : cmd.optString("token", "");
+                if (!t.isEmpty() && token[0] == null) token[0] = t;
+            } else if (child instanceof JSONObject || child instanceof JSONArray) {
+                walkSearch(child, out, seen, token, depth + 1);
+            }
+        }
+    }
+
+    private static void addVideoRenderer(JSONObject r, List<SearchItem> out, Set<String> seen) {
+        String vid = r.optString("videoId", "");
+        String title = readText(r.optJSONObject("title"));
+        if (vid.length() != 11 || title.length() < 1 || seen.contains(vid)) return;
+        JSONObject nav = r.optJSONObject("navigationEndpoint");
+        if (nav != null && nav.has("reelWatchEndpoint")) return; // Shorts
+        String channel = readText(r.optJSONObject("ownerText"));
+        if (channel.isEmpty()) channel = readText(r.optJSONObject("longBylineText"));
+        if (channel.isEmpty()) channel = readText(r.optJSONObject("shortBylineText"));
+        long dur = parseDurationText(readText(r.optJSONObject("lengthText")));
+        String views = readText(r.optJSONObject("shortViewCountText"));
+        if (views.isEmpty()) views = readText(r.optJSONObject("viewCountText"));
+        String when = readText(r.optJSONObject("publishedTimeText"));
+        seen.add(vid);
+        out.add(new SearchItem(vid, title, channel, joinInfo(views, when), dur));
+    }
+
+    private static final Pattern DURATION = Pattern.compile("^\\d{1,2}(?::\\d{2}){1,2}$");
+
+    private static void addLockup(JSONObject lvm, List<SearchItem> out, Set<String> seen) {
+        if (!"LOCKUP_CONTENT_TYPE_VIDEO".equals(lvm.optString("contentType", ""))) return; // bỏ danh sách phát, kênh
+        String vid = lvm.optString("contentId", "");
+        String title = findFirstText(lvm);
+        if (vid.length() != 11 || title.isEmpty() || seen.contains(vid)) return;
+        List<String> texts = new ArrayList<String>();
+        collectContent(lvm.optJSONObject("metadata"), texts, 0);
+        String channel = texts.size() > 1 ? texts.get(1) : "";
+        StringBuilder rest = new StringBuilder();
+        for (int i = 2; i < texts.size() && i < 4; i++) {
+            if (rest.length() > 0) rest.append(" · ");
+            rest.append(texts.get(i));
+        }
+        long dur = parseDurationText(findDurationText(lvm.optJSONObject("contentImage"), 0));
+        seen.add(vid);
+        out.add(new SearchItem(vid, title, channel, rest.toString(), dur));
+    }
+
+    /** Tìm chuỗi dạng 12:34 hoặc 1:02:03 (nhãn thời lượng trên ảnh bìa) trong nhánh JSON. */
+    private static String findDurationText(Object node, int depth) {
+        if (depth > 12) return "";
+        if (node instanceof String) {
+            String t = ((String) node).trim();
+            return DURATION.matcher(t).matches() ? t : "";
+        }
+        if (node instanceof JSONArray) {
+            JSONArray arr = (JSONArray) node;
+            for (int i = 0; i < arr.length(); i++) {
+                String t = findDurationText(arr.opt(i), depth + 1);
+                if (!t.isEmpty()) return t;
+            }
+        } else if (node instanceof JSONObject) {
+            JSONObject o = (JSONObject) node;
+            Iterator<?> keys = o.keys();
+            while (keys.hasNext()) {
+                String t = findDurationText(o.opt((String) keys.next()), depth + 1);
+                if (!t.isEmpty()) return t;
+            }
+        }
+        return "";
+    }
+
+    /** Gom mọi chuỗi "content" trong nhánh JSON theo thứ tự xuất hiện (tiêu đề, kênh, lượt xem...). */
+    private static void collectContent(Object node, List<String> out, int depth) {
+        if (depth > 12 || out.size() > 12) return;
+        if (node instanceof JSONArray) {
+            JSONArray arr = (JSONArray) node;
+            for (int i = 0; i < arr.length(); i++) collectContent(arr.opt(i), out, depth + 1);
+        } else if (node instanceof JSONObject) {
+            JSONObject o = (JSONObject) node;
+            Object c = o.opt("content");
+            if (c instanceof String && !((String) c).isEmpty()) out.add((String) c);
+            Iterator<?> keys = o.keys();
+            while (keys.hasNext()) {
+                Object child = o.opt((String) keys.next());
+                if (child instanceof JSONObject || child instanceof JSONArray) collectContent(child, out, depth + 1);
+            }
+        }
+    }
+
+    private static String joinInfo(String a, String b) {
+        if (a.isEmpty()) return b;
+        return b.isEmpty() ? a : a + " · " + b;
     }
 
     private static String getText(String targetUrl) throws IOException {

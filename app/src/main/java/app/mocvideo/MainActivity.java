@@ -161,6 +161,13 @@ public class MainActivity extends Activity {
 
     // Video tiếp theo / trước đó (nút trong thông báo, tai nghe)
     private List<FbExtractor.RelatedItem> relatedItems = new ArrayList<FbExtractor.RelatedItem>();
+    private SeriesMemory seriesMemory;
+
+    // Kết quả tìm kiếm YouTube trên tab YouTube (searchQuery null = đang hiện thư viện)
+    private String searchQuery, searchToken, searchError;
+    private List<YtExtractor.SearchItem> searchItems = new ArrayList<YtExtractor.SearchItem>();
+    private boolean searchLoading;
+    private int searchSeq;
     private final ArrayList<String> playHistory = new ArrayList<String>();
     private boolean skippingBack;
 
@@ -168,6 +175,8 @@ public class MainActivity extends Activity {
     private AudioManager audioManager;
     private MediaSession mediaSession;
     private float touchStartX, touchStartY, startBrightness;
+    private float touchStartBrightnessRaw = -1f; // giá trị screenBrightness gốc (âm = theo hệ thống)
+    private boolean touchInDeadZone;
     private int startVolume, touchSlop;
     private boolean isSwiping;
 
@@ -199,6 +208,17 @@ public class MainActivity extends Activity {
         CookieManager.getInstance().setAcceptCookie(true);
         store = Store.get(this);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        seriesMemory = new SeriesMemory(new SeriesMemory.Storage() {
+            @Override
+            public String load() {
+                return prefs.getString("series_memory", null);
+            }
+
+            @Override
+            public void save(String json) {
+                prefs.edit().putString("series_memory", json).apply();
+            }
+        });
         playbackSpeed = prefs.getFloat(KEY_PLAYBACK_SPEED, 1.0f);
         ytBgPlayEnabled = prefs.getBoolean(KEY_YT_BG_PLAY, true);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
@@ -821,7 +841,7 @@ public class MainActivity extends Activity {
         linkInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
             @Override
             public boolean onEditorAction(TextView v, int action, KeyEvent event) {
-                openLink(linkInput.getText().toString());
+                submitInput(linkInput.getText().toString());
                 return true;
             }
         });
@@ -835,7 +855,7 @@ public class MainActivity extends Activity {
         openButton = pill(this, "Mở", ACCENT, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                openLink(linkInput.getText().toString());
+                submitInput(linkInput.getText().toString());
             }
         });
         inputRow.addView(openButton, size(this, -2, 40, 8));
@@ -898,8 +918,9 @@ public class MainActivity extends Activity {
         if (libraryHeader != null) libraryHeader.setVisibility(libraryVisibility);
         if (libraryScroll != null) libraryScroll.setVisibility(libraryVisibility);
         if (linkInput != null) {
-            linkInput.setHint(isYt ? "Dán link YouTube (watch, shorts, youtu.be)" : "Dán link Facebook (watch, reel, video)");
+            linkInput.setHint(isYt ? "Dán link YouTube hoặc gõ từ khóa để tìm" : "Dán link Facebook (watch, reel, video)");
         }
+        if (openButton != null && openButton.isEnabled()) openButton.setText(openButtonLabel());
         if (webTab != null) webTab.onTabVisible(isWeb);
     }
 
@@ -1596,12 +1617,16 @@ public class MainActivity extends Activity {
                         touchStartX = event.getX();
                         touchStartY = event.getY();
                         isSwiping = false;
+                        // 20% phía trên (ít nhất 48dp) là vùng chết: kéo thanh thông báo ở đó không chỉnh sáng/âm lượng
+                        touchInDeadZone = touchStartY < Math.max(height * 0.20f, dp(48));
                         startVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
                         WindowManager.LayoutParams lp = getWindow().getAttributes();
+                        touchStartBrightnessRaw = lp.screenBrightness;
                         startBrightness = lp.screenBrightness < 0 ? 0.5f : lp.screenBrightness;
                         return true;
 
                     case MotionEvent.ACTION_MOVE:
+                        if (touchInDeadZone) return true; // vùng chết: bỏ qua vuốt, chạm nhẹ vẫn bật/tắt nút điều khiển
                         float dx = event.getX() - touchStartX;
                         float dy = touchStartY - event.getY();
                         if (!isSwiping && Math.abs(dy) > touchSlop && Math.abs(dy) > Math.abs(dx)) {
@@ -1643,6 +1668,27 @@ public class MainActivity extends Activity {
 
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
+                        if (touchInDeadZone) {
+                            // Chỉ tính là chạm khi ngón gần như đứng yên; kéo xuống từ mép trên thì không làm gì
+                            boolean still = Math.abs(event.getX() - touchStartX) <= touchSlop
+                                    && Math.abs(event.getY() - touchStartY) <= touchSlop;
+                            if (event.getActionMasked() == MotionEvent.ACTION_UP && still) handleStageTap();
+                            touchInDeadZone = false;
+                            isSwiping = false;
+                            return true;
+                        }
+                        if (isSwiping && event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+                            // Hệ thống giành cử chỉ (ví dụ kéo thanh thông báo): trả sáng/âm lượng về như lúc chạm xuống
+                            float zoneLeft = width * 0.3f;
+                            float zoneRight = width * 0.7f;
+                            if (touchStartX < zoneLeft) {
+                                WindowManager.LayoutParams back = getWindow().getAttributes();
+                                back.screenBrightness = touchStartBrightnessRaw;
+                                getWindow().setAttributes(back);
+                            } else if (touchStartX > zoneRight) {
+                                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, startVolume, 0);
+                            }
+                        }
                         if (isSwiping) {
                             hudLabel.setVisibility(View.GONE);
                             float upDy = touchStartY - event.getY();
@@ -1940,16 +1986,9 @@ public class MainActivity extends Activity {
         if (playHistory.size() > 50) playHistory.remove(0);
     }
 
-    /** Phần tiếp theo của chuỗi nếu có, không thì video liên quan đầu tiên (giống gợi ý tự phát của YouTube). */
+    /** Phần tiếp theo gần nhất của chuỗi nếu có, không thì video liên quan đầu tiên (không lấy tập trước). */
     private FbExtractor.RelatedItem nextRelated() {
-        FbExtractor.RelatedItem first = null;
-        for (FbExtractor.RelatedItem item : relatedItems) {
-            if (item == null || item.url == null) continue;
-            if (currentId != null && currentId.equals(item.id)) continue;
-            if (item.isNextPart) return item;
-            if (first == null) first = item;
-        }
-        return first;
+        return SeriesMemory.pickNext(relatedItems, currentId);
     }
 
     private void skipNext() {
@@ -2468,7 +2507,199 @@ public class MainActivity extends Activity {
         }
         CharSequence text = data.getItemAt(0).coerceToText(this);
         linkInput.setText(text);
-        openLink(String.valueOf(text));
+        submitInput(String.valueOf(text));
+    }
+
+    private String openButtonLabel() {
+        return "yt".equals(activeTab) ? "Mở / Tìm" : "Mở";
+    }
+
+    /** Ô nhập: link thì mở video như trước; ở tab YouTube, chữ không phải link thì đem đi tìm kiếm. */
+    private void submitInput(String text) {
+        String t = text == null ? "" : text.trim();
+        boolean searchable = "yt".equals(activeTab) && !t.isEmpty()
+                && YtExtractor.findLink(t) == null && FbExtractor.findLink(t) == null
+                && !YtExtractor.looksLikeUrl(t);
+        if (searchable) {
+            startSearch(t);
+            return;
+        }
+        if (t.isEmpty() && "yt".equals(activeTab)) {
+            toast("Dán link YouTube hoặc gõ từ khóa để tìm");
+            return;
+        }
+        openLink(t);
+    }
+
+    // ---------------------------------------------------------------- tìm kiếm YouTube
+
+    private void startSearch(String query) {
+        hideKeyboard();
+        searchQuery = query;
+        searchItems = new ArrayList<YtExtractor.SearchItem>();
+        searchToken = null;
+        searchError = null;
+        runSearch(null);
+    }
+
+    /** token null: tìm mới; khác null: tải thêm trang sau. */
+    private void runSearch(final String token) {
+        final int seq = ++searchSeq;
+        final String query = searchQuery;
+        searchLoading = true;
+        searchError = null;
+        refreshLibrary();
+        new Thread() {
+            @Override
+            public void run() {
+                YtExtractor.SearchPage page = null;
+                String error = null;
+                try {
+                    page = YtExtractor.search(query, token);
+                } catch (Throwable e) {
+                    error = message(e);
+                }
+                final YtExtractor.SearchPage got = page;
+                final String problem = error;
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing() || seq != searchSeq) return;
+                        searchLoading = false;
+                        if (got == null) {
+                            searchError = problem == null ? "Không tìm được" : problem;
+                        } else {
+                            Set<String> have = new HashSet<String>();
+                            for (YtExtractor.SearchItem it : searchItems) have.add(it.id);
+                            for (YtExtractor.SearchItem it : got.items) {
+                                if (have.add(it.id)) searchItems.add(it);
+                            }
+                            searchToken = got.items.isEmpty() ? null : got.continuation;
+                        }
+                        if (searchQuery != null && "yt".equals(activeTab)) refreshLibrary();
+                    }
+                });
+            }
+        }.start();
+    }
+
+    private void closeSearch() {
+        searchSeq++;
+        searchQuery = null;
+        searchToken = null;
+        searchError = null;
+        searchLoading = false;
+        searchItems = new ArrayList<YtExtractor.SearchItem>();
+        refreshLibrary();
+    }
+
+    private void renderSearch() {
+        libraryBox.removeAllViews();
+        jobLabels.clear();
+        libraryHeader.setText("Kết quả YouTube cho “" + searchQuery + "”"
+                + (searchItems.isEmpty() ? "" : " (" + searchItems.size() + ")"));
+
+        LinearLayout top = row(this);
+        top.addView(pill(this, "Đóng kết quả", PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                closeSearch();
+            }
+        }), size(this, -2, 34, 0));
+        libraryBox.addView(top, spaced(4));
+
+        if (searchItems.isEmpty()) {
+            String text;
+            int color = DIM;
+            if (searchLoading) {
+                text = "Đang tìm…";
+            } else if (searchError != null) {
+                text = searchError;
+                color = ERROR;
+            } else {
+                text = "Không có kết quả phù hợp.";
+            }
+            TextView hint = label(this, text, 14, color);
+            hint.setPadding(dp(2), dp(12), 0, 0);
+            libraryBox.addView(hint);
+            if (!searchLoading && searchError != null) {
+                libraryBox.addView(pill(this, "Thử lại", ACCENT, new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        startSearch(searchQuery);
+                    }
+                }), size(this, -2, 36, 0));
+            }
+            return;
+        }
+        for (YtExtractor.SearchItem item : searchItems) libraryBox.addView(searchCard(item), spaced(8));
+
+        if (searchLoading) {
+            TextView more = label(this, "Đang tải thêm…", 13, DIM);
+            more.setPadding(dp(2), dp(12), 0, 0);
+            libraryBox.addView(more);
+        } else if (searchError != null) {
+            TextView err = label(this, searchError, 13, ERROR);
+            err.setPadding(dp(2), dp(12), 0, dp(4));
+            libraryBox.addView(err);
+            libraryBox.addView(pill(this, "Thử lại", ACCENT, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    runSearch(searchToken);
+                }
+            }), size(this, -2, 36, 0));
+        } else if (searchToken != null) {
+            LinearLayout.LayoutParams p = size(this, -2, 40, 0);
+            p.topMargin = dp(10);
+            libraryBox.addView(pill(this, "Xem thêm", PANEL, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    runSearch(searchToken);
+                }
+            }), p);
+        }
+    }
+
+    private View searchCard(final YtExtractor.SearchItem item) {
+        LinearLayout card = row(this);
+        card.setBackground(pressable(this, PANEL, 12));
+        card.setPadding(dp(12), dp(10), dp(12), dp(10));
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openSearchResult(item);
+            }
+        });
+
+        LinearLayout info = column(this);
+        TextView title = label(this, item.title, 14, TEXT);
+        title.setMaxLines(2);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(title);
+        String second = item.channel.isEmpty() ? item.info
+                : (item.info.isEmpty() ? item.channel : item.channel + " · " + item.info);
+        if (!second.isEmpty()) {
+            TextView sub = label(this, second, 12, DIM);
+            sub.setSingleLine(true);
+            sub.setEllipsize(TextUtils.TruncateAt.END);
+            info.addView(sub);
+        }
+        card.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+
+        if (item.durationMs > 0) {
+            TextView dur = label(this, time((int) item.durationMs), 12, DIM);
+            dur.setPadding(dp(10), 0, 0, 0);
+            card.addView(dur);
+        }
+        return card;
+    }
+
+    private void openSearchResult(YtExtractor.SearchItem item) {
+        activeTab = "yt";
+        updateTabVisuals();
+        if (ytBgPlayEnabled) requestNotificationPermissionIfNeeded();
+        hideKeyboard();
+        openYouTubeNow(item.url(), item.title);
     }
 
     private void openLink(String text) {
@@ -2531,7 +2762,7 @@ public class MainActivity extends Activity {
 
     private void resetOpenButton() {
         openButton.setEnabled(true);
-        openButton.setText("Mở");
+        openButton.setText(openButtonLabel());
     }
 
     private void openVideo(String id) {
@@ -2676,9 +2907,10 @@ public class MainActivity extends Activity {
         new Thread() {
             @Override
             public void run() {
-                final List<FbExtractor.RelatedItem> list = isYoutube
+                List<FbExtractor.RelatedItem> raw = isYoutube
                         ? YtExtractor.findRelatedVideos(found)
                         : FbExtractor.findRelatedVideos(found);
+                final List<FbExtractor.RelatedItem> list = withSeriesMemory(found, isYoutube ? "yt" : "fb", raw);
                 handler.post(new Runnable() {
                     @Override
                     public void run() {
@@ -2701,7 +2933,7 @@ public class MainActivity extends Activity {
                                 }
                             });
                             TextView badge = label(MainActivity.this,
-                                    item.isNextPart ? "Phần tiếp" : "Liên quan",
+                                    item.isNextPart ? "Phần tiếp" : (item.isPrevPart ? "Tập trước" : "Liên quan"),
                                     11, item.isNextPart ? (isYoutube ? 0xFFEA4335 : ACCENT) : DIM);
                             badge.setTypeface(Typeface.DEFAULT_BOLD);
                             badge.setPadding(0, 0, dp(8), 0);
@@ -2723,6 +2955,26 @@ public class MainActivity extends Activity {
                 });
             }
         }.start();
+    }
+
+    /**
+     * Nhớ các tập của series đang xem và gộp với những tập đã thấy trước đó, để chuyển từ tập 1 sang tập 2
+     * vẫn còn tập 3, 4, 5... trong danh sách. Chạy ở luồng nền.
+     */
+    private List<FbExtractor.RelatedItem> withSeriesMemory(FbExtractor.Video found, String platform,
+                                                           List<FbExtractor.RelatedItem> raw) {
+        try {
+            String title = found.title;
+            if (title != null && found.id != null && found.sourceUrl != null
+                    && FbExtractor.extractPartNumber(title) > 0) {
+                seriesMemory.remember(platform, found.id, found.sourceUrl, title, found.durationMs);
+                seriesMemory.rememberFound(platform, title, raw);
+            }
+            return SeriesMemory.arrange(raw, title == null ? null : seriesMemory.episodes(platform, title),
+                    found.id, title);
+        } catch (Throwable e) {
+            return raw;
+        }
     }
 
     private void playStream(FbExtractor.Video found) {
@@ -3173,6 +3425,18 @@ public class MainActivity extends Activity {
     // ---------------------------------------------------------------- danh sách lọc theo từng Tab
 
     private void refreshLibrary() {
+        if (!"yt".equals(activeTab) && searchQuery != null) {
+            searchSeq++; // rời tab YouTube thì bỏ kết quả tìm kiếm
+            searchQuery = null;
+            searchToken = null;
+            searchError = null;
+            searchLoading = false;
+            searchItems = new ArrayList<YtExtractor.SearchItem>();
+        }
+        if ("yt".equals(activeTab) && searchQuery != null) {
+            renderSearch();
+            return;
+        }
         libraryBox.removeAllViews();
         jobLabels.clear();
         boolean isYtTab = "yt".equals(activeTab);

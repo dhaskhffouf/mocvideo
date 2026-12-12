@@ -52,14 +52,22 @@ public final class FbExtractor {
         public final String thumbnail;
         public final long durationMs;
         public final boolean isNextPart;
+        /** Tập có số nhỏ hơn tập đang xem của cùng series (hiện nhãn "Tập trước"). */
+        public final boolean isPrevPart;
 
         public RelatedItem(String id, String url, String title, String thumbnail, long durationMs, boolean isNextPart) {
+            this(id, url, title, thumbnail, durationMs, isNextPart, false);
+        }
+
+        public RelatedItem(String id, String url, String title, String thumbnail, long durationMs,
+                           boolean isNextPart, boolean isPrevPart) {
             this.id = id;
             this.url = url;
             this.title = title;
             this.thumbnail = thumbnail;
             this.durationMs = durationMs;
             this.isNextPart = isNextPart;
+            this.isPrevPart = isPrevPart;
         }
     }
 
@@ -470,17 +478,26 @@ public final class FbExtractor {
         return -1;
     }
 
-    public static boolean isLikelyNextPart(String baseTitle, int currentPart, String candidateTitle) {
-        String candLower = candidateTitle.toLowerCase(Locale.ROOT);
+    /** Cùng series với tiêu đề gốc baseTitle (tiêu đề ứng viên có chứa phần tên gốc). */
+    public static boolean isSameSeries(String baseTitle, String candidateTitle) {
+        if (baseTitle == null || candidateTitle == null) return false;
         String baseLower = baseTitle.toLowerCase(Locale.ROOT);
-        boolean titleMatches = baseLower.length() >= 4 && candLower.contains(baseLower);
-        int candPart = extractPartNumber(candidateTitle);
-        boolean hasPartKeyword = candPart > 0 || candLower.contains("tập ") || candLower.contains("phần ")
-                || candLower.contains("full") || candLower.contains("cuối");
+        return baseLower.length() >= 4 && candidateTitle.toLowerCase(Locale.ROOT).contains(baseLower);
+    }
 
-        if (titleMatches && (candPart > currentPart || hasPartKeyword)) return true;
-        if (currentPart > 0 && candPart == currentPart + 1 && titleMatches) return true;
-        return titleMatches;
+    /**
+     * Ứng viên có phải phần TIẾP THEO của tập đang xem không. Chỉ tập có số lớn hơn mới tính;
+     * tập có số nhỏ hơn hoặc bằng là tập trước/cùng tập nên không được coi là phần tiếp.
+     */
+    public static boolean isLikelyNextPart(String baseTitle, int currentPart, String candidateTitle) {
+        if (candidateTitle == null || !isSameSeries(baseTitle, candidateTitle)) return false;
+        int candPart = extractPartNumber(candidateTitle);
+        if (candPart > 0) return currentPart <= 0 || candPart > currentPart;
+        String candLower = candidateTitle.toLowerCase(Locale.ROOT);
+        boolean hasPartKeyword = candLower.contains("tập ") || candLower.contains("phần ")
+                || candLower.contains("full") || candLower.contains("cuối");
+        // Không có số tập: chỉ coi là phần tiếp khi có từ khóa (full, cuối...) hoặc tập đang xem cũng không có số
+        return hasPartKeyword || currentPart <= 0;
     }
 
     private static String unescapeJson(String s) {
