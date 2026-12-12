@@ -136,6 +136,14 @@ public class MainActivity extends Activity {
     /** Video YouTube vừa mở, đang chờ lấy tiêu đề. */
     private final Set<String> pendingYtInfo = new HashSet<String>();
 
+    // Hẹn giờ ngủ
+    private static final int SLEEP_NONE = 0, SLEEP_MINUTES = 1, SLEEP_END = 2;
+    private static final int[] SLEEP_CHOICES = {5, 10, 15, 20, 30, 45, 60, 90, 120};
+    private int sleepMode = SLEEP_NONE;
+    private long sleepDeadline; // SystemClock.elapsedRealtime() lúc dừng, khi sleepMode = SLEEP_MINUTES
+    private boolean sleepShownOn, resumed;
+    private TextView sleepButton;
+
     // Cử chỉ & Tai nghe Bluetooth
     private AudioManager audioManager;
     private MediaSession mediaSession;
@@ -203,6 +211,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
+        if (sleepMode == SLEEP_MINUTES) {
+            handler.removeCallbacks(sleepTick);
+            handler.post(sleepTick); // đồng hồ trên nút chạy từng giây khi đang mở app
+        }
         inBackgroundMode = false;
         handler.removeCallbacks(bgKeepAliveRunnable);
         if (ytWebPlayer != null) {
@@ -230,6 +243,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        resumed = false;
         savePosition();
         boolean keepBackground = currentId != null && currentIsYoutube && ytBgPlayEnabled && ready
                 && (isPlayingNow() || (usingYtWeb && !ytWebUserPaused));
@@ -279,6 +293,7 @@ public class MainActivity extends Activity {
             String js = "(function(){"
                     + "var v=document.querySelector('video');"
                     + "if(!v)return '';"
+                    + (sleepMode == SLEEP_END ? JS_SLEEP_GUARD : "")
                     + (justLeft ? "if(v.muted)v.muted=false;if(v.paused&&!v.ended){try{v.play();}catch(e){}}" : "")
                     + "if(document.querySelector('.ad-showing'))return '';"
                     + JS_PAGE_VIDEO_ID
@@ -297,6 +312,10 @@ public class MainActivity extends Activity {
                         ytWebPosMs = o.optInt("cur", ytWebPosMs);
                         int d = o.optInt("dur", 0);
                         if (d > 0) ytWebDurMs = d;
+                        if (sleepMode == SLEEP_END && o.optBoolean("paused", false) && d > 0 && ytWebPosMs >= d - 1500) {
+                            fireSleep(true);
+                            return;
+                        }
                         boolean playing = !o.optBoolean("paused", false);
                         if (playing != ytWebPlaying) {
                             ytWebPlaying = playing;
@@ -316,6 +335,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         handler.removeCallbacks(hideControlsRunnable);
         handler.removeCallbacks(bgKeepAliveRunnable);
+        handler.removeCallbacks(sleepTick);
         PlaybackService.setListener(null);
         PlaybackService.stop(this);
         if (mediaSession != null) {
@@ -760,6 +780,15 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, -2, 1);
         titleParams.leftMargin = dp(10);
         topBar.addView(titleLabel, titleParams);
+        sleepButton = pill(this, "Hẹn giờ", PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                askSleep();
+            }
+        });
+        sleepButton.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_moon, 0, 0, 0);
+        sleepButton.setPadding(dp(10), 0, dp(12), 0);
+        topBar.addView(sleepButton, size(this, -2, 36, 8));
         screen.addView(topBar);
 
         stage = new FrameLayout(this);
@@ -1005,6 +1034,18 @@ public class MainActivity extends Activity {
     private static final String JS_PAGE_VIDEO_ID =
             "var m=location.href.match(/(?:[?&]v=|\\/shorts\\/|\\/live\\/)([A-Za-z0-9_-]{11})/);var id=m?m[1]:'';";
 
+    /**
+     * Gài sẵn trong trang YouTube: gần hết video thì dừng, để YouTube không kịp tự phát video kế tiếp
+     * (Shorts lặp vòng cũng dừng được). Bỏ qua khi đang chiếu quảng cáo.
+     */
+    private static final String JS_SLEEP_GUARD =
+            "window.__mocSleepEnd=1;if(!window.__mocSleepHook){window.__mocSleepHook=1;"
+            + "document.addEventListener('timeupdate',function(e){var t=e.target;"
+            + "if(window.__mocSleepEnd&&t&&!t.paused&&t.duration&&isFinite(t.duration)&&t.duration-t.currentTime<0.4+0.5*(t.playbackRate||1)"
+            + "&&!document.querySelector('.ad-showing'))t.pause();},true);"
+            + "document.addEventListener('ended',function(e){"
+            + "if(window.__mocSleepEnd&&e.target.pause&&!document.querySelector('.ad-showing'))e.target.pause();},true);}";
+
     private void startYtWebPlayback(String videoId) {
         usingYtWeb = true;
         // Lần trước đã xem gần hết thì xem lại từ đầu
@@ -1049,6 +1090,7 @@ public class MainActivity extends Activity {
                 + "  var ad = document.querySelector('.ad-showing');"
                 + "  var v = document.querySelector('video');"
                 + "  if (!v) return '';"
+                + (sleepMode == SLEEP_END ? "  " + JS_SLEEP_GUARD : "")
                 + "  if (ad && v.duration && isFinite(v.duration)) { v.currentTime = v.duration; return JSON.stringify({ad:1}); }"
                 + "  var playBtn = document.querySelector('.ytp-large-play-button,button[aria-label*=\"Phát\"],button[aria-label*=\"Play\"]');"
                 + "  if (v.paused && playBtn && v.currentTime === 0) { try { playBtn.click(); } catch(e){} }"
@@ -1151,6 +1193,9 @@ public class MainActivity extends Activity {
                     if (ytWebPlaying != showingPause) {
                         syncPlayState(ytWebPlaying, false);
                     }
+                    if (sleepMode == SLEEP_END && ready && paused && dur > 0 && cur >= dur - 1500) {
+                        fireSleep(true);
+                    }
                 } catch (Exception ignored) {
                 }
             }
@@ -1185,6 +1230,7 @@ public class MainActivity extends Activity {
         refreshMarks();
         clearRelated();
         fetchYtInfo(url, videoId);
+        if (sleepMode == SLEEP_END) fireSleep(true); // lọt chốt cuối video: dừng ngay video mới
     }
 
     private static String ytPlaceholderTitle(String videoId) {
@@ -1624,6 +1670,170 @@ public class MainActivity extends Activity {
         return box;
     }
 
+    // ---------------------------------------------------------------- hẹn giờ ngủ
+
+    private static String sleepMinutesLabel(int minutes) {
+        if (minutes < 60) return minutes + " phút";
+        int h = minutes / 60, m = minutes % 60;
+        return m == 0 ? h + " giờ" : h + " giờ " + m + " phút";
+    }
+
+    private long sleepLeftMs() {
+        return Math.max(0, sleepDeadline - SystemClock.elapsedRealtime());
+    }
+
+    private void askSleep() {
+        if (currentId == null) return;
+        final List<String> labels = new ArrayList<String>();
+        final List<Integer> values = new ArrayList<Integer>(); // -1 tắt, 0 hết video, -2 tự nhập, còn lại là số phút
+        if (sleepMode != SLEEP_NONE) {
+            labels.add("Tắt hẹn giờ");
+            values.add(-1);
+        }
+        labels.add("Khi hết video này");
+        values.add(0);
+        for (int m : SLEEP_CHOICES) {
+            labels.add(sleepMinutesLabel(m));
+            values.add(m);
+        }
+        labels.add("Nhập số phút…");
+        values.add(-2);
+        String title = "Hẹn giờ ngủ";
+        if (sleepMode == SLEEP_MINUTES) title += " (còn " + time((int) Math.min(Integer.MAX_VALUE, sleepLeftMs() + 999)) + ")";
+        else if (sleepMode == SLEEP_END) title += " (dừng khi hết video)";
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setItems(labels.toArray(new String[0]), new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        int v = values.get(which);
+                        if (v == -1) cancelSleep(true);
+                        else if (v == 0) setSleepAtEnd();
+                        else if (v == -2) askSleepCustom();
+                        else setSleepMinutes(v);
+                    }
+                })
+                .setNegativeButton("Đóng", null)
+                .show();
+    }
+
+    private void askSleepCustom() {
+        final EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        input.setHint("Số phút (1 đến 600)");
+        input.setSingleLine(true);
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setPadding(dp(20), dp(8), dp(20), 0);
+        wrap.addView(input);
+        new AlertDialog.Builder(this)
+                .setTitle("Dừng sau bao nhiêu phút?")
+                .setView(wrap)
+                .setPositiveButton("Đặt", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        int minutes = 0;
+                        try {
+                            minutes = Integer.parseInt(input.getText().toString().trim());
+                        } catch (NumberFormatException ignored) {
+                        }
+                        if (minutes < 1 || minutes > 600) {
+                            toast("Hãy nhập số phút từ 1 đến 600");
+                            return;
+                        }
+                        setSleepMinutes(minutes);
+                    }
+                })
+                .setNegativeButton("Hủy", null)
+                .show();
+    }
+
+    private void setSleepMinutes(int minutes) {
+        disarmEndGuard();
+        sleepMode = SLEEP_MINUTES;
+        sleepDeadline = SystemClock.elapsedRealtime() + minutes * 60000L;
+        handler.removeCallbacks(sleepTick);
+        handler.post(sleepTick);
+        updateSleepButton();
+        toast("Sẽ dừng sau " + sleepMinutesLabel(minutes));
+    }
+
+    private void setSleepAtEnd() {
+        long total = usingYtWeb ? ytWebDurMs : (exoPlayer != null ? exoPlayer.getDuration() : 0);
+        if (ready && total <= 0) {
+            toast("Video này không có điểm kết thúc (có thể đang phát trực tiếp)");
+            return;
+        }
+        handler.removeCallbacks(sleepTick);
+        sleepMode = SLEEP_END;
+        if (usingYtWeb) evalYtJs(JS_SLEEP_GUARD);
+        updateSleepButton();
+        toast("Sẽ dừng khi hết video này");
+    }
+
+    private void disarmEndGuard() {
+        if (sleepMode == SLEEP_END && usingYtWeb) evalYtJs("window.__mocSleepEnd=0;");
+    }
+
+    private void cancelSleep(boolean announce) {
+        if (sleepMode == SLEEP_NONE) return;
+        disarmEndGuard();
+        sleepMode = SLEEP_NONE;
+        handler.removeCallbacks(sleepTick);
+        updateSleepButton();
+        if (announce) toast("Đã tắt hẹn giờ ngủ");
+    }
+
+    /** Hết giờ hoặc hết video: dừng phát, lưu mốc, tắt thông báo nền để máy được ngủ. */
+    private void fireSleep(boolean atEnd) {
+        cancelSleep(false);
+        if (usingYtWeb) {
+            ytWebUserPaused = true;
+            evalYtJs("var v=document.querySelector('video');if(v)v.pause();");
+            ytWebPlaying = false;
+        } else if (exoPlayer != null && exoPlayer.isPlaying()) {
+            exoPlayer.pause();
+        }
+        savePosition();
+        if (atEnd && currentId != null && ready) {
+            seek(0); // xem hết rồi thì lần sau xem lại từ đầu (video đang dừng nên không tự phát)
+        }
+        syncPlayState(false, resumed);
+        PlaybackService.stop(this);
+        if (inBackgroundMode) {
+            inBackgroundMode = false;
+            handler.removeCallbacks(bgKeepAliveRunnable);
+            if (usingYtWeb && ytWebPlayer != null) ytWebPlayer.onPause();
+        }
+        toast(atEnd ? "Video đã hết, đã dừng theo hẹn giờ" : "Hết giờ hẹn, đã dừng video");
+    }
+
+    private final Runnable sleepTick = new Runnable() {
+        @Override
+        public void run() {
+            if (sleepMode != SLEEP_MINUTES) return;
+            long left = sleepLeftMs();
+            if (left <= 0) {
+                fireSleep(false);
+                return;
+            }
+            updateSleepButton();
+            handler.postDelayed(this, resumed ? Math.min(left, 1000) : Math.min(left, 60000));
+        }
+    };
+
+    private void updateSleepButton() {
+        if (sleepButton == null) return;
+        boolean on = sleepMode != SLEEP_NONE;
+        String text = "Hẹn giờ";
+        if (sleepMode == SLEEP_MINUTES) text = time((int) Math.min(Integer.MAX_VALUE, sleepLeftMs() + 999));
+        else if (sleepMode == SLEEP_END) text = "Hết video";
+        if (!text.contentEquals(sleepButton.getText())) sleepButton.setText(text);
+        if (on != sleepShownOn) {
+            sleepShownOn = on;
+            sleepButton.setBackground(pressable(this, on ? ACCENT : PANEL, 20));
+        }
+    }
+
     // ---------------------------------------------------------------- chất lượng & tốc độ
 
     private String speedLabelFor(float speed) {
@@ -1847,6 +2057,7 @@ public class MainActivity extends Activity {
 
     private void showHome() {
         savePosition();
+        cancelSleep(false);
         if (fullscreen) setFullscreen(false);
         sourceSequence++;
         inBackgroundMode = false;
@@ -1943,6 +2154,7 @@ public class MainActivity extends Activity {
         savePosition();
         Store.Item item = store.item(id);
         if (item == null) return;
+        if (sleepMode == SLEEP_END && !id.equals(currentId)) cancelSleep(true); // "hết video" chỉ áp cho video đang xem
         if (fullscreen) setFullscreen(false);
         openSequence++;
         sourceSequence++;
@@ -2247,6 +2459,7 @@ public class MainActivity extends Activity {
                     autoPlay = false;
                 } else if (state == Player.STATE_ENDED) {
                     syncPlayState(false, true);
+                    if (sleepMode == SLEEP_END) fireSleep(true);
                 }
             }
 
