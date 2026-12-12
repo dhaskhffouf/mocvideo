@@ -112,10 +112,12 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
 
     // Trang chủ & 2 Tab nền tảng
-    private LinearLayout homeScreen, libraryBox, ytBgRow;
+    private LinearLayout homeScreen, libraryBox, ytBgRow, homeTitleRow, homeInputRow;
+    private ScrollView libraryScroll;
     private EditText linkInput;
-    private TextView openButton, libraryHeader, tabFbButton, tabYtButton, updateButton, ytBgHomeToggle, ytLoginButton;
-    private String activeTab = "fb";
+    private TextView openButton, libraryHeader, tabFbButton, tabYtButton, tabWebButton, updateButton, ytBgHomeToggle, ytLoginButton;
+    private String activeTab = "fb"; // "fb", "yt" hoặc "web"
+    private WebTab webTab; // tạo khi mở tab Web lần đầu
 
     // Màn xem
     private LinearLayout playerScreen, topBar, controls, marksBox, centerOverlay, relatedBox;
@@ -245,6 +247,7 @@ public class MainActivity extends Activity {
             ytWebPlayer.onResume();
             ytWebPlayer.resumeTimers();
         }
+        if (webTab != null) webTab.onAppResume();
         if (currentId == null) {
             refreshLibrary();
             updateLoginVisuals();
@@ -382,6 +385,10 @@ public class MainActivity extends Activity {
         PlaybackService.setListener(null);
         PlaybackService.setMediaSession(null);
         PlaybackService.stop(this);
+        if (webTab != null) {
+            webTab.destroy();
+            webTab = null;
+        }
         if (mediaSession != null) {
             mediaSession.setActive(false);
             mediaSession.release();
@@ -404,7 +411,16 @@ public class MainActivity extends Activity {
     public void onBackPressed() {
         if (fullscreen) setFullscreen(false);
         else if (currentId != null) showHome();
-        else super.onBackPressed();
+        else if ("web".equals(activeTab) && webTab != null && webTab.handleBack()) {
+            // Tab Web đã xử lý (đóng video toàn màn hình hoặc lùi một trang)
+        } else super.onBackPressed();
+    }
+
+    /** Rời app là khóa tab Web ngay (nếu đã bật khóa). Dùng onStop để hộp thoại sinh trắc không gây khóa nhầm. */
+    @Override
+    protected void onStop() {
+        if (webTab != null) webTab.lockNow();
+        super.onStop();
     }
 
     @Override
@@ -719,8 +735,9 @@ public class MainActivity extends Activity {
         updateButton.setPadding(dp(12), 0, dp(12), 0);
         titleRow.addView(updateButton, size(this, -2, 32, 8));
         screen.addView(titleRow);
+        homeTitleRow = titleRow;
 
-        // Hàng 2: 2 Tab chuyển đổi Facebook / YouTube
+        // Hàng 2: 3 Tab chuyển đổi Facebook / YouTube / Web
         LinearLayout tabRow = row(this);
         tabRow.setGravity(Gravity.CENTER_VERTICAL);
         tabFbButton = pill(this, "Facebook", ACCENT, new View.OnClickListener() {
@@ -742,6 +759,17 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams ytParams = new LinearLayout.LayoutParams(0, dp(36), 1);
         ytParams.leftMargin = dp(8);
         tabRow.addView(tabYtButton, ytParams);
+
+        tabWebButton = pill(this, "Web", PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                switchTab("web");
+            }
+        });
+        tabWebButton.setPadding(dp(16), 0, dp(16), 0);
+        LinearLayout.LayoutParams webParams = new LinearLayout.LayoutParams(0, dp(36), 1);
+        webParams.leftMargin = dp(8);
+        tabRow.addView(tabWebButton, webParams);
 
         LinearLayout.LayoutParams tabRowParams = new LinearLayout.LayoutParams(-1, -2);
         tabRowParams.topMargin = dp(10);
@@ -814,6 +842,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams below = new LinearLayout.LayoutParams(-1, -2);
         below.topMargin = dp(10);
         screen.addView(inputRow, below);
+        homeInputRow = inputRow;
 
         libraryHeader = label(this, "Video Facebook đã xem", 13, DIM);
         libraryHeader.setPadding(dp(2), dp(16), 0, 0);
@@ -824,6 +853,7 @@ public class MainActivity extends Activity {
         libraryBox.setPadding(0, 0, 0, dp(16));
         scroll.addView(libraryBox);
         screen.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        libraryScroll = scroll;
         updateTabVisuals();
         updateBgPlayVisuals();
         updateLoginVisuals();
@@ -833,24 +863,44 @@ public class MainActivity extends Activity {
     private void switchTab(String platform) {
         if (activeTab.equals(platform)) return;
         activeTab = platform;
+        if ("web".equals(platform)) {
+            hideKeyboard();
+            if (webTab == null) {
+                webTab = new WebTab(this);
+                homeScreen.addView(webTab, new LinearLayout.LayoutParams(-1, 0, 1));
+            }
+        }
         updateTabVisuals();
-        refreshLibrary();
+        if (!"web".equals(platform)) refreshLibrary();
     }
 
     private void updateTabVisuals() {
         boolean isYt = "yt".equals(activeTab);
+        boolean isWeb = "web".equals(activeTab);
+        boolean isFb = !isYt && !isWeb;
         if (tabFbButton != null && tabYtButton != null) {
-            tabFbButton.setBackground(pressable(this, isYt ? PANEL : ACCENT, 18));
-            tabFbButton.setTextColor(isYt ? DIM : Color.WHITE);
+            tabFbButton.setBackground(pressable(this, isFb ? ACCENT : PANEL, 18));
+            tabFbButton.setTextColor(isFb ? Color.WHITE : DIM);
             tabYtButton.setBackground(pressable(this, isYt ? 0xFFD93025 : PANEL, 18));
             tabYtButton.setTextColor(isYt ? Color.WHITE : DIM);
+        }
+        if (tabWebButton != null) {
+            tabWebButton.setBackground(pressable(this, isWeb ? 0xFF2E9E5B : PANEL, 18));
+            tabWebButton.setTextColor(isWeb ? Color.WHITE : DIM);
         }
         if (ytBgRow != null) {
             ytBgRow.setVisibility(isYt ? View.VISIBLE : View.GONE);
         }
+        // Tab Web chiếm cả màn hình bên dưới hàng tab, nên ẩn tiêu đề, ô dán link và thư viện
+        int libraryVisibility = isWeb ? View.GONE : View.VISIBLE;
+        if (homeTitleRow != null) homeTitleRow.setVisibility(libraryVisibility);
+        if (homeInputRow != null) homeInputRow.setVisibility(libraryVisibility);
+        if (libraryHeader != null) libraryHeader.setVisibility(libraryVisibility);
+        if (libraryScroll != null) libraryScroll.setVisibility(libraryVisibility);
         if (linkInput != null) {
             linkInput.setHint(isYt ? "Dán link YouTube (watch, shorts, youtu.be)" : "Dán link Facebook (watch, reel, video)");
         }
+        if (webTab != null) webTab.onTabVisible(isWeb);
     }
 
     private LinearLayout buildPlayer() {

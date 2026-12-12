@@ -1,0 +1,1043 @@
+package app.mocvideo;
+
+import static app.mocvideo.Ui.*;
+
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
+import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.webkit.CookieManager;
+import android.webkit.DownloadListener;
+import android.webkit.GeolocationPermissions;
+import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.ByteArrayInputStream;
+import java.net.URLEncoder;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Tab Web: duyệt web có chặn quảng cáo, khóa bằng vân tay/khuôn mặt hoặc mật khẩu.
+ *
+ * Khóa chỉ che tab này và chặn người mượn máy; nó không mã hóa dữ liệu duyệt web.
+ */
+final class WebTab extends LinearLayout {
+    private static final String PREF_FILE = "mocvideo_web";
+    private static final String K_DESKTOP = "desktop", K_ENGINE = "engine", K_ALLOW = "ad_allow", K_ASKED = "lock_asked";
+    private static final String START_PAGE = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            + "<style>body{background:#0f1116;color:#8f97a8;font:16px sans-serif;display:flex;align-items:center;"
+            + "justify-content:center;height:100vh;margin:0;text-align:center;line-height:1.6}</style></head>"
+            + "<body><div>Nhập địa chỉ hoặc từ khóa<br>ở thanh phía trên</div></body></html>";
+
+    private final Activity activity;
+    private final SharedPreferences prefs;
+    private final TabLock lock;
+    private final AdBlocker adBlocker = new AdBlocker();
+    private final Handler handler = new Handler(Looper.getMainLooper());
+
+    private FrameLayout body;
+    private WebView web;
+    private String defaultUa;
+    private EditText address;
+    private TextView backButton, forwardButton, statusLine;
+    private ProgressBar progress;
+
+    private LinearLayout topBar, lockOverlay;
+    private final List<AlertDialog> dialogs = new ArrayList<AlertDialog>();
+    private BiometricGate verifyGate;
+    private EditText lockPassword;
+    private TextView lockMessage, lockBioButton, lockOpenButton;
+
+    private boolean locked;
+    private boolean shown;
+    private BiometricGate gate;
+    private volatile String pageHost = "";
+    private volatile Set<String> adAllow = new HashSet<String>();
+    private final AtomicInteger blocked = new AtomicInteger();
+
+    private View customView;
+    private WebChromeClient.CustomViewCallback customCallback;
+    private int savedOrientation, savedUi;
+
+    WebTab(Activity activity) {
+        super(activity);
+        this.activity = activity;
+        this.prefs = activity.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE);
+        this.lock = new TabLock(prefs);
+        adAllow = new HashSet<String>(prefs.getStringSet(K_ALLOW, new HashSet<String>()));
+        setOrientation(VERTICAL);
+        setVisibility(View.GONE);
+        buildUi();
+        locked = lock.isEnabled();
+        if (locked) showLockOverlay();
+        loadStartPage();
+        new Thread() {
+            @Override
+            public void run() {
+                adBlocker.load(WebTab.this.activity.getApplicationContext());
+            }
+        }.start();
+    }
+
+    // ---------------------------------------------------------------- giao diện
+
+    private void buildUi() {
+        LinearLayout bar = row(activity);
+        bar.setPadding(0, dp(activity, 8), 0, dp(activity, 6));
+
+        backButton = iconButton("‹", new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (web.canGoBack()) web.goBack();
+            }
+        });
+        forwardButton = iconButton("›", new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (web.canGoForward()) web.goForward();
+            }
+        });
+        bar.addView(backButton, size(activity, 34, 40, 0));
+        bar.addView(forwardButton, size(activity, 34, 40, 4));
+
+        address = new EditText(activity);
+        address.setHint("Địa chỉ hoặc từ khóa");
+        address.setSingleLine(true);
+        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        address.setTextSize(14);
+        address.setTextColor(TEXT);
+        address.setHintTextColor(DIM);
+        address.setBackground(round(activity, PANEL, 20));
+        address.setPadding(dp(activity, 14), 0, dp(activity, 14), 0);
+        address.setImeOptions(EditorInfo.IME_ACTION_GO);
+        address.setSelectAllOnFocus(true);
+        address.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+                go(address.getText().toString());
+                return true;
+            }
+        });
+        LinearLayout.LayoutParams addressParams = new LinearLayout.LayoutParams(0, dp(activity, 40), 1);
+        addressParams.leftMargin = dp(activity, 6);
+        bar.addView(address, addressParams);
+
+        bar.addView(iconButton("↻", new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (progress.getVisibility() == View.VISIBLE) web.stopLoading();
+                else web.reload();
+            }
+        }), size(activity, 34, 40, 6));
+        bar.addView(iconButton("⋮", new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showMenu();
+            }
+        }), size(activity, 34, 40, 2));
+        addView(bar);
+        topBar = bar;
+
+        statusLine = label(activity, "", 12, 0xff5ec27a);
+        statusLine.setPadding(dp(activity, 4), 0, 0, dp(activity, 4));
+        statusLine.setVisibility(View.GONE);
+        addView(statusLine);
+
+        progress = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setMax(100);
+        progress.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        progress.setVisibility(View.GONE);
+        addView(progress, new LinearLayout.LayoutParams(-1, dp(activity, 3)));
+
+        body = new FrameLayout(activity);
+        addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
+        web = createWebView();
+        body.addView(web, new FrameLayout.LayoutParams(-1, -1));
+        buildLockOverlay();
+        body.addView(lockOverlay, new FrameLayout.LayoutParams(-1, -1));
+        lockOverlay.setVisibility(View.GONE);
+        updateNav();
+    }
+
+    private TextView iconButton(String text, View.OnClickListener listener) {
+        TextView v = pill(activity, text, PANEL, listener);
+        v.setTextSize(20);
+        v.setMinWidth(dp(activity, 34));
+        v.setPadding(0, 0, 0, 0);
+        return v;
+    }
+
+    private void buildLockOverlay() {
+        lockOverlay = column(activity);
+        lockOverlay.setBackgroundColor(BG);
+        lockOverlay.setGravity(Gravity.CENTER);
+        lockOverlay.setPadding(dp(activity, 28), 0, dp(activity, 28), dp(activity, 60));
+        lockOverlay.setClickable(true); // nuốt thao tác chạm, không để lọt xuống trang web phía dưới
+
+        TextView icon = label(activity, "🔒", 44, TEXT);
+        icon.setGravity(Gravity.CENTER);
+        lockOverlay.addView(icon);
+        TextView title = label(activity, "Tab Web đang khóa", 18, TEXT);
+        title.setGravity(Gravity.CENTER);
+        title.setPadding(0, dp(activity, 8), 0, dp(activity, 4));
+        lockOverlay.addView(title);
+
+        lockMessage = label(activity, "", 13, DIM);
+        lockMessage.setGravity(Gravity.CENTER);
+        lockOverlay.addView(lockMessage);
+
+        lockBioButton = pill(activity, "Dùng vân tay / khuôn mặt", ACCENT, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startBiometric();
+            }
+        });
+        LinearLayout.LayoutParams bio = new LinearLayout.LayoutParams(-1, dp(activity, 44));
+        bio.topMargin = dp(activity, 18);
+        lockOverlay.addView(lockBioButton, bio);
+
+        lockPassword = passwordField("Mật khẩu");
+        lockPassword.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        lockPassword.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+                submitPassword();
+                return true;
+            }
+        });
+        LinearLayout.LayoutParams pw = new LinearLayout.LayoutParams(-1, dp(activity, 44));
+        pw.topMargin = dp(activity, 12);
+        lockOverlay.addView(lockPassword, pw);
+
+        lockOpenButton = pill(activity, "Mở khóa", PANEL_HI, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                submitPassword();
+            }
+        });
+        LinearLayout.LayoutParams open = new LinearLayout.LayoutParams(-1, dp(activity, 44));
+        open.topMargin = dp(activity, 10);
+        lockOverlay.addView(lockOpenButton, open);
+    }
+
+    private EditText passwordField(String hint) {
+        EditText e = new EditText(activity);
+        e.setHint(hint);
+        e.setSingleLine(true);
+        e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        e.setTextSize(15);
+        e.setTextColor(TEXT);
+        e.setHintTextColor(DIM);
+        e.setBackground(round(activity, PANEL, 20));
+        e.setPadding(dp(activity, 16), 0, dp(activity, 16), 0);
+        return e;
+    }
+
+    // ---------------------------------------------------------------- vòng đời (gọi từ MainActivity)
+
+    /** Tab Web được hiện hoặc ẩn đi. */
+    void onTabVisible(boolean visible) {
+        if (visible == shown) return;
+        shown = visible;
+        updateSecure();
+        if (visible) {
+            setVisibility(View.VISIBLE);
+            if (locked) promptUnlock();
+            else web.onResume();
+            if (!lock.isEnabled() && !prefs.getBoolean(K_ASKED, false)) {
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (shown && !activity.isFinishing() && !lock.isEnabled()) showSetPassword(true);
+                    }
+                });
+            }
+        } else {
+            setVisibility(View.GONE);
+            cancelBiometric();
+            hideKeyboard();
+            hideCustomView();
+            if (!locked) {
+                pauseMedia();
+                web.onPause();
+            }
+        }
+    }
+
+    /** App quay lại màn hình: nếu tab đang khóa và đang hiện thì mời mở khóa. */
+    void onAppResume() {
+        if (!shown) return;
+        if (locked) promptUnlock();
+        else web.onResume();
+    }
+
+    /** Khóa ngay (khi rời app, hoặc người dùng bấm Khóa ngay). Không làm gì nếu chưa đặt mật khẩu. */
+    void lockNow() {
+        if (!lock.isEnabled()) return;
+        hideCustomView();
+        cancelBiometric();
+        if (verifyGate != null) verifyGate.cancel();
+        dismissDialogs(); // đóng cả hộp thoại đổi mật khẩu/menu đang mở, nếu không quay lại vẫn dùng được mà chưa mở khóa
+        pauseMedia();
+        web.onPause();
+        locked = true;
+        showLockOverlay();
+    }
+
+    /** Nút Back: true nếu tab đã xử lý (đóng video toàn màn hình hoặc lùi một trang). */
+    boolean handleBack() {
+        if (customView != null) {
+            hideCustomView();
+            return true;
+        }
+        if (locked) return false;
+        if (web.canGoBack()) {
+            web.goBack();
+            return true;
+        }
+        return false;
+    }
+
+    void destroy() {
+        handler.removeCallbacksAndMessages(null);
+        cancelBiometric();
+        hideCustomView();
+        body.removeView(web);
+        web.destroy();
+    }
+
+    // ---------------------------------------------------------------- WebView
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private WebView createWebView() {
+        WebView v = new WebView(activity);
+        WebSettings s = v.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setSupportMultipleWindows(false);              // target=_blank mở ngay trong tab này
+        s.setJavaScriptCanOpenWindowsAutomatically(false); // chặn cửa sổ bật lên không do người dùng bấm
+        s.setMediaPlaybackRequiresUserGesture(true);
+        s.setSaveFormData(false);
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
+        s.setGeolocationEnabled(false);
+        s.setSupportZoom(true);
+        s.setBuiltInZoomControls(true);
+        s.setDisplayZoomControls(false);
+        s.setUseWideViewPort(true);
+        s.setLoadWithOverviewMode(true);
+        if (defaultUa == null) defaultUa = s.getUserAgentString();
+        s.setUserAgentString(prefs.getBoolean(K_DESKTOP, false) ? desktopUserAgent() : defaultUa);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(v, false);
+        v.setBackgroundColor(BG);
+        v.setDownloadListener(new DownloadListener() {
+            @Override
+            public void onDownloadStart(String url, String userAgent, String contentDisposition, String mimeType, long length) {
+                toast("Tab Web chưa hỗ trợ tải file");
+            }
+        });
+        v.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if (request.isForMainFrame() || adsOffHere()) return null;
+                String host = request.getUrl().getHost();
+                // Người dùng chủ động mở một tên miền có trong danh sách thì không chặn chính nó
+                if (host != null && !host.equalsIgnoreCase(pageHost) && adBlocker.isBlockedHost(host)) {
+                    blocked.incrementAndGet();
+                    return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
+                }
+                return null;
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                Uri u = request.getUrl();
+                String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
+                if (scheme.equals("http") || scheme.equals("https")) {
+                    String host = u.getHost();
+                    // Trang tự chuyển hướng sang tên miền quảng cáo (không do người dùng bấm) thì chặn
+                    if (!request.hasGesture() && host != null && !adsOffHere() && adBlocker.isBlockedHost(host)) {
+                        blocked.incrementAndGet();
+                        return true;
+                    }
+                    return false;
+                }
+                // intent://, market://, link mở app khác...: chặn hết. Chỉ cho gọi điện/gửi thư khi người dùng bấm.
+                if (request.hasGesture() && (scheme.equals("tel") || scheme.equals("mailto"))) {
+                    try {
+                        activity.startActivity(new Intent(Intent.ACTION_VIEW, u));
+                    } catch (Exception ignored) {
+                    }
+                }
+                return true;
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                pageHost = hostOf(url);
+                blocked.set(0);
+                showAddress(url);
+                progress.setProgress(5);
+                progress.setVisibility(locked ? View.GONE : View.VISIBLE);
+                updateNav();
+                updateStatus();
+                injectCosmetic(view);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                progress.setVisibility(View.GONE);
+                showAddress(url);
+                updateNav();
+                updateStatus();
+                injectCosmetic(view);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request.isForMainFrame() && String.valueOf(error.getDescription()).contains("CLEARTEXT")) {
+                    toast("Trang này chỉ có http (không mã hóa) nên tab Web không mở. Thử gõ lại với https.");
+                }
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                rebuildWebView();
+                toast("Trang bị lỗi bộ nhớ, đã tải lại tab Web");
+                return true;
+            }
+        });
+        v.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                progress.setProgress(Math.max(5, newProgress));
+                if (newProgress >= 15) injectCosmetic(view);
+                updateStatus();
+            }
+
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, android.os.Message resultMsg) {
+                return false; // không mở cửa sổ mới
+            }
+
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                request.deny(); // không cho trang dùng camera, micro
+            }
+
+            @Override
+            public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
+                callback.invoke(origin, false, false);
+            }
+
+            @Override
+            public void onShowCustomView(View view, CustomViewCallback callback) {
+                showCustomView(view, callback);
+            }
+
+            @Override
+            public void onHideCustomView() {
+                hideCustomView();
+            }
+        });
+        return v;
+    }
+
+    /** WebView bị hệ thống thu hồi tiến trình hiển thị: dựng lại để app không bị tắt theo. */
+    private void rebuildWebView() {
+        int index = body.indexOfChild(web);
+        body.removeView(web);
+        web.destroy();
+        web = createWebView();
+        body.addView(web, Math.max(0, index), new FrameLayout.LayoutParams(-1, -1));
+        if (locked) web.setVisibility(View.INVISIBLE);
+        loadStartPage();
+    }
+
+    private void loadStartPage() {
+        web.loadDataWithBaseURL(null, START_PAGE, "text/html", "UTF-8", null);
+    }
+
+    private void injectCosmetic(WebView view) {
+        if (!adsOffHere()) view.evaluateJavascript(AdBlocker.COSMETIC_JS, null);
+    }
+
+    private void pauseMedia() {
+        web.evaluateJavascript("document.querySelectorAll('video,audio').forEach(function(m){try{m.pause()}catch(e){}})", null);
+    }
+
+    private void go(String input) {
+        String t = input.trim();
+        if (t.isEmpty()) return;
+        String lower = t.toLowerCase(Locale.ROOT);
+        String url;
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            url = t;
+        } else if (t.indexOf(' ') < 0 && !t.contains("://") && t.indexOf('.') > 0 && !t.endsWith(".")
+                && !lower.startsWith("javascript:")) {
+            url = "https://" + t;
+        } else {
+            url = searchUrl(t);
+        }
+        web.loadUrl(url);
+        web.requestFocus();
+        hideKeyboard();
+    }
+
+    private String searchUrl(String query) {
+        String q;
+        try {
+            q = URLEncoder.encode(query, "UTF-8");
+        } catch (Exception e) {
+            q = query;
+        }
+        return "google".equals(prefs.getString(K_ENGINE, "ddg"))
+                ? "https://www.google.com/search?q=" + q
+                : "https://duckduckgo.com/?q=" + q;
+    }
+
+    private void showAddress(String url) {
+        if (url == null || url.startsWith("about:") || url.startsWith("data:")) url = "";
+        if (!address.hasFocus()) address.setText(url);
+    }
+
+    private void updateNav() {
+        backButton.setAlpha(web.canGoBack() ? 1f : 0.35f);
+        forwardButton.setAlpha(web.canGoForward() ? 1f : 0.35f);
+    }
+
+    private void updateStatus() {
+        String text = null;
+        if (!locked && !pageHost.isEmpty()) {
+            if (adsOffHere()) text = "Chặn quảng cáo đang TẮT cho trang này";
+            else if (blocked.get() > 0) text = "Đã chặn " + blocked.get() + " yêu cầu quảng cáo/theo dõi";
+        }
+        statusLine.setVisibility(text == null ? View.GONE : View.VISIBLE);
+        if (text != null) statusLine.setText(text);
+    }
+
+    private static String hostOf(String url) {
+        try {
+            String h = Uri.parse(url).getHost();
+            return h == null ? "" : h.toLowerCase(Locale.ROOT);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** Trang hiện tại đã được tắt chặn quảng cáo chưa (so theo tên miền và tên miền mẹ). */
+    private boolean adsOffHere() {
+        String host = pageHost;
+        Set<String> allow = adAllow;
+        if (host.isEmpty() || allow.isEmpty()) return false;
+        while (true) {
+            if (allow.contains(host)) return true;
+            int dot = host.indexOf('.');
+            if (dot < 0 || host.indexOf('.', dot + 1) < 0) return false;
+            host = host.substring(dot + 1);
+        }
+    }
+
+    private String desktopUserAgent() {
+        String ua = defaultUa == null ? "" : defaultUa;
+        ua = ua.replaceAll("\\(Linux; Android [^)]*\\)", "(X11; Linux x86_64)")
+                .replace(" Version/4.0", "").replace(" Mobile", "");
+        return ua;
+    }
+
+    // ---------------------------------------------------------------- video toàn màn hình của trang web
+
+    private void showCustomView(View view, WebChromeClient.CustomViewCallback callback) {
+        if (customView != null) {
+            callback.onCustomViewHidden();
+            return;
+        }
+        customView = view;
+        customCallback = callback;
+        view.setBackgroundColor(0xff000000);
+        android.widget.FrameLayout decor = (android.widget.FrameLayout) activity.getWindow().getDecorView();
+        decor.addView(view, new FrameLayout.LayoutParams(-1, -1));
+        savedUi = decor.getSystemUiVisibility();
+        decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        savedOrientation = activity.getRequestedOrientation();
+        activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+    }
+
+    private void hideCustomView() {
+        if (customView == null) return;
+        android.widget.FrameLayout decor = (android.widget.FrameLayout) activity.getWindow().getDecorView();
+        decor.removeView(customView);
+        decor.setSystemUiVisibility(savedUi);
+        activity.setRequestedOrientation(savedOrientation);
+        customView = null;
+        if (customCallback != null) customCallback.onCustomViewHidden();
+        customCallback = null;
+    }
+
+    // ---------------------------------------------------------------- khóa tab
+
+    private void updateSecure() {
+        Window w = activity.getWindow();
+        // Khi tab đang hiện và có khóa: chặn chụp màn hình và ảnh xem trước trong màn hình đa nhiệm
+        if (shown && lock.isEnabled()) w.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        else w.clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+    }
+
+    private void showLockOverlay() {
+        web.setVisibility(View.INVISIBLE);
+        // Ẩn cả thanh địa chỉ và dòng trạng thái, nếu không URL của trang vẫn lộ ra khi đang khóa
+        address.clearFocus();
+        address.setText("");
+        topBar.setVisibility(View.GONE);
+        statusLine.setVisibility(View.GONE);
+        progress.setVisibility(View.GONE);
+        lockPassword.setText("");
+        lockMessage.setTextColor(DIM);
+        lockMessage.setText("Mở bằng sinh trắc học hoặc nhập mật khẩu");
+        lockBioButton.setVisibility(BiometricGate.isAvailable(activity) ? View.VISIBLE : View.GONE);
+        lockOverlay.setVisibility(View.VISIBLE);
+        hideKeyboard();
+        updateLockWait();
+    }
+
+    private void unlock() {
+        locked = false;
+        lockOverlay.setVisibility(View.GONE);
+        lockPassword.setText("");
+        handler.removeCallbacks(waitTick);
+        topBar.setVisibility(View.VISIBLE);
+        web.setVisibility(View.VISIBLE);
+        web.onResume();
+        showAddress(web.getUrl());
+        updateNav();
+        updateStatus();
+        hideKeyboard();
+    }
+
+    /** Hiện hộp thoại và nhớ lại để lockNow() đóng được. */
+    private void showDialog(final AlertDialog dialog) {
+        dialogs.add(dialog);
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface d) {
+                dialogs.remove(dialog);
+            }
+        });
+        dialog.show();
+    }
+
+    private void dismissDialogs() {
+        for (AlertDialog d : new ArrayList<AlertDialog>(dialogs)) d.dismiss();
+        dialogs.clear();
+    }
+
+    /** Vừa hiện tab đang khóa: thử sinh trắc trước, không dùng được thì để người dùng nhập mật khẩu. */
+    private void promptUnlock() {
+        if (!locked) return;
+        if (BiometricGate.isAvailable(activity)) {
+            lockBioButton.setVisibility(View.VISIBLE);
+            handler.removeCallbacks(startBio);
+            handler.postDelayed(startBio, 250);
+        } else {
+            lockBioButton.setVisibility(View.GONE);
+            focusPassword();
+        }
+    }
+
+    private final Runnable startBio = new Runnable() {
+        @Override
+        public void run() {
+            if (locked && shown) startBiometric();
+        }
+    };
+
+    private void startBiometric() {
+        if (!locked || (gate != null && gate.isShowing())) return;
+        gate = new BiometricGate();
+        gate.authenticate(activity, "Mở khóa tab Web", "Dùng vân tay hoặc khuôn mặt", new BiometricGate.Callback() {
+            @Override
+            public void onSuccess() {
+                lock.resetFailures();
+                unlock();
+            }
+
+            @Override
+            public void onUsePassword() {
+                focusPassword();
+            }
+
+            @Override
+            public void onCancelled() {
+                // Lớp khóa vẫn hiện; bấm nút "Dùng vân tay / khuôn mặt" để thử lại
+            }
+        });
+    }
+
+    private void cancelBiometric() {
+        handler.removeCallbacks(startBio);
+        if (gate != null) gate.cancel();
+    }
+
+    private void focusPassword() {
+        if (!locked) return;
+        lockPassword.requestFocus();
+        InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.showSoftInput(lockPassword, InputMethodManager.SHOW_IMPLICIT);
+    }
+
+    private void submitPassword() {
+        if (lock.waitMs() > 0) {
+            updateLockWait();
+            return;
+        }
+        String pw = lockPassword.getText().toString();
+        if (lock.verify(pw)) {
+            unlock();
+            return;
+        }
+        lockPassword.setText("");
+        lockMessage.setTextColor(ERROR);
+        lockMessage.setText("Sai mật khẩu");
+        updateLockWait();
+    }
+
+    private final Runnable waitTick = new Runnable() {
+        @Override
+        public void run() {
+            updateLockWait();
+        }
+    };
+
+    /** Gõ sai nhiều lần thì khóa ô nhập một lúc và đếm ngược. */
+    private void updateLockWait() {
+        handler.removeCallbacks(waitTick);
+        long wait = lock.waitMs();
+        boolean blockedNow = wait > 0;
+        lockPassword.setEnabled(!blockedNow);
+        lockOpenButton.setEnabled(!blockedNow);
+        if (blockedNow) {
+            lockMessage.setTextColor(ERROR);
+            lockMessage.setText("Nhập sai nhiều lần. Thử lại sau " + ((wait + 999) / 1000) + " giây");
+            handler.postDelayed(waitTick, 1000);
+        } else if (lockMessage.getCurrentTextColor() == ERROR && lockMessage.getText().toString().startsWith("Nhập sai nhiều lần")) {
+            lockMessage.setTextColor(DIM);
+            lockMessage.setText("Mở bằng sinh trắc học hoặc nhập mật khẩu");
+        }
+    }
+
+    /** Xác minh chủ máy (sinh trắc trước, rồi mật khẩu) trước khi đổi hoặc tắt khóa. */
+    private void verifyOwner(final Runnable onOk) {
+        if (BiometricGate.isAvailable(activity)) {
+            if (verifyGate != null) verifyGate.cancel();
+            verifyGate = new BiometricGate();
+            verifyGate.authenticate(activity, "Xác minh", "Xác nhận bạn là chủ máy", new BiometricGate.Callback() {
+                @Override
+                public void onSuccess() {
+                    onOk.run();
+                }
+
+                @Override
+                public void onUsePassword() {
+                    askPassword(onOk);
+                }
+
+                @Override
+                public void onCancelled() {
+                }
+            });
+        } else {
+            askPassword(onOk);
+        }
+    }
+
+    private void askPassword(final Runnable onOk) {
+        final EditText field = passwordField("Mật khẩu hiện tại");
+        LinearLayout box = column(activity);
+        box.setPadding(dp(activity, 20), dp(activity, 8), dp(activity, 20), 0);
+        box.addView(field, new LinearLayout.LayoutParams(-1, dp(activity, 44)));
+        showDialog(new AlertDialog.Builder(activity)
+                .setTitle("Nhập mật khẩu")
+                .setView(box)
+                .setPositiveButton("Xác nhận", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        if (lock.waitMs() > 0) {
+                            toast("Nhập sai nhiều lần, thử lại sau " + ((lock.waitMs() + 999) / 1000) + " giây");
+                        } else if (lock.verify(field.getText().toString())) {
+                            onOk.run();
+                        } else {
+                            toast("Sai mật khẩu");
+                        }
+                    }
+                })
+                .setNegativeButton("Hủy", null)
+                .create());
+    }
+
+    /** Đặt mật khẩu mới (lần đầu bật khóa, hoặc đổi mật khẩu). */
+    private void showSetPassword(final boolean firstRun) {
+        final EditText p1 = passwordField("Mật khẩu mới (ít nhất " + TabLock.MIN_LENGTH + " ký tự)");
+        final EditText p2 = passwordField("Nhập lại mật khẩu");
+        LinearLayout box = column(activity);
+        box.setPadding(dp(activity, 20), dp(activity, 8), dp(activity, 20), 0);
+        box.addView(p1, new LinearLayout.LayoutParams(-1, dp(activity, 44)));
+        LinearLayout.LayoutParams second = new LinearLayout.LayoutParams(-1, dp(activity, 44));
+        second.topMargin = dp(activity, 10);
+        box.addView(p2, second);
+
+        AlertDialog.Builder b = new AlertDialog.Builder(activity)
+                .setTitle(firstRun ? "Khóa tab Web" : "Đổi mật khẩu")
+                .setView(box)
+                .setPositiveButton("Lưu", null)
+                .setNegativeButton(firstRun ? "Để sau" : "Hủy", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        if (firstRun) prefs.edit().putBoolean(K_ASKED, true).apply();
+                    }
+                });
+        if (firstRun) {
+            b.setMessage("Đặt mật khẩu để khóa tab này. Mỗi lần rời app tab sẽ khóa lại, "
+                    + "mở bằng vân tay/khuôn mặt hoặc mật khẩu.");
+            b.setOnCancelListener(new DialogInterface.OnCancelListener() {
+                @Override
+                public void onCancel(DialogInterface dialog) {
+                    prefs.edit().putBoolean(K_ASKED, true).apply();
+                }
+            });
+        }
+        final AlertDialog dialog = b.create();
+        dialog.setOnShowListener(new DialogInterface.OnShowListener() {
+            @Override
+            public void onShow(DialogInterface d) {
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(new OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        String a = p1.getText().toString();
+                        if (a.length() < TabLock.MIN_LENGTH) {
+                            toast("Mật khẩu cần ít nhất " + TabLock.MIN_LENGTH + " ký tự");
+                        } else if (!a.equals(p2.getText().toString())) {
+                            toast("Hai lần nhập chưa giống nhau");
+                        } else {
+                            lock.setPassword(a);
+                            prefs.edit().putBoolean(K_ASKED, true).apply();
+                            updateSecure();
+                            dialog.dismiss();
+                            toast(firstRun ? "Đã bật khóa tab Web" : "Đã đổi mật khẩu");
+                        }
+                    }
+                });
+            }
+        });
+        showDialog(dialog);
+    }
+
+    // ---------------------------------------------------------------- menu
+
+    private void showMenu() {
+        final List<String> labels = new ArrayList<String>();
+        final List<Runnable> actions = new ArrayList<Runnable>();
+
+        if (web.canGoForward()) {
+            labels.add("Tiến");
+            actions.add(new Runnable() {
+                @Override
+                public void run() {
+                    web.goForward();
+                }
+            });
+        }
+        if (!pageHost.isEmpty()) {
+            final boolean off = adsOffHere();
+            labels.add(off ? "Bật lại chặn quảng cáo cho " + pageHost : "Tắt chặn quảng cáo cho trang này");
+            actions.add(new Runnable() {
+                @Override
+                public void run() {
+                    toggleAdsForPage(off);
+                }
+            });
+        }
+        final boolean desktop = prefs.getBoolean(K_DESKTOP, false);
+        labels.add("Chế độ máy tính: " + (desktop ? "BẬT" : "TẮT") + " (bấm để " + (desktop ? "tắt" : "bật") + ")");
+        actions.add(new Runnable() {
+            @Override
+            public void run() {
+                prefs.edit().putBoolean(K_DESKTOP, !desktop).apply();
+                web.getSettings().setUserAgentString(!desktop ? desktopUserAgent() : defaultUa);
+                web.reload();
+            }
+        });
+        final boolean google = "google".equals(prefs.getString(K_ENGINE, "ddg"));
+        labels.add("Tìm kiếm bằng: " + (google ? "Google" : "DuckDuckGo") + " (bấm để đổi)");
+        actions.add(new Runnable() {
+            @Override
+            public void run() {
+                prefs.edit().putString(K_ENGINE, google ? "ddg" : "google").apply();
+                toast("Đã đổi sang " + (google ? "DuckDuckGo" : "Google"));
+            }
+        });
+        labels.add("Cập nhật danh sách chặn quảng cáo (" + adBlocker.size() + " tên miền)");
+        actions.add(new Runnable() {
+            @Override
+            public void run() {
+                updateAdList();
+            }
+        });
+        labels.add("Xóa lịch sử và bộ nhớ đệm");
+        actions.add(new Runnable() {
+            @Override
+            public void run() {
+                web.clearCache(true);
+                web.clearHistory();
+                updateNav();
+                toast("Đã xóa lịch sử và bộ nhớ đệm của tab Web");
+            }
+        });
+        if (lock.isEnabled()) {
+            labels.add("Khóa ngay");
+            actions.add(new Runnable() {
+                @Override
+                public void run() {
+                    lockNow();
+                }
+            });
+            labels.add("Đổi mật khẩu");
+            actions.add(new Runnable() {
+                @Override
+                public void run() {
+                    verifyOwner(new Runnable() {
+                        @Override
+                        public void run() {
+                            showSetPassword(false);
+                        }
+                    });
+                }
+            });
+            labels.add("Tắt khóa tab Web");
+            actions.add(new Runnable() {
+                @Override
+                public void run() {
+                    verifyOwner(new Runnable() {
+                        @Override
+                        public void run() {
+                            lock.clear();
+                            updateSecure();
+                            toast("Đã tắt khóa tab Web");
+                        }
+                    });
+                }
+            });
+        } else {
+            labels.add("Bật khóa tab Web (đặt mật khẩu)");
+            actions.add(new Runnable() {
+                @Override
+                public void run() {
+                    showSetPassword(true);
+                }
+            });
+        }
+
+        showDialog(new AlertDialog.Builder(activity)
+                .setItems(labels.toArray(new String[0]), new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        actions.get(which).run();
+                    }
+                })
+                .setNegativeButton("Đóng", null)
+                .create());
+    }
+
+    private void toggleAdsForPage(boolean currentlyOff) {
+        String host = pageHost;
+        if (host.startsWith("www.")) host = host.substring(4);
+        Set<String> next = new HashSet<String>(adAllow);
+        if (currentlyOff) {
+            // Gỡ cả tên miền mẹ đã được cho phép, nếu không trang vẫn còn bị coi là đang tắt
+            String h = pageHost;
+            while (true) {
+                next.remove(h);
+                int dot = h.indexOf('.');
+                if (dot < 0 || h.indexOf('.', dot + 1) < 0) break;
+                h = h.substring(dot + 1);
+            }
+        } else {
+            next.add(host);
+        }
+        adAllow = next;
+        prefs.edit().putStringSet(K_ALLOW, new HashSet<String>(next)).apply();
+        web.reload();
+    }
+
+    private void updateAdList() {
+        toast("Đang tải danh sách mới...");
+        new Thread() {
+            @Override
+            public void run() {
+                String error = null;
+                int count = 0;
+                try {
+                    count = adBlocker.update(activity.getApplicationContext());
+                } catch (Exception e) {
+                    error = String.valueOf(e.getMessage());
+                }
+                final String problem = error;
+                final int n = count;
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (activity.isFinishing()) return;
+                        toast(problem != null ? "Không cập nhật được: " + problem : "Đã cập nhật: " + n + " tên miền");
+                    }
+                });
+            }
+        }.start();
+    }
+
+    // ---------------------------------------------------------------- tiện ích
+
+    private void toast(String text) {
+        Toast.makeText(activity, text, Toast.LENGTH_SHORT).show();
+    }
+
+    private void hideKeyboard() {
+        InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null && getWindowToken() != null) imm.hideSoftInputFromWindow(getWindowToken(), 0);
+    }
+}
