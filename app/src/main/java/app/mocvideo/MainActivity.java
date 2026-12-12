@@ -78,15 +78,21 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PrintWriter;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -97,6 +103,7 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "mocvideo_prefs";
     private static final String KEY_PLAYBACK_SPEED = "playback_speed";
     private static final String KEY_YT_BG_PLAY = "yt_background_play";
+    private static final int REQ_BACKUP_EXPORT = 21, REQ_BACKUP_IMPORT = 22;
 
     private final Handler handler = new Handler();
     private final Map<String, FbExtractor.Video> resolved = new HashMap<String, FbExtractor.Video>();
@@ -133,6 +140,8 @@ public class MainActivity extends Activity {
     private boolean inBackgroundMode = false;
     private String ytSelectedQuality = "auto";
     private long bgSince;
+    /** Bao lâu sau khi rời app hoặc chuyển bài lúc chạy nền thì còn nhắc trang YouTube phát lại. */
+    private long bgGraceMs = 4000;
     /** Video YouTube vừa mở, đang chờ lấy tiêu đề. */
     private final Set<String> pendingYtInfo = new HashSet<String>();
 
@@ -143,6 +152,13 @@ public class MainActivity extends Activity {
     private long sleepDeadline; // SystemClock.elapsedRealtime() lúc dừng, khi sleepMode = SLEEP_MINUTES
     private boolean sleepShownOn, resumed;
     private TextView sleepButton;
+    private static final long SLEEP_FADE_MS = 30000; // âm lượng nhỏ dần trong 30 giây cuối
+    private boolean sleepFading;
+
+    // Video tiếp theo / trước đó (nút trong thông báo, tai nghe)
+    private List<FbExtractor.RelatedItem> relatedItems = new ArrayList<FbExtractor.RelatedItem>();
+    private final ArrayList<String> playHistory = new ArrayList<String>();
+    private boolean skippingBack;
 
     // Cử chỉ & Tai nghe Bluetooth
     private AudioManager audioManager;
@@ -201,10 +217,14 @@ public class MainActivity extends Activity {
         handleShare(intent);
     }
 
+    /** Nhận link từ nút Chia sẻ (ACTION_SEND) hoặc khi bấm link YouTube/Facebook rồi chọn mở bằng Mốc Video (ACTION_VIEW). */
     private void handleShare(Intent intent) {
-        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return;
+        if (intent == null) return;
         if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
-        String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+        String action = intent.getAction();
+        String text = null;
+        if (Intent.ACTION_SEND.equals(action)) text = intent.getStringExtra(Intent.EXTRA_TEXT);
+        else if (Intent.ACTION_VIEW.equals(action)) text = intent.getDataString();
         if (text != null) openLink(text);
     }
 
@@ -250,6 +270,7 @@ public class MainActivity extends Activity {
         if (keepBackground) {
             inBackgroundMode = true;
             bgSince = SystemClock.elapsedRealtime();
+            bgGraceMs = 4000;
             if (usingYtWeb && ytWebPlayer != null) {
                 ytWebPlayer.onResume();
                 ytWebPlayer.resumeTimers();
@@ -289,7 +310,7 @@ public class MainActivity extends Activity {
             if (!inBackgroundMode || !usingYtWeb || ytWebPlayer == null || !ytBgPlayEnabled || ytWebUserPaused) {
                 return;
             }
-            boolean justLeft = SystemClock.elapsedRealtime() - bgSince < 4000;
+            boolean justLeft = SystemClock.elapsedRealtime() - bgSince < bgGraceMs;
             String js = "(function(){"
                     + "var v=document.querySelector('video');"
                     + "if(!v)return '';"
@@ -312,6 +333,7 @@ public class MainActivity extends Activity {
                         ytWebPosMs = o.optInt("cur", ytWebPosMs);
                         int d = o.optInt("dur", 0);
                         if (d > 0) ytWebDurMs = d;
+                        if (!ready && d > 0) markYtReadyInBackground(); // vừa chuyển bài lúc chạy nền
                         if (sleepMode == SLEEP_END && o.optBoolean("paused", false) && d > 0 && ytWebPosMs >= d - 1500) {
                             fireSleep(true);
                             return;
@@ -337,6 +359,7 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(bgKeepAliveRunnable);
         handler.removeCallbacks(sleepTick);
         PlaybackService.setListener(null);
+        PlaybackService.setMediaSession(null);
         PlaybackService.stop(this);
         if (mediaSession != null) {
             mediaSession.setActive(false);
@@ -420,6 +443,26 @@ public class MainActivity extends Activity {
                         syncPlayState(nowPlaying, false);
                         String title = titleLabel != null ? titleLabel.getText().toString() : "YouTube";
                         PlaybackService.update(MainActivity.this, title, nowPlaying);
+                    }
+                });
+            }
+
+            @Override
+            public void onNextFromNotification() {
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        skipNext();
+                    }
+                });
+            }
+
+            @Override
+            public void onPreviousFromNotification() {
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        skipPrevious();
                     }
                 });
             }
@@ -546,6 +589,7 @@ public class MainActivity extends Activity {
 
     private void setupMediaSession() {
         mediaSession = new MediaSession(this, "MocVideoSession");
+        PlaybackService.setMediaSession(mediaSession);
         mediaSession.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
         mediaSession.setCallback(new MediaSession.Callback() {
             @Override
@@ -562,6 +606,12 @@ public class MainActivity extends Activity {
                     } else if (code == KeyEvent.KEYCODE_MEDIA_PAUSE) {
                         if (ready && isPlayingNow()) togglePlay();
                         return true;
+                    } else if (code == KeyEvent.KEYCODE_MEDIA_NEXT) {
+                        skipNext();
+                        return true;
+                    } else if (code == KeyEvent.KEYCODE_MEDIA_PREVIOUS) {
+                        skipPrevious();
+                        return true;
                     }
                 }
                 return super.onMediaButtonEvent(mediaButtonIntent);
@@ -576,6 +626,16 @@ public class MainActivity extends Activity {
             public void onPause() {
                 if (ready && isPlayingNow()) togglePlay();
             }
+
+            @Override
+            public void onSkipToNext() {
+                skipNext();
+            }
+
+            @Override
+            public void onSkipToPrevious() {
+                skipPrevious();
+            }
         });
     }
 
@@ -584,7 +644,8 @@ public class MainActivity extends Activity {
         int state = isPlaying ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
         long pos = ready ? position() : 0;
         PlaybackState pb = new PlaybackState.Builder()
-                .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE)
+                .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE
+                        | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS)
                 .setState(state, pos, playbackSpeed)
                 .build();
         mediaSession.setPlaybackState(pb);
@@ -615,6 +676,15 @@ public class MainActivity extends Activity {
         name.setTypeface(Typeface.DEFAULT_BOLD);
         titleRow.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
 
+        TextView backupButton = pill(this, "Sao lưu", PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                askBackup();
+            }
+        });
+        backupButton.setPadding(dp(12), 0, dp(12), 0);
+        titleRow.addView(backupButton, size(this, -2, 32, 0));
+
         String ver = Updater.currentVersionName(this);
         String verLabel = ver.startsWith("v") || ver.startsWith("V") ? ver : "v" + ver;
         updateButton = pill(this, "Cập nhật (" + verLabel + ")", PANEL, new View.OnClickListener() {
@@ -624,7 +694,7 @@ public class MainActivity extends Activity {
             }
         });
         updateButton.setPadding(dp(12), 0, dp(12), 0);
-        titleRow.addView(updateButton, size(this, -2, 32, 0));
+        titleRow.addView(updateButton, size(this, -2, 32, 8));
         screen.addView(titleRow);
 
         // Hàng 2: 2 Tab chuyển đổi Facebook / YouTube
@@ -1214,6 +1284,7 @@ public class MainActivity extends Activity {
 
     private void adoptYtVideo(String videoId) {
         savePosition(); // vị trí cuối của video trước
+        pushHistory(currentId);
         String url = "https://www.youtube.com/watch?v=" + videoId;
         pendingYtInfo.add(videoId);
         store.upsert(videoId, url, ytPlaceholderTitle(videoId), 0);
@@ -1238,18 +1309,24 @@ public class MainActivity extends Activity {
     }
 
     private void clearRelated() {
+        relatedItems = new ArrayList<FbExtractor.RelatedItem>();
         if (relatedBox != null) relatedBox.removeAllViews();
         if (relatedHeader != null) relatedHeader.setText("");
     }
 
     /** Mở trình phát ngay; tiêu đề và thời lượng lấy sau ở luồng nền. */
     private void openYouTubeNow(String link) {
+        openYouTubeNow(link, null);
+    }
+
+    private void openYouTubeNow(String link, String titleHint) {
         String videoId = YtExtractor.videoIdFromUrl(link);
         openSequence++;
         resetOpenButton();
         savePosition();
         pendingYtInfo.add(videoId);
-        store.upsert(videoId, link, ytPlaceholderTitle(videoId), 0);
+        store.upsert(videoId, link,
+                titleHint != null && !titleHint.trim().isEmpty() ? titleHint.trim() : ytPlaceholderTitle(videoId), 0);
         linkInput.setText("");
         openVideo(videoId);
         fetchYtInfo(link, videoId);
@@ -1670,6 +1747,205 @@ public class MainActivity extends Activity {
         return box;
     }
 
+    // ---------------------------------------------------------------- sao lưu & khôi phục
+
+    private void askBackup() {
+        new AlertDialog.Builder(this)
+                .setTitle("Sao lưu video và mốc")
+                .setItems(new String[]{"Xuất ra file sao lưu", "Nhập từ file sao lưu"}, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        try {
+                            if (which == 0) {
+                                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                                i.addCategory(Intent.CATEGORY_OPENABLE);
+                                i.setType("application/json");
+                                i.putExtra(Intent.EXTRA_TITLE, "mocvideo-saoluu-"
+                                        + new SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(new Date()) + ".json");
+                                startActivityForResult(i, REQ_BACKUP_EXPORT);
+                            } else {
+                                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                                i.addCategory(Intent.CATEGORY_OPENABLE);
+                                i.setType("*/*");
+                                startActivityForResult(i, REQ_BACKUP_IMPORT);
+                            }
+                        } catch (Exception e) {
+                            toast("Không mở được trình chọn file: " + message(e));
+                        }
+                    }
+                })
+                .setNegativeButton("Đóng", null)
+                .show();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        if (requestCode == REQ_BACKUP_EXPORT) exportBackup(data.getData());
+        else if (requestCode == REQ_BACKUP_IMPORT) importBackup(data.getData());
+    }
+
+    private void exportBackup(final Uri uri) {
+        new Thread() {
+            @Override
+            public void run() {
+                String error = null;
+                int count = 0;
+                try {
+                    count = store.list().size();
+                    byte[] bytes = store.exportJson().getBytes("UTF-8");
+                    OutputStream out = getContentResolver().openOutputStream(uri, "wt");
+                    try {
+                        out.write(bytes);
+                    } finally {
+                        out.close();
+                    }
+                } catch (Throwable e) {
+                    error = message(e);
+                }
+                final String problem = error;
+                final int n = count;
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing()) return;
+                        toast(problem != null ? "Không lưu được: " + problem : "Đã sao lưu " + n + " video và các mốc");
+                    }
+                });
+            }
+        }.start();
+    }
+
+    private void importBackup(final Uri uri) {
+        new Thread() {
+            @Override
+            public void run() {
+                String error = null;
+                Store.ImportResult result = null;
+                try {
+                    InputStream in = getContentResolver().openInputStream(uri);
+                    ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                    try {
+                        byte[] chunk = new byte[16384];
+                        int n;
+                        while ((n = in.read(chunk)) > 0) {
+                            buf.write(chunk, 0, n);
+                            if (buf.size() > 32 * 1024 * 1024) throw new IOException("File quá lớn, không phải file sao lưu");
+                        }
+                    } finally {
+                        in.close();
+                    }
+                    result = store.importJson(new String(buf.toByteArray(), "UTF-8"));
+                } catch (Throwable e) {
+                    error = message(e);
+                }
+                final String problem = error;
+                final Store.ImportResult done = result;
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing()) return;
+                        if (problem != null || done == null) {
+                            toast("Không nhập được: " + problem);
+                            return;
+                        }
+                        toast("Đã nhập " + done.videos + " video, " + done.marks + " mốc mới");
+                        if (currentId == null) refreshLibrary();
+                    }
+                });
+            }
+        }.start();
+    }
+
+    // ---------------------------------------------------------------- video tiếp theo / trước đó
+
+    private void pushHistory(String id) {
+        if (id == null || id.isEmpty()) return;
+        if (!playHistory.isEmpty() && playHistory.get(playHistory.size() - 1).equals(id)) return;
+        playHistory.add(id);
+        if (playHistory.size() > 50) playHistory.remove(0);
+    }
+
+    /** Phần tiếp theo của chuỗi nếu có, không thì video liên quan đầu tiên (giống gợi ý tự phát của YouTube). */
+    private FbExtractor.RelatedItem nextRelated() {
+        FbExtractor.RelatedItem first = null;
+        for (FbExtractor.RelatedItem item : relatedItems) {
+            if (item == null || item.url == null) continue;
+            if (currentId != null && currentId.equals(item.id)) continue;
+            if (item.isNextPart) return item;
+            if (first == null) first = item;
+        }
+        return first;
+    }
+
+    private void skipNext() {
+        if (currentId == null) return;
+        FbExtractor.RelatedItem next = nextRelated();
+        if (next == null) {
+            toast("Chưa có video tiếp theo (đang tìm hoặc không có)");
+            return;
+        }
+        String yt = YtExtractor.findLink(next.url);
+        if (yt == null) {
+            openLink(next.url); // Facebook: lấy link xong mới mở, và không chạy nền
+            return;
+        }
+        boolean bg = inBackgroundMode;
+        activeTab = "yt";
+        updateTabVisuals();
+        openYouTubeNow(yt, next.title);
+        if (bg) keepBackgroundAfterSkip();
+    }
+
+    /** Như nút Trước của YouTube: đã xem quá 3 giây thì phát lại từ đầu, không thì về video trước đó. */
+    private void skipPrevious() {
+        if (currentId == null) return;
+        if (playHistory.isEmpty() || (ready && position() > 3000)) {
+            if (ready) seek(0);
+            return;
+        }
+        String prev = playHistory.remove(playHistory.size() - 1);
+        if (store.item(prev) == null) {
+            skipPrevious();
+            return;
+        }
+        boolean bg = inBackgroundMode;
+        skippingBack = true;
+        try {
+            openVideo(prev);
+        } finally {
+            skippingBack = false;
+        }
+        if (bg) keepBackgroundAfterSkip();
+    }
+
+    /** Chuyển bài khi đang chạy nền: cập nhật thông báo và cho vòng chạy nền nhắc trang mới phát. */
+    private void keepBackgroundAfterSkip() {
+        if (!inBackgroundMode || !usingYtWeb) return;
+        bgSince = SystemClock.elapsedRealtime();
+        bgGraceMs = 15000; // trang mới tải lâu hơn lúc vừa rời app
+        PlaybackService.update(this, titleLabel.getText().toString(), true);
+        handler.removeCallbacks(bgKeepAliveRunnable);
+        handler.post(bgKeepAliveRunnable);
+    }
+
+    /** Lúc chạy nền không có vòng cập nhật của màn hình, nên video mới tự được đánh dấu sẵn sàng khi đã có thời lượng. */
+    private void markYtReadyInBackground() {
+        ready = true;
+        autoPlay = false;
+        showLoading(false);
+        applyPlaybackSpeed();
+        sourceLabel.setText("Đang phát YouTube (chạy nền)");
+        if (!ytWebSeekApplied) {
+            ytWebSeekApplied = true;
+            if (resumeAt > 1500 && Math.abs(ytWebPosMs - resumeAt) > 3000) {
+                evalYtJs("var v=document.querySelector('video');if(v)v.currentTime=" + (resumeAt / 1000f) + ";");
+                ytWebPosMs = resumeAt;
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- hẹn giờ ngủ
 
     private static String sleepMinutesLabel(int minutes) {
@@ -1749,12 +2025,13 @@ public class MainActivity extends Activity {
 
     private void setSleepMinutes(int minutes) {
         disarmEndGuard();
+        restoreSleepVolume();
         sleepMode = SLEEP_MINUTES;
         sleepDeadline = SystemClock.elapsedRealtime() + minutes * 60000L;
         handler.removeCallbacks(sleepTick);
         handler.post(sleepTick);
         updateSleepButton();
-        toast("Sẽ dừng sau " + sleepMinutesLabel(minutes));
+        toast("Sẽ dừng sau " + sleepMinutesLabel(minutes) + " (âm lượng nhỏ dần ở 30 giây cuối)");
     }
 
     private void setSleepAtEnd() {
@@ -1764,6 +2041,7 @@ public class MainActivity extends Activity {
             return;
         }
         handler.removeCallbacks(sleepTick);
+        restoreSleepVolume();
         sleepMode = SLEEP_END;
         if (usingYtWeb) evalYtJs(JS_SLEEP_GUARD);
         updateSleepButton();
@@ -1774,7 +2052,30 @@ public class MainActivity extends Activity {
         if (sleepMode == SLEEP_END && usingYtWeb) evalYtJs("window.__mocSleepEnd=0;");
     }
 
+    /** Nhỏ âm lượng dần: factor 1 là như cũ, 0 là tắt tiếng. */
+    private void applySleepFade(float factor) {
+        sleepFading = true;
+        if (usingYtWeb) {
+            // Nhớ âm lượng gốc của trang một lần để trả lại đúng (YouTube có thể tự hạ âm lượng khi chuẩn hóa)
+            evalYtJs("var v=document.querySelector('video');if(v){if(window.__mocVol===undefined)window.__mocVol=v.volume;"
+                    + "v.volume=Math.max(0,Math.min(1,window.__mocVol*" + factor + "));}");
+        } else if (exoPlayer != null) {
+            exoPlayer.setVolume(factor);
+        }
+    }
+
+    private void restoreSleepVolume() {
+        if (!sleepFading) return;
+        sleepFading = false;
+        if (exoPlayer != null) exoPlayer.setVolume(1f);
+        if (usingYtWeb) {
+            evalYtJs("var v=document.querySelector('video');if(v&&window.__mocVol!==undefined)v.volume=window.__mocVol;"
+                    + "window.__mocVol=undefined;");
+        }
+    }
+
     private void cancelSleep(boolean announce) {
+        restoreSleepVolume();
         if (sleepMode == SLEEP_NONE) return;
         disarmEndGuard();
         sleepMode = SLEEP_NONE;
@@ -1785,7 +2086,6 @@ public class MainActivity extends Activity {
 
     /** Hết giờ hoặc hết video: dừng phát, lưu mốc, tắt thông báo nền để máy được ngủ. */
     private void fireSleep(boolean atEnd) {
-        cancelSleep(false);
         if (usingYtWeb) {
             ytWebUserPaused = true;
             evalYtJs("var v=document.querySelector('video');if(v)v.pause();");
@@ -1793,6 +2093,7 @@ public class MainActivity extends Activity {
         } else if (exoPlayer != null && exoPlayer.isPlaying()) {
             exoPlayer.pause();
         }
+        cancelSleep(false); // dừng rồi mới trả âm lượng, để lần phát sau không bị tắt tiếng
         savePosition();
         if (atEnd && currentId != null && ready) {
             seek(0); // xem hết rồi thì lần sau xem lại từ đầu (video đang dừng nên không tự phát)
@@ -1817,7 +2118,15 @@ public class MainActivity extends Activity {
                 return;
             }
             updateSleepButton();
-            handler.postDelayed(this, resumed ? Math.min(left, 1000) : Math.min(left, 60000));
+            long delay;
+            if (left <= SLEEP_FADE_MS) {
+                applySleepFade(left / (float) SLEEP_FADE_MS);
+                delay = Math.min(left, 500);
+            } else {
+                // Tắt màn hình thì ngủ lâu hơn, nhưng vẫn dậy đúng lúc bắt đầu nhỏ dần
+                delay = Math.min(resumed ? 1000 : 60000, left - SLEEP_FADE_MS);
+            }
+            handler.postDelayed(this, delay);
         }
     };
 
@@ -2058,6 +2367,8 @@ public class MainActivity extends Activity {
     private void showHome() {
         savePosition();
         cancelSleep(false);
+        playHistory.clear();
+        relatedItems = new ArrayList<FbExtractor.RelatedItem>();
         if (fullscreen) setFullscreen(false);
         sourceSequence++;
         inBackgroundMode = false;
@@ -2155,13 +2466,14 @@ public class MainActivity extends Activity {
         Store.Item item = store.item(id);
         if (item == null) return;
         if (sleepMode == SLEEP_END && !id.equals(currentId)) cancelSleep(true); // "hết video" chỉ áp cho video đang xem
+        if (currentId != null && !id.equals(currentId) && !skippingBack) pushHistory(currentId);
         if (fullscreen) setFullscreen(false);
         openSequence++;
         sourceSequence++;
         resetOpenButton();
         hideKeyboard();
         stopPlayer();
-        PlaybackService.stop(this);
+        if (!inBackgroundMode) PlaybackService.stop(this); // đang chạy nền thì giữ thông báo, chỉ đổi tiêu đề
         store.savePosition(id, item.position, 0);
         currentId = id;
         currentIsYoutube = YtExtractor.isYouTubeUrl(item.url);
@@ -2284,6 +2596,7 @@ public class MainActivity extends Activity {
     private void loadRelatedVideos(final FbExtractor.Video found) {
         if (relatedBox == null || relatedHeader == null) return;
         relatedBox.removeAllViews();
+        relatedItems = new ArrayList<FbExtractor.RelatedItem>();
         final boolean isYoutube = "yt".equals(found.platform) || YtExtractor.isYouTubeUrl(found.sourceUrl);
         relatedHeader.setText(isYoutube ? "Đang tìm video YouTube tiếp theo…" : "Đang tìm các phần Facebook tiếp theo…");
         final int seq = sourceSequence;
@@ -2298,6 +2611,7 @@ public class MainActivity extends Activity {
                     public void run() {
                         if (isFinishing() || seq != sourceSequence) return;
                         relatedBox.removeAllViews();
+                        relatedItems = list;
                         if (list.isEmpty()) {
                             relatedHeader.setText("Không tìm thấy phần tiếp theo công khai.");
                             return;
