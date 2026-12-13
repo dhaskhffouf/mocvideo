@@ -76,7 +76,8 @@ thì tự chép vào thư mục gốc của project.
 | `YtExtractor.java` | Thông tin video, gợi ý và tìm kiếm YouTube (không cần khóa API) |
 | `ThumbLoader.java` | Tải ảnh bìa nhỏ cho danh sách video: gửi thông tin trình duyệt, thử địa chỉ dự phòng, với Facebook thì đọc og:image ở đầu trang video; giữ trong bộ nhớ |
 | `PageImageCache.java` | Nhớ địa chỉ ảnh bìa đã tìm được cho từng trang video (mỗi trang chỉ hỏi một lần, lỗi mạng thì thử lại) |
-| `SeriesMemory.java` | Nhớ các tập của series để chuyển tập vẫn thấy các tập sau |
+| `SeriesMemory.java` | Nhớ các tập của series để chuyển tập vẫn thấy các tập sau, gộp và xếp danh sách theo số tập |
+| `SeriesMatch.java` | Nhận ra hai video cùng một bộ phim theo từ khóa tên phim, không phụ thuộc số tập nằm ở đâu trong tiêu đề |
 | `Downloader.java` | Tải, ghép hình và tiếng, lưu vào `Movies/MocVideo` |
 | `Http.java` | Tải trang và tải file theo đoạn |
 | `Store.java` | Cơ sở dữ liệu SQLite |
@@ -100,6 +101,7 @@ Chỉ tải video bạn có quyền lưu.
 
 - **Tìm YouTube**: ở tab YouTube, ô phía trên nhận cả link lẫn từ khóa. Link thì mở thẳng, chữ thường thì tìm và hiện danh sách kết quả (nút "Xem thêm", "Đóng kết quả" để về thư viện). Kết quả có ảnh bìa và thời lượng, bỏ quảng cáo, Shorts, kênh và danh sách phát. Gõ từ 2 chữ trở lên thì hiện gợi ý từ khóa bên dưới ô nhập (lấy từ `suggestqueries.google.com`), chạm một gợi ý là tìm ngay.
 - **Nhớ tập**: khi xem video có số tập (tập/phần/part/ep/p N), app nhớ các tập cùng tên đã thấy. Chuyển từ tập 1 sang tập 2 thì tập 3, 4, 5 vẫn còn trong danh sách; YouTube còn tìm bù theo tên series. Tập có số lớn hơn là "Phần tiếp" (nút Tiếp phát tập gần nhất), tập nhỏ hơn hiện nhãn "Tập trước".
+- **Nhận cùng bộ phim và xếp theo số tập**: tiêu đề các tập của một bộ thường đặt khác nhau (số tập ở đầu, giữa hay cuối, tên phim ở chỗ khác nhau). `SeriesMatch` bỏ hashtag, emoji, dấu, số tập ở bất kỳ vị trí nào (P6, Tập 6, Phần 6…) và các từ chung chung (phim, mới, full, hài hước…), rồi đếm từ khóa tên phim hai tiêu đề có chung: từ 3 từ và từ 70% số từ của tiêu đề ngắn hơn là **khớp chắc**, từ 3 từ nhưng ít hơn 70% là **khớp yếu**. Khớp chắc (hoặc khớp theo tên gốc như trước) cho nhãn Phần tiếp / Tập trước và được nút "Tiếp" tự chọn. Khớp yếu (có số tập, nhưng tiêu đề đặt khác hẳn) vẫn được xếp lẫn vào các tập theo số tập tăng dần cho dễ tìm, giữ nhãn "Liên quan" và **không bao giờ được "Tiếp" tự chọn**, để không nhảy nhầm sang phim khác. Mỗi số tập chỉ giữ một dòng; khớp yếu trùng số với một tập chắc thì xuống nhóm Liên quan phía dưới. Video đang xem không có số tập thì coi như tập đầu, mọi tập có số cùng bộ đều là Phần tiếp.
 - **Nút ✕ xóa chữ**: ba ô nhập (ô dán link/tìm kiếm ở Trang chủ, ô địa chỉ tab Web, ô "Tìm trong lịch sử") có nút ✕ ở bên phải khi trong ô có chữ; chạm là xóa hết và bàn phím vẫn mở để gõ tiếp. Ô địa chỉ tab Web chỉ hiện ✕ khi đang chọn ô để gõ, vì lúc không gõ ô chứa địa chỉ trang đang xem. Xóa chữ ở ô Trang chủ thì gợi ý từ khóa thu lại, kết quả tìm đang hiện vẫn giữ cho tới khi bấm "Đóng kết quả".
 - **Vùng chết khi vuốt**: 20% phía trên khung phát (ít nhất 48dp) không nhận vuốt chỉnh sáng, âm lượng, toàn màn hình; kéo thanh thông báo xuống thì độ sáng và âm lượng trả về như cũ.
 

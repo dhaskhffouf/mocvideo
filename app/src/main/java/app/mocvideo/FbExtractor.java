@@ -54,6 +54,11 @@ public final class FbExtractor {
         public final boolean isNextPart;
         /** Tập có số nhỏ hơn tập đang xem của cùng series (hiện nhãn "Tập trước"). */
         public final boolean isPrevPart;
+        /**
+         * Có số tập và giống tên phim đang xem nhưng chưa chắc cùng bộ (khớp yếu): vẫn xếp theo số tập cho dễ tìm,
+         * nhưng nhãn là "Liên quan" và nút "Tiếp" không bao giờ tự chọn.
+         */
+        public final boolean weakSeries;
 
         public RelatedItem(String id, String url, String title, String thumbnail, long durationMs, boolean isNextPart) {
             this(id, url, title, thumbnail, durationMs, isNextPart, false);
@@ -61,6 +66,11 @@ public final class FbExtractor {
 
         public RelatedItem(String id, String url, String title, String thumbnail, long durationMs,
                            boolean isNextPart, boolean isPrevPart) {
+            this(id, url, title, thumbnail, durationMs, isNextPart, isPrevPart, false);
+        }
+
+        public RelatedItem(String id, String url, String title, String thumbnail, long durationMs,
+                           boolean isNextPart, boolean isPrevPart, boolean weakSeries) {
             this.id = id;
             this.url = url;
             this.title = title;
@@ -68,6 +78,7 @@ public final class FbExtractor {
             this.durationMs = durationMs;
             this.isNextPart = isNextPart;
             this.isPrevPart = isPrevPart;
+            this.weakSeries = weakSeries;
         }
     }
 
@@ -462,7 +473,7 @@ public final class FbExtractor {
         return null;
     }
 
-    private static final String PART_WORDS = "tập|tap|phần|phan|part|episode|ep|p";
+    static final String PART_WORDS = "tập|tap|phần|phan|part|episode|ep|p";
 
     /**
      * Tên series, bỏ số tập và phần thừa. Số tập đứng cuối ("Phim X Tập 3 | ...") thì lấy phần trước số tập;

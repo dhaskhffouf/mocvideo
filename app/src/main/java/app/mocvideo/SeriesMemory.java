@@ -77,7 +77,7 @@ final class SeriesMemory {
         String base = FbExtractor.extractBaseSeriesTitle(keyTitle);
         List<Ep> eps = new ArrayList<Ep>();
         for (FbExtractor.RelatedItem it : items) {
-            if (it == null || it.title == null || !FbExtractor.isSameSeries(base, it.title)) continue;
+            if (it == null || it.title == null || !sameSeries(keyTitle, base, it.title)) continue;
             eps.add(new Ep(it.id, it.url, it.title, it.durationMs, FbExtractor.extractPartNumber(it.title)));
         }
         remember(platform, keyTitle, eps);
@@ -192,10 +192,18 @@ final class SeriesMemory {
 
     // ==================== GỘP VÀ SẮP XẾP DANH SÁCH ====================
 
+    /** Cùng bộ phim với tiêu đề đang xem: khớp theo tên gốc (cách cũ) hoặc khớp chắc theo từ khóa tên phim. */
+    static boolean sameSeries(String currentTitle, String base, String candidateTitle) {
+        return FbExtractor.isSameSeries(base, candidateTitle)
+                || SeriesMatch.level(currentTitle, candidateTitle) == SeriesMatch.STRONG;
+    }
+
     /**
      * Gộp kết quả tìm được với các tập đã nhớ rồi sắp xếp:
      * "Phần tiếp" (số tập lớn hơn tập đang xem, từ gần nhất đến xa), "Tập trước" (số nhỏ hơn),
      * rồi các video liên quan khác theo thứ tự cũ. Mỗi số tập chỉ giữ một mục, ưu tiên bản vừa tìm được.
+     * Mục có số tập và giống tên phim nhưng chưa chắc cùng bộ (khớp yếu, xem {@link SeriesMatch}) vẫn được xếp
+     * lẫn vào các tập theo số tập, nhưng giữ nhãn "Liên quan" và không bao giờ được {@link #pickNext} chọn.
      */
     static List<FbExtractor.RelatedItem> arrange(List<FbExtractor.RelatedItem> found, List<Ep> remembered,
                                                  String currentId, String currentTitle) {
@@ -210,18 +218,21 @@ final class SeriesMemory {
         List<FbExtractor.RelatedItem> next = new ArrayList<FbExtractor.RelatedItem>();
         List<FbExtractor.RelatedItem> prev = new ArrayList<FbExtractor.RelatedItem>();
         List<FbExtractor.RelatedItem> others = new ArrayList<FbExtractor.RelatedItem>();
+        List<FbExtractor.RelatedItem> weak = new ArrayList<FbExtractor.RelatedItem>();
 
         if (found != null) {
             for (FbExtractor.RelatedItem it : found) {
                 if (it == null || it.id == null || !seenIds.add(it.id)) continue;
                 int p = FbExtractor.extractPartNumber(it.title);
-                boolean series = FbExtractor.isSameSeries(base, it.title);
+                boolean series = it.title != null && sameSeries(currentTitle, base, it.title);
                 if (series && p > 0) {
                     if (!seenParts.add(p)) continue; // đã có một bản của tập này
                     if (cur > 0 && p < cur) prev.add(copy(it, false, true));
                     else next.add(copy(it, true, false));
                 } else if (it.isNextPart) {
                     next.add(copy(it, true, false)); // không có số tập (full, cuối...)
+                } else if (p > 0 && it.title != null && SeriesMatch.level(currentTitle, it.title) == SeriesMatch.WEAK) {
+                    weak.add(it); // xét sau khi các tập chắc chắn đã chiếm số tập của chúng
                 } else {
                     others.add(copy(it, false, false));
                 }
@@ -230,7 +241,7 @@ final class SeriesMemory {
         if (remembered != null && cur > 0) {
             for (Ep e : remembered) {
                 if (e.id == null || e.id.isEmpty() || e.part <= 0 || seenIds.contains(e.id)) continue;
-                if (!FbExtractor.isSameSeries(base, e.title)) continue; // khóa rút gọn có thể trùng với series khác
+                if (!sameSeries(currentTitle, base, e.title)) continue; // khóa rút gọn có thể trùng với series khác
                 if (!seenParts.add(e.part)) continue;
                 seenIds.add(e.id);
                 boolean later = e.part > cur;
@@ -239,6 +250,18 @@ final class SeriesMemory {
                 if (later) next.add(item);
                 else prev.add(item);
             }
+        }
+        for (FbExtractor.RelatedItem it : weak) {
+            int p = FbExtractor.extractPartNumber(it.title);
+            // trùng số với tập đã có (kể cả tập đang xem): nhiều khả năng là phim khác hoặc bản đăng lại
+            if (!seenParts.add(p)) {
+                others.add(copy(it, false, false));
+                continue;
+            }
+            FbExtractor.RelatedItem item = new FbExtractor.RelatedItem(
+                    it.id, it.url, it.title, it.thumbnail, it.durationMs, false, false, true);
+            if (cur > 0 && p < cur) prev.add(item);
+            else next.add(item);
         }
 
         Comparator<FbExtractor.RelatedItem> byPart = new Comparator<FbExtractor.RelatedItem>() {
@@ -269,13 +292,17 @@ final class SeriesMemory {
         return new FbExtractor.RelatedItem(it.id, it.url, it.title, it.thumbnail, it.durationMs, next, prev);
     }
 
-    /** Video sẽ phát khi bấm "Tiếp": phần tiếp gần nhất; không có thì video liên quan đầu tiên (không phải tập trước). */
+    /**
+     * Video sẽ phát khi bấm "Tiếp": phần tiếp gần nhất; không có thì video liên quan đầu tiên (không phải tập trước,
+     * không phải mục khớp yếu).
+     */
     static FbExtractor.RelatedItem pickNext(List<FbExtractor.RelatedItem> items, String currentId) {
         FbExtractor.RelatedItem first = null;
         if (items == null) return null;
         for (FbExtractor.RelatedItem it : items) {
             if (it == null || it.url == null) continue;
             if (currentId != null && currentId.equals(it.id)) continue;
+            if (it.weakSeries) continue; // chưa chắc cùng bộ: không tự phát
             if (it.isNextPart) return it;
             if (first == null && !it.isPrevPart) first = it;
         }
