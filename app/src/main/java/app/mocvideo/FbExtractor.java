@@ -207,6 +207,16 @@ public final class FbExtractor {
                 .replace("://web.facebook.com/", "://www.facebook.com/");
     }
 
+    /**
+     * Ảnh bìa của một video Facebook, chỉ đọc phần đầu trang (không tải cả trang). Trả null khi trang không có ảnh
+     * hoặc Facebook đòi đăng nhập (video không công khai); lỗi mạng thì ném IOException để thử lại sau.
+     */
+    public static String coverImage(String link) throws IOException {
+        Http.Page page = Http.getHead(pageUrlFor(link));
+        if (page.url.matches("(?i)https://[^/]+/login(?:[/.?].*)?")) return null;
+        return ogImage(page.body);
+    }
+
     public static Video extract(String link) throws IOException {
         Http.Page page = Http.getPage(pageUrlFor(link));
         String wanted = videoIdFromUrl(link);
@@ -269,12 +279,7 @@ public final class FbExtractor {
         }
         if (video.title == null) video.title = pageTitle(html);
         if (video.title == null) video.title = "Video " + video.id;
-        if (video.thumbnail == null) {
-            String image = metaContent(html, "og:image");
-            if (image != null && image.startsWith("https://") && image.matches("(?i).*\\.(jpg|jpeg|png).*")) {
-                video.thumbnail = image;
-            }
-        }
+        if (video.thumbnail == null) video.thumbnail = ogImage(html);
         video.title = cleanTitle(video.title.replaceAll("\\s+", " ").trim());
         if (video.title.length() > 160) video.title = video.title.substring(0, 160).trim() + "…";
         video.sourceUrl = link;
@@ -678,7 +683,22 @@ public final class FbExtractor {
 
     private static String metaContent(String html, String property) {
         Matcher m = Pattern.compile("<meta[^>]+property=\"" + property + "\"[^>]+content=\"([^\"]*)\"").matcher(html);
+        if (m.find()) return unescape(m.group(1));
+        m = Pattern.compile("<meta[^>]+content=\"([^\"]*)\"[^>]+property=\"" + property + "\"").matcher(html);
         return m.find() ? unescape(m.group(1)) : null;
+    }
+
+    /**
+     * Địa chỉ ảnh bìa trong thẻ og:image của trang, hoặc null nếu không có, không phải ảnh https, hoặc là ảnh chung
+     * của Facebook (logo, trang đăng nhập) chứ không phải ảnh của video.
+     */
+    static String ogImage(String html) {
+        if (html == null) return null;
+        String image = metaContent(html, "og:image");
+        if (image == null || !image.startsWith("https://")) return null;
+        if (!image.matches("(?i).*\\.(jpg|jpeg|png|webp).*")) return null;
+        if (image.contains("rsrc.php") || image.matches("(?i)https://static\\.[^/]*/.*")) return null;
+        return image;
     }
 
     public static String cleanTitle(String title) {

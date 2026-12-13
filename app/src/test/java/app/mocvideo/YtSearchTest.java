@@ -162,4 +162,12 @@ public class YtSearchTest {
         assertNull(YtExtractor.thumbUrlForId("1234567890123")); // và thừa ký tự (id Facebook)
         assertNull(YtExtractor.thumbUrlForId("dQw4w9WgXc/")); // ký tự lạ không lọt vào địa chỉ
     }
+
+    @Test
+    public void largerThumbUrlIsTheBackupSize() {
+        assertEquals("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", YtExtractor.hqThumbUrlForId("dQw4w9WgXcQ"));
+        assertNull(YtExtractor.hqThumbUrlForId(null));
+        assertNull(YtExtractor.hqThumbUrlForId("1234567890123"));
+        assertNull(YtExtractor.hqThumbUrlForId("dQw4w9WgXc/"));
+    }
 }

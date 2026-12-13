@@ -66,6 +66,12 @@ public final class YtExtractor {
         return "https://i.ytimg.com/vi/" + id + "/mqdefault.jpg";
     }
 
+    /** Ảnh bìa cỡ lớn hơn (480x360), dùng dự phòng khi ảnh cỡ vừa không tải được. */
+    public static String hqThumbUrlForId(String id) {
+        if (id == null || !id.matches("[A-Za-z0-9_-]{11}")) return null;
+        return "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg";
+    }
+
     public static String videoIdFromUrl(String url) {
         if (url == null) return null;
         Matcher m = VIDEO_ID.matcher(url);

@@ -108,4 +108,49 @@ public class FbExtractorTest {
         assertEquals("123456", FbExtractor.videoIdFromUrl("https://www.facebook.com/a/videos/ten/123456/"));
         assertNull(FbExtractor.videoIdFromUrl("https://www.facebook.com/groups/1/posts/2"));
     }
+
+    // ---------------------------------------------------------------- ảnh bìa từ thẻ og:image
+
+    @Test
+    public void ogImageReadsCoverFromMeta() {
+        assertEquals("https://scontent.fbcdn.net/v/t15/a.jpg?x=1&y=2",
+                FbExtractor.ogImage("<head><meta property=\"og:image\" "
+                        + "content=\"https://scontent.fbcdn.net/v/t15/a.jpg?x=1&amp;y=2\" /></head>"));
+    }
+
+    @Test
+    public void ogImageAcceptsContentBeforeProperty() {
+        assertEquals("https://scontent.fbcdn.net/b.png",
+                FbExtractor.ogImage("<meta content=\"https://scontent.fbcdn.net/b.png\" property=\"og:image\">"));
+    }
+
+    @Test
+    public void ogImageIgnoresOtherMetaAndSizeTags() {
+        String html = "<meta property=\"og:image:width\" content=\"1280\">"
+                + "<meta property=\"og:title\" content=\"Tên\">"
+                + "<meta property=\"og:image\" content=\"https://cdn.example/c.webp\">";
+        assertEquals("https://cdn.example/c.webp", FbExtractor.ogImage(html));
+    }
+
+    @Test
+    public void ogImageRejectsWhatIsNotAVideoCover() {
+        assertNull(FbExtractor.ogImage(null));
+        assertNull(FbExtractor.ogImage("<head><title>không có ảnh</title></head>"));
+        assertNull(FbExtractor.ogImage("<meta property=\"og:image\" content=\"http://cdn.example/d.jpg\">"));
+        assertNull(FbExtractor.ogImage("<meta property=\"og:image\" content=\"https://cdn.example/d.gif\">"));
+        // ảnh chung của Facebook (logo, trang đăng nhập), không phải ảnh của video
+        assertNull(FbExtractor.ogImage("<meta property=\"og:image\" "
+                + "content=\"https://static.xx.fbcdn.net/images/logo.png\">"));
+        assertNull(FbExtractor.ogImage("<meta property=\"og:image\" "
+                + "content=\"https://www.facebook.com/rsrc.php/v3/yy/r/abc.png\">"));
+    }
+
+    @Test
+    public void parseUsesOgImageOnlyWhenPageDataHasNoCover() throws IOException {
+        String meta = "<meta property=\"og:image\" content=\"https://scontent.fbcdn.net/og.jpg\">";
+        String plain = page("page.html");
+        assertNull(FbExtractor.parse(plain, "222222222222", "x").thumbnail);
+        assertEquals("https://scontent.fbcdn.net/og.jpg",
+                FbExtractor.parse(meta + plain, "222222222222", "x").thumbnail);
+    }
 }

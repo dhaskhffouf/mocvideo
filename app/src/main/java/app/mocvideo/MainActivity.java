@@ -3209,7 +3209,7 @@ public class MainActivity extends Activity {
         ImageView picture = new ImageView(this);
         picture.setBackground(round(this, PANEL_HI, 8));
         picture.setClipToOutline(true);
-        thumbs.load(item.thumbUrl(), picture);
+        thumbs.load(item.thumbUrl(), YtExtractor.hqThumbUrlForId(item.id), null, picture);
         box.addView(picture, new FrameLayout.LayoutParams(-1, -1));
         if (item.durationMs > 0) {
             TextView dur = label(this, time((int) item.durationMs), 11, Color.WHITE);
@@ -3508,7 +3508,7 @@ public class MainActivity extends Activity {
             }
         });
 
-        card.addView(coverView(item.id, item.thumbnail, isYoutube, item.durationMs), size(this, 100, 56, 0));
+        card.addView(coverView(item.id, item.thumbnail, isYoutube, item.url, item.durationMs), size(this, 100, 56, 0));
 
         LinearLayout info = column(this);
         TextView badge = label(this,
@@ -3532,12 +3532,12 @@ public class MainActivity extends Activity {
     }
 
     /** Ảnh bìa có ô thời lượng ở góc dưới phải, dùng cho danh sách tập, hàng đợi. */
-    private FrameLayout coverView(String id, String thumbnail, boolean isYoutube, long durationMs) {
+    private FrameLayout coverView(String id, String thumbnail, boolean isYoutube, String pageUrl, long durationMs) {
         FrameLayout cover = new FrameLayout(this);
         ImageView picture = new ImageView(this);
         picture.setBackground(round(this, PANEL_HI, 8));
         picture.setClipToOutline(true);
-        bindCover(id, thumbnail, isYoutube, picture);
+        bindCover(id, thumbnail, isYoutube, pageUrl, picture);
         cover.addView(picture, new FrameLayout.LayoutParams(-1, -1));
         if (durationMs > 0) {
             TextView dur = label(this, time((int) durationMs), 11, Color.WHITE);
@@ -3551,26 +3551,37 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Gắn ảnh bìa cho một video. Ưu tiên ảnh đã lưu trong máy (video từng mở, không tốn mạng), rồi địa chỉ ảnh đi kèm
-     * (Facebook), rồi ảnh dựng từ mã video (YouTube). Không có gì thì hiện ô xám có biểu tượng phát.
+     * Gắn ảnh bìa cho một video. Ưu tiên ảnh đã lưu trong máy (video từng mở, không tốn mạng), rồi địa chỉ ảnh đi kèm,
+     * rồi ảnh dựng từ mã video (YouTube, có cỡ dự phòng), rồi với Facebook thì đọc thẻ og:image ở phần đầu trang video.
+     * Không có gì thì hiện ô xám có biểu tượng phát.
      */
-    private void bindCover(String id, String thumbnail, boolean isYoutube, ImageView picture) {
+    private void bindCover(String id, String thumbnail, boolean isYoutube, String pageUrl, ImageView picture) {
         if (id != null && id.matches("[A-Za-z0-9_-]{1,40}")) {
             Bitmap saved = thumbnail(id);
             if (saved != null) {
+                picture.setTag(null);
                 picture.setScaleType(ImageView.ScaleType.CENTER_CROP);
                 picture.setImageBitmap(saved);
                 return;
             }
         }
-        String url = thumbnail != null && thumbnail.startsWith("http") ? thumbnail
-                : (isYoutube ? YtExtractor.thumbUrlForId(id) : null);
-        if (url != null) {
-            thumbs.load(url, picture);
-            return;
+        String given = thumbnail != null && thumbnail.startsWith("http") ? thumbnail : null;
+        String url = given;
+        String backup = null;
+        String page = null;
+        if (isYoutube) {
+            String medium = YtExtractor.thumbUrlForId(id);
+            String large = YtExtractor.hqThumbUrlForId(id);
+            if (given == null) {
+                url = medium;
+                backup = large;
+            } else {
+                backup = medium != null ? medium : large;
+            }
+        } else if (pageUrl != null && FbExtractor.isFacebookUrl(pageUrl)) {
+            page = pageUrl;
         }
-        picture.setScaleType(ImageView.ScaleType.CENTER);
-        picture.setImageResource(R.drawable.ic_play);
+        thumbs.load(url, backup, page, picture);
     }
 
     // ---------------------------------------------------------------- hàng đợi "Xem sau"
@@ -3617,7 +3628,7 @@ public class MainActivity extends Activity {
                 openLink(entry.url);
             }
         });
-        card.addView(coverView(entry.id, entry.thumbnail, isYoutube, entry.durationMs), size(this, 104, 58, 0));
+        card.addView(coverView(entry.id, entry.thumbnail, isYoutube, entry.url, entry.durationMs), size(this, 104, 58, 0));
 
         LinearLayout info = column(this);
         TextView title = label(this, FbExtractor.cleanTitle(entry.title), 14, TEXT);
