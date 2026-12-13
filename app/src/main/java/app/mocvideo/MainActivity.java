@@ -5,14 +5,17 @@ import static app.mocvideo.Ui.*;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -33,6 +36,7 @@ import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.SurfaceView;
@@ -197,6 +201,10 @@ public class MainActivity extends Activity {
     private final TapGesture tapGesture = new TapGesture(ViewConfiguration.getDoubleTapTimeout(), 750, 0.4f);
     private TextView seekHint, episodesButton, episodesTitle;
     private AutoNextSwitch autoNextSwitch;
+    private WatchQueue queue; // hàng đợi "Xem sau"
+    // Vòng quay giữa khung video khi mạng chậm phải đợi dữ liệu
+    private FrameLayout bufferSpinner;
+    private boolean bufferingWanted;
     // Bảng "Danh sách tập" trượt từ bên phải khi xem toàn màn hình (ngang)
     private FrameLayout episodesLayer;
     private LinearLayout episodesPanel, episodesList;
@@ -209,6 +217,11 @@ public class MainActivity extends Activity {
     private boolean autoNextOpening; // đang tự mở video tiếp: giữ nguyên toàn màn hình
     private int startVolume, touchSlop;
     private boolean isSwiping;
+    // Vuốt ngang để tua, giữ ngón để tua nhanh
+    private boolean isSeekSwiping, longPressActive, holdBoost;
+    private int seekSwipeStartMs, seekSwipeTargetMs;
+    private static final float HOLD_SPEED = 2f;
+    private static final String HOLD_HUD = "Tua nhanh 2x »";
 
     // Chất lượng & Tốc độ phát & Tràn viền & Chạy nền YouTube
     private String selectedQuality;
@@ -233,6 +246,20 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- vòng đời
 
+    /**
+     * Rút tai nghe (hoặc mất kết nối tai nghe không dây ở máy có báo): trình phát Facebook tự dừng nhờ ExoPlayer,
+     * còn YouTube chạy trong WebView nên app dừng giúp để âm thanh không bật ra loa ngoài.
+     */
+    private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent != null && AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())
+                    && usingYtWeb && ytWebPlaying) {
+                togglePlay();
+            }
+        }
+    };
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -252,6 +279,17 @@ public class MainActivity extends Activity {
                 prefs.edit().putString("series_memory", json).apply();
             }
         });
+        queue = new WatchQueue(new WatchQueue.Storage() {
+            @Override
+            public String load() {
+                return prefs.getString("watch_queue", null);
+            }
+
+            @Override
+            public void save(String json) {
+                prefs.edit().putString("watch_queue", json).apply();
+            }
+        });
         playbackSpeed = prefs.getFloat(KEY_PLAYBACK_SPEED, 1.0f);
         ytBgPlayEnabled = prefs.getBoolean(KEY_YT_BG_PLAY, true);
         autoNext = prefs.getBoolean(KEY_AUTO_NEXT, true);
@@ -259,6 +297,10 @@ public class MainActivity extends Activity {
         touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
         initExoPlayer();
         buildUi();
+        try {
+            registerReceiver(noisyReceiver, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
+        } catch (RuntimeException ignored) {
+        }
         setupMediaSession();
         setupBackgroundServiceListener();
         if (!Downloader.anyRunning()) Downloader.delete(new File(getFilesDir(), "tmp"));
@@ -324,6 +366,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        handler.removeCallbacks(longPressRunnable);
+        longPressActive = false;
+        endHoldBoost();
         savePosition();
         boolean keepBackground = currentId != null && currentIsYoutube && ytBgPlayEnabled && ready
                 && (isPlayingNow() || (usingYtWeb && !ytWebUserPaused));
@@ -434,11 +479,16 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(hideControlsRunnable);
         handler.removeCallbacks(singleTapRunnable);
         handler.removeCallbacks(seekChainEnd);
+        handler.removeCallbacks(showSpinnerRunnable);
         handler.removeCallbacks(bgIdleRunnable);
         handler.removeCallbacks(bgKeepAliveRunnable);
         handler.removeCallbacks(sleepTick);
         handler.removeCallbacks(suggestRunnable);
         if (thumbs != null) thumbs.shutdown();
+        try {
+            unregisterReceiver(noisyReceiver);
+        } catch (RuntimeException ignored) {
+        }
         PlaybackService.setListener(null);
         PlaybackService.setMediaSession(null);
         PlaybackService.stop(this);
@@ -1086,6 +1136,16 @@ public class MainActivity extends Activity {
         seekHint.setVisibility(View.GONE);
         stage.addView(seekHint, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL | Gravity.LEFT));
 
+        // Vòng quay đệm: cùng cỡ và cùng chỗ với nút ▶/⏸ giữa (nút đó tạm ẩn khi vòng hiện)
+        bufferSpinner = new FrameLayout(this);
+        bufferSpinner.setBackground(round(this, 0x88000000, 32));
+        bufferSpinner.setVisibility(View.GONE);
+        ProgressBar wheel = new ProgressBar(this);
+        wheel.setIndeterminate(true);
+        wheel.setIndeterminateTintList(ColorStateList.valueOf(Color.WHITE));
+        bufferSpinner.addView(wheel, new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER));
+        stage.addView(bufferSpinner, new FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER));
+
         // Công tắc tự phát video tiếp theo, ở góc trên bên phải như YouTube; hiện cùng các nút điều khiển
         autoNextSwitch = new AutoNextSwitch(this);
         autoNextSwitch.setOnClickListener(new View.OnClickListener() {
@@ -1572,19 +1632,31 @@ public class MainActivity extends Activity {
         }.start();
     }
 
-    /** Chữ "Đang tải…" trên khung video, vì giao diện của YouTube đã bị ẩn. */
+    /** Báo đang đợi tải video (YouTube mở trang, hay đang đệm): hiện vòng quay giữa khung video. */
     private void showLoading(boolean loading) {
-        if (hudLabel == null) return;
-        String text = "Đang tải…";
-        boolean ours = text.contentEquals(hudLabel.getText());
-        if (loading) {
-            if (hudLabel.getVisibility() != View.VISIBLE || ours) {
-                hudLabel.setText(text);
-                hudLabel.setVisibility(View.VISIBLE);
-            }
-        } else if (ours) {
-            hudLabel.setVisibility(View.GONE);
+        setBuffering(loading);
+    }
+
+    private final Runnable showSpinnerRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (bufferingWanted) applySpinner(true);
         }
+    };
+
+    /** Vòng quay chỉ hiện khi đã đợi hơn nửa giây, để lúc đệm thoáng qua không bị nháy. */
+    private void setBuffering(boolean on) {
+        if (on == bufferingWanted) return;
+        bufferingWanted = on;
+        handler.removeCallbacks(showSpinnerRunnable);
+        if (on) handler.postDelayed(showSpinnerRunnable, 500);
+        else applySpinner(false);
+    }
+
+    private void applySpinner(boolean show) {
+        if (bufferSpinner == null) return;
+        bufferSpinner.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (centerPlayButton != null) centerPlayButton.setVisibility(show ? View.INVISIBLE : View.VISIBLE);
     }
 
     private static String ytQualityLabel(String level) {
@@ -1727,8 +1799,14 @@ public class MainActivity extends Activity {
                         touchStartX = event.getX();
                         touchStartY = event.getY();
                         isSwiping = false;
+                        isSeekSwiping = false;
+                        longPressActive = false;
+                        handler.removeCallbacks(longPressRunnable);
                         // 20% phía trên (ít nhất 48dp) là vùng chết: kéo thanh thông báo ở đó không chỉnh sáng/âm lượng
                         touchInDeadZone = touchStartY < Math.max(height * 0.20f, dp(48));
+                        if (!touchInDeadZone && ready) {
+                            handler.postDelayed(longPressRunnable, ViewConfiguration.getLongPressTimeout());
+                        }
                         startVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
                         WindowManager.LayoutParams lp = getWindow().getAttributes();
                         touchStartBrightnessRaw = lp.screenBrightness;
@@ -1737,10 +1815,22 @@ public class MainActivity extends Activity {
 
                     case MotionEvent.ACTION_MOVE:
                         if (touchInDeadZone) return true; // vùng chết: bỏ qua vuốt, chạm nhẹ vẫn bật/tắt nút điều khiển
+                        if (longPressActive) return true; // đang giữ để tua nhanh: ngón di chuyển cũng không làm gì
                         float dx = event.getX() - touchStartX;
                         float dy = touchStartY - event.getY();
-                        if (!isSwiping && Math.abs(dy) > touchSlop && Math.abs(dy) > Math.abs(dx)) {
-                            isSwiping = true;
+                        if (!isSwiping && !isSeekSwiping) {
+                            if (Math.abs(dx) > touchSlop || Math.abs(dy) > touchSlop) {
+                                handler.removeCallbacks(longPressRunnable); // đã di chuyển nên không phải giữ yên
+                            }
+                            if (Math.abs(dy) > touchSlop && Math.abs(dy) > Math.abs(dx)) {
+                                isSwiping = true;
+                            } else if (ready && SwipeSeek.isHorizontalStart(dx, dy, touchSlop)) {
+                                startSeekSwipe();
+                            }
+                        }
+                        if (isSeekSwiping) {
+                            updateSeekSwipe(dx, width);
+                            return true;
                         }
                         if (isSwiping) {
                             float leftZone = width * 0.3f;
@@ -1778,6 +1868,20 @@ public class MainActivity extends Activity {
 
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
+                        handler.removeCallbacks(longPressRunnable);
+                        if (longPressActive) { // nhả tay: về tốc độ cũ, không tính là một cú chạm
+                            longPressActive = false;
+                            endHoldBoost();
+                            isSwiping = false;
+                            touchInDeadZone = false;
+                            return true;
+                        }
+                        if (isSeekSwiping) {
+                            finishSeekSwipe(event.getActionMasked() == MotionEvent.ACTION_UP);
+                            isSwiping = false;
+                            touchInDeadZone = false;
+                            return true;
+                        }
                         if (touchInDeadZone) {
                             // Chỉ tính là chạm khi ngón gần như đứng yên; kéo xuống từ mép trên thì không làm gì
                             boolean still = Math.abs(event.getX() - touchStartX) <= touchSlop
@@ -1832,6 +1936,68 @@ public class MainActivity extends Activity {
             handleStageTap();
         }
     };
+
+    /** Giữ ngón yên khoảng nửa giây trên khung đang phát: phát 2x cho tới khi nhả tay. */
+    private final Runnable longPressRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!ready || !isPlayingNow() || isSwiping || isSeekSwiping) return;
+            longPressActive = true;
+            handler.removeCallbacks(singleTapRunnable);
+            tapGesture.reset();
+            holdBoost = true;
+            applyPlaybackSpeed();
+            hudLabel.setText(HOLD_HUD);
+            hudLabel.setVisibility(View.VISIBLE);
+            touchShield.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        }
+    };
+
+    private void endHoldBoost() {
+        if (!holdBoost) return;
+        holdBoost = false;
+        if (HOLD_HUD.contentEquals(hudLabel.getText())) hudLabel.setVisibility(View.GONE);
+        applyPlaybackSpeed();
+    }
+
+    private int mediaDurationMs() {
+        if (usingYtWeb) return Math.max(0, ytWebDurMs);
+        if (exoPlayer == null) return 0;
+        long d = exoPlayer.getDuration();
+        return d > 0 ? (int) Math.min(d, Integer.MAX_VALUE) : 0;
+    }
+
+    private void startSeekSwipe() {
+        isSeekSwiping = true;
+        handler.removeCallbacks(singleTapRunnable);
+        handler.removeCallbacks(seekChainEnd);
+        tapGesture.reset();
+        hudLabel.setVisibility(View.GONE);
+        seekSwipeStartMs = position();
+        seekSwipeTargetMs = seekSwipeStartMs;
+    }
+
+    private void updateSeekSwipe(float dx, int width) {
+        seekSwipeTargetMs = (int) SwipeSeek.targetMs(seekSwipeStartMs, dx, width, mediaDurationMs());
+        seekHint.setText(SwipeSeek.hint(seekSwipeStartMs, seekSwipeTargetMs));
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) seekHint.getLayoutParams();
+        lp.gravity = Gravity.CENTER;
+        lp.leftMargin = 0;
+        lp.rightMargin = 0;
+        seekHint.setLayoutParams(lp);
+        seekHint.setVisibility(View.VISIBLE);
+    }
+
+    /** Thả tay: tua tới chỗ đã chọn (apply = false khi hệ thống giành mất cử chỉ thì bỏ, không tua). */
+    private void finishSeekSwipe(boolean apply) {
+        isSeekSwiping = false;
+        seekHint.setVisibility(View.GONE);
+        if (apply && seekSwipeTargetMs != seekSwipeStartMs) {
+            boolean keepPlaying = isPlayingNow();
+            seek(seekSwipeTargetMs);
+            if (centerOverlay.getVisibility() == View.VISIBLE) showControlsTemporarily(keepPlaying);
+        }
+    }
 
     private final Runnable seekChainEnd = new Runnable() {
         @Override
@@ -2164,8 +2330,15 @@ public class MainActivity extends Activity {
         if (playHistory.size() > 50) playHistory.remove(0);
     }
 
-    /** Phần tiếp theo gần nhất của chuỗi nếu có, không thì video liên quan đầu tiên (không lấy tập trước). */
+    /**
+     * Video phát tiếp: đầu hàng đợi "Xem sau" nếu có; không thì phần tiếp theo gần nhất của chuỗi, không có nữa thì
+     * video liên quan đầu tiên (không lấy tập trước).
+     */
     private FbExtractor.RelatedItem nextRelated() {
+        WatchQueue.Entry queued = queue == null ? null : queue.first(currentId);
+        if (queued != null) {
+            return new FbExtractor.RelatedItem(queued.id, queued.url, queued.title, queued.thumbnail, queued.durationMs, true);
+        }
         return SeriesMemory.pickNext(relatedItems, currentId);
     }
 
@@ -2567,12 +2740,17 @@ public class MainActivity extends Activity {
         qualityButton.setText(label != null ? label : "HD");
     }
 
-    private float effectiveSpeed() {
+    /** Tốc độ người dùng đã chọn cho video này (không tính lúc đang giữ ngón để tua nhanh). */
+    private float userSpeed() {
         return currentIsMusic ? musicSpeed : playbackSpeed;
     }
 
+    private float effectiveSpeed() {
+        return holdBoost ? HOLD_SPEED : userSpeed();
+    }
+
     private String speedButtonText() {
-        return speedLabelFor(effectiveSpeed()) + (currentIsMusic ? " ♪" : "");
+        return speedLabelFor(userSpeed()) + (currentIsMusic ? " ♪" : "");
     }
 
     /** Đoán nhạc hay phim/truyện cho video đang xem (người dùng đã chọn tay thì theo lựa chọn đó). */
@@ -2601,7 +2779,7 @@ public class MainActivity extends Activity {
     private void askSpeed() {
         if (currentId == null) return;
         showControlsTemporarily(isPlayingNow());
-        final float now = effectiveSpeed();
+        final float now = userSpeed();
         int checked = 2;
         for (int i = 0; i < SPEEDS.length; i++) {
             if (Math.abs(SPEEDS[i] - now) < 0.01f) {
@@ -3019,7 +3197,7 @@ public class MainActivity extends Activity {
     private View searchCard(final YtExtractor.SearchItem item) {
         LinearLayout card = row(this);
         card.setBackground(pressable(this, PANEL, 12));
-        card.setPadding(dp(8), dp(8), dp(12), dp(8));
+        card.setPadding(dp(8), dp(8), dp(2), dp(8));
         card.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -3059,6 +3237,8 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams infoParams = new LinearLayout.LayoutParams(0, -2, 1);
         infoParams.leftMargin = dp(10);
         card.addView(info, infoParams);
+        card.addView(queueToggle(new WatchQueue.Entry(item.id, item.url(), item.title, item.thumbUrl(), item.durationMs)),
+                size(this, 36, 40, 0));
         return card;
     }
 
@@ -3139,6 +3319,7 @@ public class MainActivity extends Activity {
         savePosition();
         Store.Item item = store.item(id);
         if (item == null) return;
+        queue.remove(id); // video đã được phát thì rời hàng đợi
         if (sleepMode == SLEEP_END && !id.equals(currentId)) cancelSleep(true); // "hết video" chỉ áp cho video đang xem
         if (currentId != null && !id.equals(currentId) && !skippingBack) pushHistory(currentId);
         boolean stayFullscreen = autoNextOpening; // tự phát tiếp: đang xem toàn màn hình thì xem tiếp toàn màn hình
@@ -3312,13 +3493,13 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Một dòng video liên quan / phần tiếp theo: ảnh bìa bên trái (thời lượng ở góc ảnh), nhãn và tiêu đề bên phải.
-     * Dùng cho danh sách dọc và cho bảng danh sách tập khi xem ngang.
+     * Một dòng video liên quan / phần tiếp theo: ảnh bìa bên trái (thời lượng ở góc ảnh), nhãn và tiêu đề ở giữa,
+     * nút ＋ thêm vào hàng đợi ở cuối. Dùng cho danh sách dọc và cho bảng danh sách tập khi xem ngang.
      */
     private View relatedCard(final FbExtractor.RelatedItem item, boolean isYoutube, final boolean fromPanel) {
         LinearLayout card = row(this);
         card.setBackground(pressable(this, PANEL, 10));
-        card.setPadding(dp(8), dp(8), dp(12), dp(8));
+        card.setPadding(dp(8), dp(8), dp(2), dp(8));
         card.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -3327,21 +3508,7 @@ public class MainActivity extends Activity {
             }
         });
 
-        FrameLayout cover = new FrameLayout(this);
-        ImageView picture = new ImageView(this);
-        picture.setBackground(round(this, PANEL_HI, 8));
-        picture.setClipToOutline(true);
-        bindRelatedCover(item, isYoutube, picture);
-        cover.addView(picture, new FrameLayout.LayoutParams(-1, -1));
-        if (item.durationMs > 0) {
-            TextView dur = label(this, time((int) item.durationMs), 11, Color.WHITE);
-            dur.setBackground(round(this, 0xCC000000, 4));
-            dur.setPadding(dp(4), dp(1), dp(4), dp(1));
-            FrameLayout.LayoutParams durPos = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
-            durPos.setMargins(0, 0, dp(4), dp(4));
-            cover.addView(dur, durPos);
-        }
-        card.addView(cover, size(this, 100, 56, 0));
+        card.addView(coverView(item.id, item.thumbnail, isYoutube, item.durationMs), size(this, 100, 56, 0));
 
         LinearLayout info = column(this);
         TextView badge = label(this,
@@ -3358,30 +3525,118 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams infoParams = new LinearLayout.LayoutParams(0, -2, 1);
         infoParams.leftMargin = dp(10);
         card.addView(info, infoParams);
+
+        card.addView(queueToggle(new WatchQueue.Entry(item.id, item.url, item.title, item.thumbnail, item.durationMs)),
+                size(this, 36, 40, 0));
         return card;
     }
 
+    /** Ảnh bìa có ô thời lượng ở góc dưới phải, dùng cho danh sách tập, hàng đợi. */
+    private FrameLayout coverView(String id, String thumbnail, boolean isYoutube, long durationMs) {
+        FrameLayout cover = new FrameLayout(this);
+        ImageView picture = new ImageView(this);
+        picture.setBackground(round(this, PANEL_HI, 8));
+        picture.setClipToOutline(true);
+        bindCover(id, thumbnail, isYoutube, picture);
+        cover.addView(picture, new FrameLayout.LayoutParams(-1, -1));
+        if (durationMs > 0) {
+            TextView dur = label(this, time((int) durationMs), 11, Color.WHITE);
+            dur.setBackground(round(this, 0xCC000000, 4));
+            dur.setPadding(dp(4), dp(1), dp(4), dp(1));
+            FrameLayout.LayoutParams durPos = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
+            durPos.setMargins(0, 0, dp(4), dp(4));
+            cover.addView(dur, durPos);
+        }
+        return cover;
+    }
+
     /**
-     * Gắn ảnh bìa cho một dòng. Ưu tiên ảnh đã lưu trong máy (video từng mở, không tốn mạng), rồi địa chỉ ảnh đi kèm
-     * danh sách (Facebook), rồi ảnh dựng từ mã video (YouTube). Không có gì thì hiện ô xám có biểu tượng phát.
+     * Gắn ảnh bìa cho một video. Ưu tiên ảnh đã lưu trong máy (video từng mở, không tốn mạng), rồi địa chỉ ảnh đi kèm
+     * (Facebook), rồi ảnh dựng từ mã video (YouTube). Không có gì thì hiện ô xám có biểu tượng phát.
      */
-    private void bindRelatedCover(FbExtractor.RelatedItem item, boolean isYoutube, ImageView picture) {
-        if (item.id != null && item.id.matches("[A-Za-z0-9_-]{1,40}")) {
-            Bitmap saved = thumbnail(item.id);
+    private void bindCover(String id, String thumbnail, boolean isYoutube, ImageView picture) {
+        if (id != null && id.matches("[A-Za-z0-9_-]{1,40}")) {
+            Bitmap saved = thumbnail(id);
             if (saved != null) {
                 picture.setScaleType(ImageView.ScaleType.CENTER_CROP);
                 picture.setImageBitmap(saved);
                 return;
             }
         }
-        String url = item.thumbnail != null && item.thumbnail.startsWith("http") ? item.thumbnail
-                : (isYoutube ? YtExtractor.thumbUrlForId(item.id) : null);
+        String url = thumbnail != null && thumbnail.startsWith("http") ? thumbnail
+                : (isYoutube ? YtExtractor.thumbUrlForId(id) : null);
         if (url != null) {
             thumbs.load(url, picture);
             return;
         }
         picture.setScaleType(ImageView.ScaleType.CENTER);
         picture.setImageResource(R.drawable.ic_play);
+    }
+
+    // ---------------------------------------------------------------- hàng đợi "Xem sau"
+
+    /** Nút ＋ (thêm) / ✓ (đã trong hàng đợi) ở cuối dòng video; chạm để đổi qua lại. */
+    private TextView queueToggle(final WatchQueue.Entry entry) {
+        final TextView button = label(this, "", 22, DIM);
+        button.setGravity(Gravity.CENTER);
+        button.setTypeface(Typeface.DEFAULT_BOLD);
+        button.setBackground(pressable(this, 0, 20));
+        showQueueState(button, queue.contains(entry.id));
+        button.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (queue.contains(entry.id)) {
+                    queue.remove(entry.id);
+                    toast("Đã bỏ khỏi hàng đợi");
+                } else {
+                    int result = queue.add(entry);
+                    toast(result == WatchQueue.FULL ? "Hàng đợi đã đầy (tối đa " + WatchQueue.MAX + " video)"
+                            : "Đã thêm vào hàng đợi (" + queue.size() + ")");
+                }
+                showQueueState(button, queue.contains(entry.id));
+            }
+        });
+        return button;
+    }
+
+    private void showQueueState(TextView button, boolean queued) {
+        button.setText(queued ? "✓" : "+");
+        button.setTextColor(queued ? ACCENT : DIM);
+        button.setContentDescription(queued ? "Bỏ khỏi hàng đợi" : "Thêm vào hàng đợi xem sau");
+    }
+
+    /** Một dòng của mục "Hàng đợi" ở Trang chủ: chạm để phát ngay, ✕ để bỏ khỏi hàng đợi. */
+    private View queueCard(final WatchQueue.Entry entry) {
+        boolean isYoutube = YtExtractor.isYouTubeUrl(entry.url);
+        LinearLayout card = row(this);
+        card.setBackground(pressable(this, PANEL, 12));
+        card.setPadding(dp(8), dp(8), dp(2), dp(8));
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openLink(entry.url);
+            }
+        });
+        card.addView(coverView(entry.id, entry.thumbnail, isYoutube, entry.durationMs), size(this, 104, 58, 0));
+
+        LinearLayout info = column(this);
+        TextView title = label(this, FbExtractor.cleanTitle(entry.title), 14, TEXT);
+        title.setMaxLines(2);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(title);
+        info.addView(label(this, isYoutube ? "YouTube" : "Facebook", 12, DIM));
+        LinearLayout.LayoutParams infoParams = new LinearLayout.LayoutParams(0, -2, 1);
+        infoParams.leftMargin = dp(10);
+        card.addView(info, infoParams);
+
+        card.addView(icon(this, R.drawable.ic_close, 0, "Bỏ khỏi hàng đợi", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                queue.remove(entry.id);
+                refreshLibrary();
+            }
+        }), size(this, 36, 36, 0));
+        return card;
     }
 
     // ---------------------------------------------------------------- bảng danh sách tập (xem ngang)
@@ -3593,6 +3848,7 @@ public class MainActivity extends Activity {
                 .setMediaSourceFactory(new DefaultMediaSourceFactory(dataSourceFactory))
                 .setLoadControl(loadControl)
                 .setAudioAttributes(audioAttrs, true)
+                .setHandleAudioBecomingNoisy(true) // rút tai nghe thì tự dừng
                 .setWakeMode(C.WAKE_MODE_NETWORK)
                 .build();
 
@@ -3609,6 +3865,7 @@ public class MainActivity extends Activity {
             @Override
             public void onPlaybackStateChanged(int state) {
                 if (usingYtWeb) return;
+                setBuffering(state == Player.STATE_BUFFERING);
                 if (state == Player.STATE_BUFFERING) {
                     if (currentId != null && !playingLocal) {
                         String q = selectedQuality != null ? selectedQuality : "HD";
@@ -3649,6 +3906,7 @@ public class MainActivity extends Activity {
             @Override
             public void onPlayerError(PlaybackException error) {
                 if (usingYtWeb) return;
+                setBuffering(false);
                 ready = false;
                 if (currentId != null) resolved.remove(currentId);
                 sourceLabel.setTextColor(ERROR);
@@ -3665,8 +3923,12 @@ public class MainActivity extends Activity {
         if (centerOverlay != null) setStageOverlayVisible(false);
         handler.removeCallbacks(singleTapRunnable);
         handler.removeCallbacks(seekChainEnd);
+        handler.removeCallbacks(longPressRunnable);
         tapGesture.reset();
         if (seekHint != null) seekHint.setVisibility(View.GONE);
+        longPressActive = false;
+        isSeekSwiping = false;
+        holdBoost = false;
         showLoading(false);
 
         usingYtWeb = false;
@@ -3990,9 +4252,34 @@ public class MainActivity extends Activity {
             }
         }
         String platformName = isYtTab ? "YouTube" : "Facebook";
-        libraryHeader.setText(filtered.isEmpty()
+        String viewedTitle = filtered.isEmpty()
                 ? "Video " + platformName + " đã xem"
-                : "Video " + platformName + " đã xem (" + filtered.size() + ")");
+                : "Video " + platformName + " đã xem (" + filtered.size() + ")";
+        final List<WatchQueue.Entry> queued = queue.list();
+        if (queued.isEmpty()) {
+            libraryHeader.setText(viewedTitle);
+        } else {
+            // Hàng đợi nằm trên cùng, bên dưới là danh sách đã xem với tiêu đề riêng
+            libraryHeader.setText("Hàng đợi xem sau (" + queued.size() + ")");
+            LinearLayout top = row(this);
+            top.addView(pill(this, "Xóa hết hàng đợi", PANEL, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    confirm("Xóa hết " + queued.size() + " video khỏi hàng đợi?", new Runnable() {
+                        @Override
+                        public void run() {
+                            queue.clear();
+                            refreshLibrary();
+                        }
+                    });
+                }
+            }), size(this, -2, 34, 0));
+            libraryBox.addView(top, spaced(4));
+            for (WatchQueue.Entry entry : queued) libraryBox.addView(queueCard(entry), spaced(8));
+            TextView viewedHeader = label(this, viewedTitle, 13, DIM);
+            viewedHeader.setPadding(dp(2), dp(20), 0, 0);
+            libraryBox.addView(viewedHeader);
+        }
         if (filtered.isEmpty()) {
             TextView hint = label(this, "Chưa có video " + platformName + ". Dán link ở trên, hoặc trong app "
                     + platformName + " bấm Chia sẻ rồi chọn Mốc Video.", 14, DIM);
