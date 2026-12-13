@@ -67,6 +67,8 @@ android {
 dependencies {
     implementation 'androidx.media3:media3-exoplayer:1.5.1'
     implementation 'androidx.media3:media3-datasource:1.5.1'
+    // Gài script vào mọi khung của trang ngay khi bắt đầu tải (tab Web: trình phát video)
+    implementation 'androidx.webkit:webkit:1.12.1'
 
     // Hai dòng này chỉ dành cho unit test.
     testImplementation 'junit:junit:4.13.2'

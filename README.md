@@ -82,6 +82,7 @@ thì tự chép vào thư mục gốc của project.
 | `WebTab.java` | Tab Web: trình duyệt chặn quảng cáo, màn hình khóa |
 | `AdBlocker.java` | Tra danh sách tên miền quảng cáo, CSS ẩn khung quảng cáo |
 | `WebHistory.java` | Lịch sử duyệt web của tab Web (tối đa 500 trang, tìm theo tên/địa chỉ) |
+| `TapGesture.java` | Nhận ra chạm giữa, bấm đúp hai bên để tua và chạm tiếp để tua thêm (kiểm thử được bằng JUnit) |
 | `MediaKind.java` | Đoán nhạc hay phim/truyện để chọn tốc độ phát |
 | `NavGuard.java` | Quyết định chặn hay cho đi khi một trang tự nhảy sang web khác |
 | `TabLock.java` | Mật khẩu khóa tab Web (băm PBKDF2, chờ lâu dần khi gõ sai) |
@@ -97,6 +98,9 @@ Chỉ tải video bạn có quyền lưu.
 - **Nhớ tập**: khi xem video có số tập (tập/phần/part/ep/p N), app nhớ các tập cùng tên đã thấy. Chuyển từ tập 1 sang tập 2 thì tập 3, 4, 5 vẫn còn trong danh sách; YouTube còn tìm bù theo tên series. Tập có số lớn hơn là "Phần tiếp" (nút Tiếp phát tập gần nhất), tập nhỏ hơn hiện nhãn "Tập trước".
 - **Vùng chết khi vuốt**: 20% phía trên khung phát (ít nhất 48dp) không nhận vuốt chỉnh sáng, âm lượng, toàn màn hình; kéo thanh thông báo xuống thì độ sáng và âm lượng trả về như cũ.
 
+- **Bấm đúp để tua**: bấm đúp 40% bên trái khung phát để lùi 10 giây, 40% bên phải để tới 10 giây; chạm tiếp liền sau đó thì tua thêm 10 giây mỗi lần (hiện "20 giây »"...). Chạm một lần ở giữa vẫn bật/tắt nút điều khiển.
+- **Tự phát video tiếp theo**: nút "Tự phát: Bật/Tắt" ở góc trên bên phải khung phát (hiện cùng các nút điều khiển), nhớ lựa chọn. Bật thì hết video sẽ tự mở phần tiếp theo của phim, không có thì video liên quan đầu tiên, và đang xem toàn màn hình thì xem tiếp toàn màn hình. Hẹn giờ "hết video" vẫn dừng như cũ, không tự phát tiếp.
+
 ## Tốc độ phát
 
 Phim và truyện dùng tốc độ bạn chọn và nhớ cho lần sau. Nhạc (danh mục Âm nhạc của YouTube, kênh "- Topic" hoặc tiêu đề có từ như nhạc, lyrics, MV, remix) luôn bắt đầu ở 1x; chỉnh giữa chừng chỉ áp cho bài đang nghe. Đoán sai thì mở hộp Tốc độ phát và bấm "Đây là nhạc" hoặc "Không phải nhạc", app nhớ riêng cho video đó.
@@ -110,6 +114,7 @@ Tab thứ ba trên Trang chủ, mở web bằng WebView có chặn quảng cáo 
 - **Ẩn quảng cáo nổi**: tự ẩn lớp phủ trong suốt và biểu ngữ nổi của bên thứ ba (`moc_overlay.js`); menu ⋮ có "Ẩn quảng cáo nổi" để chạm vào quảng cáo cần ẩn, app nhớ cho trang đó (`moc_pick.js`).
 - **Khóa**: mở bằng vân tay/khuôn mặt trước, không được thì nhập mật khẩu. Tab khóa lại ngay khi rời app. Mật khẩu chỉ lưu dạng băm PBKDF2 trong máy; khóa này che tab Web chứ không mã hóa dữ liệu duyệt web.
 - **Lịch sử**: menu ⋮ → "Lịch sử duyệt web" xem các trang đã vào theo ngày, tìm theo tên hoặc địa chỉ, chạm để mở lại, ✕ để xóa từng mục, "Xóa tất cả". Lưu tối đa 500 trang ngay trên máy, có thể tắt bằng "Lưu lịch sử". Tab khóa lại thì hộp thoại lịch sử tự đóng. Lịch sử chỉ được che bằng khóa tab, không mã hóa.
+- **Video trên web**: chạm một lần vào mặt video chỉ hiện nút điều khiển của trang, không làm dừng (muốn dừng thì bấm nút dừng của trình phát); bấm đúp 40% trái/phải để tua 10 giây, chạm tiếp để tua thêm (`moc_player.js`). Script được gài bằng `androidx.webkit` (`addDocumentStartJavaScript`) vào mọi khung của trang nên cả trình phát nhúng từ trang khác cũng dùng được; WebView quá cũ không hỗ trợ thì chỉ áp cho khung chính. Video đã có thanh điều khiển sẵn của trình duyệt và trang YouTube được để nguyên. Menu ⋮ có "Video: chạm không dừng, bấm đúp tua" để tắt nếu trang nào đó cần chạm để dừng.
 - Cookie dùng chung với tab YouTube nên đăng nhập Google ở đây cũng là đăng nhập ở tab YouTube.
 
 Danh sách tên miền lấy từ [StevenBlack/hosts](https://github.com/StevenBlack/hosts) và [bigdargon/hostsVN](https://github.com/bigdargon/hostsVN) (quảng cáo Việt Nam), cùng giấy phép MIT.

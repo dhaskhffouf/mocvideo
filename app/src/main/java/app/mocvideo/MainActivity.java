@@ -105,6 +105,8 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "mocvideo_prefs";
     private static final String KEY_PLAYBACK_SPEED = "playback_speed";
     private static final String KEY_YT_BG_PLAY = "yt_background_play";
+    private static final String KEY_AUTO_NEXT = "auto_next";
+    private static final int SEEK_STEP_MS = 10000;
     private static final int REQ_BACKUP_EXPORT = 21, REQ_BACKUP_IMPORT = 22;
 
     private final Handler handler = new Handler();
@@ -191,6 +193,13 @@ public class MainActivity extends Activity {
     private float touchStartX, touchStartY, startBrightness;
     private float touchStartBrightnessRaw = -1f; // giá trị screenBrightness gốc (âm = theo hệ thống)
     private boolean touchInDeadZone;
+    // Bấm đúp hai bên khung video để tua
+    private final TapGesture tapGesture = new TapGesture(ViewConfiguration.getDoubleTapTimeout(), 750, 0.4f);
+    private TextView seekHint, autoNextButton;
+    // Tự phát video tiếp theo khi hết video
+    private boolean autoNext = true;
+    private String autoNextDoneFor; // video đã tự chuyển tiếp một lần (tránh chuyển lặp khi trang vẫn báo đứng ở cuối)
+    private boolean autoNextOpening; // đang tự mở video tiếp: giữ nguyên toàn màn hình
     private int startVolume, touchSlop;
     private boolean isSwiping;
 
@@ -238,6 +247,7 @@ public class MainActivity extends Activity {
         });
         playbackSpeed = prefs.getFloat(KEY_PLAYBACK_SPEED, 1.0f);
         ytBgPlayEnabled = prefs.getBoolean(KEY_YT_BG_PLAY, true);
+        autoNext = prefs.getBoolean(KEY_AUTO_NEXT, true);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
         initExoPlayer();
@@ -357,7 +367,7 @@ public class MainActivity extends Activity {
             String js = "(function(){"
                     + "var v=document.querySelector('video');"
                     + "if(!v)return '';"
-                    + (sleepMode == SLEEP_END ? JS_SLEEP_GUARD : "")
+                    + endGuardJs()
                     + (justLeft ? "if(v.muted)v.muted=false;if(v.paused&&!v.ended){try{v.play();}catch(e){}}" : "")
                     + "if(document.querySelector('.ad-showing'))return '';"
                     + JS_PAGE_VIDEO_ID
@@ -377,9 +387,8 @@ public class MainActivity extends Activity {
                         int d = o.optInt("dur", 0);
                         if (d > 0) ytWebDurMs = d;
                         if (!ready && d > 0) markYtReadyInBackground(); // vừa chuyển bài lúc chạy nền
-                        if (sleepMode == SLEEP_END && o.optBoolean("paused", false) && d > 0 && ytWebPosMs >= d - 1500) {
-                            fireSleep(true);
-                            return;
+                        if (o.optBoolean("paused", false) && d > 0 && ytWebPosMs >= d - 1500 && onVideoEnded()) {
+                            return; // hết video: đã dừng theo hẹn giờ hoặc đã chuyển sang video tiếp theo
                         }
                         boolean playing = !o.optBoolean("paused", false);
                         if (playing != ytWebPlaying) {
@@ -416,6 +425,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(hideControlsRunnable);
+        handler.removeCallbacks(singleTapRunnable);
+        handler.removeCallbacks(seekChainEnd);
         handler.removeCallbacks(bgIdleRunnable);
         handler.removeCallbacks(bgKeepAliveRunnable);
         handler.removeCallbacks(sleepTick);
@@ -1059,6 +1070,32 @@ public class MainActivity extends Activity {
 
         stage.addView(centerOverlay, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
 
+        // Số giây vừa tua khi bấm đúp, hiện ở bên vừa bấm
+        seekHint = label(this, "", 15, Color.WHITE);
+        seekHint.setTypeface(Typeface.DEFAULT_BOLD);
+        seekHint.setBackground(round(this, 0x99000000, 22));
+        seekHint.setPadding(dp(16), dp(9), dp(16), dp(9));
+        seekHint.setVisibility(View.GONE);
+        stage.addView(seekHint, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL | Gravity.LEFT));
+
+        // Nút bật/tắt tự phát video tiếp theo, ở góc trên bên phải như YouTube; hiện cùng các nút điều khiển
+        autoNextButton = pill(this, "", 0x88000000, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleAutoNext();
+            }
+        });
+        autoNextButton.setTextSize(13);
+        autoNextButton.setTextColor(Color.WHITE);
+        autoNextButton.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_next, 0, 0, 0);
+        autoNextButton.setPadding(dp(8), 0, dp(12), 0);
+        autoNextButton.setVisibility(View.GONE);
+        FrameLayout.LayoutParams autoNextParams = new FrameLayout.LayoutParams(-2, dp(34), Gravity.TOP | Gravity.RIGHT);
+        autoNextParams.topMargin = dp(8);
+        autoNextParams.rightMargin = dp(8);
+        stage.addView(autoNextButton, autoNextParams);
+        updateAutoNextButton();
+
         setupStageTouch();
         screen.addView(stage, new LinearLayout.LayoutParams(-1, dp(220)));
 
@@ -1301,7 +1338,7 @@ public class MainActivity extends Activity {
                 + "  var ad = document.querySelector('.ad-showing');"
                 + "  var v = document.querySelector('video');"
                 + "  if (!v) return '';"
-                + (sleepMode == SLEEP_END ? "  " + JS_SLEEP_GUARD : "")
+                + "  " + endGuardJs()
                 + "  if (ad && v.duration && isFinite(v.duration)) { v.currentTime = v.duration; return JSON.stringify({ad:1}); }"
                 + "  var playBtn = document.querySelector('.ytp-large-play-button,button[aria-label*=\"Phát\"],button[aria-label*=\"Play\"]');"
                 + "  if (v.paused && playBtn && v.currentTime === 0) { try { playBtn.click(); } catch(e){} }"
@@ -1404,8 +1441,8 @@ public class MainActivity extends Activity {
                     if (ytWebPlaying != showingPause) {
                         syncPlayState(ytWebPlaying, false);
                     }
-                    if (sleepMode == SLEEP_END && ready && paused && dur > 0 && cur >= dur - 1500) {
-                        fireSleep(true);
+                    if (ready && paused && dur > 0 && cur >= dur - 1500) {
+                        onVideoEnded();
                     }
                 } catch (Exception ignored) {
                 }
@@ -1720,7 +1757,7 @@ public class MainActivity extends Activity {
                             // Chỉ tính là chạm khi ngón gần như đứng yên; kéo xuống từ mép trên thì không làm gì
                             boolean still = Math.abs(event.getX() - touchStartX) <= touchSlop
                                     && Math.abs(event.getY() - touchStartY) <= touchSlop;
-                            if (event.getActionMasked() == MotionEvent.ACTION_UP && still) handleStageTap();
+                            if (event.getActionMasked() == MotionEvent.ACTION_UP && still) onStageTap(event.getX(), width);
                             touchInDeadZone = false;
                             isSwiping = false;
                             return true;
@@ -1751,7 +1788,10 @@ public class MainActivity extends Activity {
                                 }
                             }
                         } else if (event.getActionMasked() == MotionEvent.ACTION_UP) {
-                            handleStageTap();
+                            boolean still = Math.abs(event.getX() - touchStartX) <= touchSlop * 2
+                                    && Math.abs(event.getY() - touchStartY) <= touchSlop * 2;
+                            if (still) onStageTap(event.getX(), width);
+                            else handleStageTap();
                         }
                         isSwiping = false;
                         return true;
@@ -1759,6 +1799,64 @@ public class MainActivity extends Activity {
                 return false;
             }
         });
+    }
+
+    private final Runnable singleTapRunnable = new Runnable() {
+        @Override
+        public void run() {
+            handleStageTap();
+        }
+    };
+
+    private final Runnable seekChainEnd = new Runnable() {
+        @Override
+        public void run() {
+            tapGesture.endChain();
+            if (seekHint != null) seekHint.setVisibility(View.GONE);
+        }
+    };
+
+    /**
+     * Chạm nhẹ lên khung video. Ở giữa thì bật/tắt nút điều khiển ngay. Ở hai bên (40% trái, 40% phải) thì chờ
+     * một chút: chạm thêm lần nữa là bấm đúp, tua lùi/tới 10 giây; chạm tiếp liền sau đó thì tua thêm 10 giây mỗi lần.
+     */
+    private void onStageTap(float x, int width) {
+        handler.removeCallbacks(singleTapRunnable);
+        if (!ready) {
+            tapGesture.reset();
+            handleStageTap();
+            return;
+        }
+        switch (tapGesture.tap(x, width, SystemClock.uptimeMillis())) {
+            case TapGesture.CENTER:
+                handleStageTap();
+                break;
+            case TapGesture.SEEK_BACK:
+                stageSeekTap(-1);
+                break;
+            case TapGesture.SEEK_FORWARD:
+                stageSeekTap(1);
+                break;
+            default:
+                handler.postDelayed(singleTapRunnable, ViewConfiguration.getDoubleTapTimeout());
+                break;
+        }
+    }
+
+    private void stageSeekTap(int side) {
+        boolean keepPlaying = isPlayingNow();
+        seek(position() + side * SEEK_STEP_MS);
+        int seconds = tapGesture.chainCount() * SEEK_STEP_MS / 1000;
+        seekHint.setText(side < 0 ? "« " + seconds + " giây" : seconds + " giây »");
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) seekHint.getLayoutParams();
+        lp.gravity = Gravity.CENTER_VERTICAL | (side < 0 ? Gravity.LEFT : Gravity.RIGHT);
+        lp.leftMargin = dp(28);
+        lp.rightMargin = dp(28);
+        seekHint.setLayoutParams(lp);
+        seekHint.setVisibility(View.VISIBLE);
+        handler.removeCallbacks(seekChainEnd);
+        handler.postDelayed(seekChainEnd, 750);
+        if (centerOverlay.getVisibility() == View.VISIBLE) showControlsTemporarily(keepPlaying);
     }
 
     private void handleStageTap() {
@@ -1775,7 +1873,7 @@ public class MainActivity extends Activity {
                 && (!fullscreen || controls.getVisibility() == View.VISIBLE);
         if (isOverlayShowing) {
             handler.removeCallbacks(hideControlsRunnable);
-            centerOverlay.setVisibility(View.GONE);
+            setStageOverlayVisible(false);
             if (fullscreen) {
                 controls.setVisibility(View.GONE);
             }
@@ -1788,7 +1886,7 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             if (ready && isPlayingNow() && !dragging) {
-                centerOverlay.setVisibility(View.GONE);
+                setStageOverlayVisible(false);
                 if (fullscreen) {
                     controls.setVisibility(View.GONE);
                 }
@@ -1798,12 +1896,17 @@ public class MainActivity extends Activity {
 
     private void showControlsTemporarily(boolean isPlaying) {
         centerPlayButton.setImageResource(isPlaying ? R.drawable.ic_pause : R.drawable.ic_play);
-        centerOverlay.setVisibility(View.VISIBLE);
+        setStageOverlayVisible(true);
         controls.setVisibility(View.VISIBLE);
         handler.removeCallbacks(hideControlsRunnable);
         if (isPlaying) {
             handler.postDelayed(hideControlsRunnable, 2000);
         }
+    }
+
+    private void setStageOverlayVisible(boolean show) {
+        centerOverlay.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (autoNextButton != null) autoNextButton.setVisibility(show ? View.VISIBLE : View.GONE);
     }
 
     private void syncPlayState(boolean isPlaying, boolean showOverlay) {
@@ -2037,6 +2140,58 @@ public class MainActivity extends Activity {
     /** Phần tiếp theo gần nhất của chuỗi nếu có, không thì video liên quan đầu tiên (không lấy tập trước). */
     private FbExtractor.RelatedItem nextRelated() {
         return SeriesMemory.pickNext(relatedItems, currentId);
+    }
+
+    private void toggleAutoNext() {
+        autoNext = !autoNext;
+        prefs.edit().putBoolean(KEY_AUTO_NEXT, autoNext).apply();
+        updateAutoNextButton();
+        showControlsTemporarily(isPlayingNow());
+        toast(autoNext ? "Tự phát video tiếp theo: BẬT (ưu tiên phần tiếp của phim)"
+                : "Tự phát video tiếp theo: TẮT (hết video thì dừng)");
+    }
+
+    private void updateAutoNextButton() {
+        if (autoNextButton == null) return;
+        autoNextButton.setText(autoNext ? "Tự phát: Bật" : "Tự phát: Tắt");
+        autoNextButton.setBackground(pressable(this, autoNext ? 0xcc2f6fe0 : 0x88000000, 20));
+        autoNextButton.setContentDescription(autoNext ? "Tự phát video tiếp theo đang bật, bấm để tắt"
+                : "Tự phát video tiếp theo đang tắt, bấm để bật");
+    }
+
+    /**
+     * Video đang xem vừa hết. Hẹn giờ "hết video" thì dừng; bật tự phát thì mở phần tiếp theo (không có thì video
+     * liên quan đầu tiên). Trả về true nếu đã dừng hoặc đã chuyển video.
+     */
+    private boolean onVideoEnded() {
+        if (currentId == null) return false;
+        if (sleepMode == SLEEP_END) {
+            fireSleep(true);
+            return true;
+        }
+        if (!autoNext || currentId.equals(autoNextDoneFor)) return false;
+        autoNextDoneFor = currentId;
+        FbExtractor.RelatedItem next = nextRelated();
+        if (next == null) {
+            toast("Hết video. Chưa có video tiếp theo để tự phát");
+            return false;
+        }
+        toast("Tự phát tiếp: " + FbExtractor.cleanTitle(next.title));
+        autoNextOpening = fullscreen;
+        skipNext();
+        return true;
+    }
+
+    /**
+     * Có giữ video YouTube lại ở cuối (không để trang tự phát video khác) không: có khi hẹn giờ "hết video", khi tắt
+     * tự phát, hoặc khi app đã có video tiếp theo để phát. Bật tự phát mà app chưa có gì thì để YouTube tự chọn.
+     */
+    private boolean wantEndGuard() {
+        return sleepMode == SLEEP_END || !autoNext || nextRelated() != null;
+    }
+
+    private String endGuardJs() {
+        return wantEndGuard() ? JS_SLEEP_GUARD : "window.__mocSleepEnd=0;";
     }
 
     private void skipNext() {
@@ -2957,7 +3112,9 @@ public class MainActivity extends Activity {
         if (item == null) return;
         if (sleepMode == SLEEP_END && !id.equals(currentId)) cancelSleep(true); // "hết video" chỉ áp cho video đang xem
         if (currentId != null && !id.equals(currentId) && !skippingBack) pushHistory(currentId);
-        if (fullscreen) setFullscreen(false);
+        boolean stayFullscreen = autoNextOpening; // tự phát tiếp: đang xem toàn màn hình thì xem tiếp toàn màn hình
+        autoNextOpening = false;
+        if (fullscreen && !stayFullscreen) setFullscreen(false);
         openSequence++;
         sourceSequence++;
         resetOpenButton();
@@ -3287,7 +3444,7 @@ public class MainActivity extends Activity {
                     autoPlay = false;
                 } else if (state == Player.STATE_ENDED) {
                     syncPlayState(false, true);
-                    if (sleepMode == SLEEP_END) fireSleep(true);
+                    onVideoEnded();
                 }
             }
 
@@ -3314,7 +3471,11 @@ public class MainActivity extends Activity {
     private void stopPlayer() {
         ready = false;
         handler.removeCallbacks(hideControlsRunnable);
-        if (centerOverlay != null) centerOverlay.setVisibility(View.GONE);
+        if (centerOverlay != null) setStageOverlayVisible(false);
+        handler.removeCallbacks(singleTapRunnable);
+        handler.removeCallbacks(seekChainEnd);
+        tapGesture.reset();
+        if (seekHint != null) seekHint.setVisibility(View.GONE);
         showLoading(false);
 
         usingYtWeb = false;
@@ -3406,6 +3567,7 @@ public class MainActivity extends Activity {
 
     private void seek(int ms) {
         if (!ready) return;
+        autoNextDoneFor = null; // tua lại thì lần hết video sau vẫn tự phát tiếp
         if (usingYtWeb) {
             int dur = ytWebDurMs;
             ms = Math.max(0, dur > 0 ? Math.min(ms, dur) : ms);

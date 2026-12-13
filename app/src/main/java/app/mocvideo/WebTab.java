@@ -45,6 +45,10 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.webkit.ScriptHandler;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
+
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
@@ -53,6 +57,7 @@ import java.io.InputStream;
 import java.security.SecureRandom;
 import java.net.URLEncoder;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -67,7 +72,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class WebTab extends LinearLayout {
     private static final String PREF_FILE = "mocvideo_web";
     private static final String K_DESKTOP = "desktop", K_ENGINE = "engine", K_ALLOW = "ad_allow", K_ASKED = "lock_asked",
-            K_GUARD = "nav_guard", K_HISTORY = "history", K_HISTORY_ON = "history_on", HIDE_PREFIX = "hide:";
+            K_GUARD = "nav_guard", K_HISTORY = "history", K_HISTORY_ON = "history_on", K_PLAYER_TOUCH = "player_touch",
+            HIDE_PREFIX = "hide:";
     private static final String START_PAGE = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
             + "<style>body{background:#0f1116;color:#8f97a8;font:16px sans-serif;display:flex;align-items:center;"
             + "justify-content:center;height:100vh;margin:0;text-align:center;line-height:1.6}</style></head>"
@@ -116,7 +122,9 @@ final class WebTab extends LinearLayout {
     };
     private long lastTouchAt;
     private int popupsPending;
-    private volatile String overlayJs = "", pickJs = "";
+    private volatile String overlayJs = "", pickJs = "", playerJs = "";
+    private ScriptHandler playerHandler; // lần gài script trình phát; null = chưa gài hoặc máy không hỗ trợ gài trước khi trang chạy
+    private boolean playerAtStart;
     private String hideScript = "";
     private boolean picking;
     private String pickNonce = "";
@@ -151,6 +159,13 @@ final class WebTab extends LinearLayout {
                 adBlocker.load(WebTab.this.activity.getApplicationContext());
                 overlayJs = readAsset("moc_overlay.js");
                 pickJs = readAsset("moc_pick.js");
+                playerJs = readAsset("moc_player.js");
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        installPlayerScript();
+                    }
+                });
             }
         }.start();
     }
@@ -575,6 +590,8 @@ final class WebTab extends LinearLayout {
         body.removeView(web);
         web.destroy();
         web = createWebView();
+        playerHandler = null;
+        installPlayerScript();
         body.addView(web, Math.max(0, index), new FrameLayout.LayoutParams(-1, -1));
         if (locked) web.setVisibility(View.INVISIBLE);
         loadStartPage();
@@ -587,7 +604,37 @@ final class WebTab extends LinearLayout {
     private void injectCosmetic(WebView view) {
         String js = hideScript; // phần tử người dùng đã chọn ẩn thì luôn áp dụng
         if (!adsOffHere()) js = AdBlocker.COSMETIC_JS + "\n" + overlayJs + "\n" + js;
+        // Máy không gài được script trước khi trang chạy thì chèn như các script khác (chỉ khung chính của trang)
+        if (!playerAtStart && playerTouchOn()) js = playerJs + "\n" + js;
         if (!js.isEmpty()) view.evaluateJavascript(js, null);
+    }
+
+    private boolean playerTouchOn() {
+        return prefs.getBoolean(K_PLAYER_TOUCH, true);
+    }
+
+    /**
+     * Gài script trình phát video (chạm không dừng, bấm đúp tua) để chạy ở mọi khung ngay khi trang bắt đầu tải,
+     * kể cả khung trình phát nhúng từ trang khác (nơi nhiều trang phim đặt trình phát). Gài lại khi bật/tắt trong menu.
+     */
+    private void installPlayerScript() {
+        if (playerHandler != null) {
+            try {
+                playerHandler.remove();
+            } catch (Exception ignored) {
+            }
+            playerHandler = null;
+        }
+        playerAtStart = false;
+        if (web == null || playerJs.isEmpty() || !playerTouchOn()) return;
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                playerHandler = WebViewCompat.addDocumentStartJavaScript(web, playerJs, Collections.singleton("*"));
+                playerAtStart = true;
+            }
+        } catch (Exception ignored) {
+            playerAtStart = false;
+        }
     }
 
     private void pauseMedia() {
@@ -1181,6 +1228,18 @@ final class WebTab extends LinearLayout {
                 prefs.edit().putBoolean(K_GUARD, !guard).apply();
                 web.getSettings().setSupportMultipleWindows(!guard);
                 toast(guard ? "Đã tắt chặn nhảy trang" : "Đã bật chặn nhảy trang");
+            }
+        });
+        final boolean playerOn = playerTouchOn();
+        labels.add("Video: chạm không dừng, bấm đúp tua: " + (playerOn ? "BẬT" : "TẮT") + " (bấm để " + (playerOn ? "tắt" : "bật") + ")");
+        actions.add(new Runnable() {
+            @Override
+            public void run() {
+                prefs.edit().putBoolean(K_PLAYER_TOUCH, !playerOn).apply();
+                installPlayerScript();
+                web.reload();
+                toast(playerOn ? "Đã tắt: chạm vào video sẽ dừng/phát như trang quy định"
+                        : "Đã bật: chạm vào video chỉ hiện nút, bấm đúp trái/phải để tua 10 giây");
             }
         });
         labels.add("Cập nhật danh sách chặn quảng cáo (" + adBlocker.size() + " tên miền)");
