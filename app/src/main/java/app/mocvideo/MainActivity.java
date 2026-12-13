@@ -3311,11 +3311,14 @@ public class MainActivity extends Activity {
         }.start();
     }
 
-    /** Một dòng video liên quan / phần tiếp theo: dùng cho danh sách dọc và cho bảng danh sách tập khi xem ngang. */
+    /**
+     * Một dòng video liên quan / phần tiếp theo: ảnh bìa bên trái (thời lượng ở góc ảnh), nhãn và tiêu đề bên phải.
+     * Dùng cho danh sách dọc và cho bảng danh sách tập khi xem ngang.
+     */
     private View relatedCard(final FbExtractor.RelatedItem item, boolean isYoutube, final boolean fromPanel) {
         LinearLayout card = row(this);
         card.setBackground(pressable(this, PANEL, 10));
-        card.setPadding(dp(12), dp(10), dp(12), dp(10));
+        card.setPadding(dp(8), dp(8), dp(12), dp(8));
         card.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -3323,24 +3326,62 @@ public class MainActivity extends Activity {
                 else openLink(item.url);
             }
         });
+
+        FrameLayout cover = new FrameLayout(this);
+        ImageView picture = new ImageView(this);
+        picture.setBackground(round(this, PANEL_HI, 8));
+        picture.setClipToOutline(true);
+        bindRelatedCover(item, isYoutube, picture);
+        cover.addView(picture, new FrameLayout.LayoutParams(-1, -1));
+        if (item.durationMs > 0) {
+            TextView dur = label(this, time((int) item.durationMs), 11, Color.WHITE);
+            dur.setBackground(round(this, 0xCC000000, 4));
+            dur.setPadding(dp(4), dp(1), dp(4), dp(1));
+            FrameLayout.LayoutParams durPos = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
+            durPos.setMargins(0, 0, dp(4), dp(4));
+            cover.addView(dur, durPos);
+        }
+        card.addView(cover, size(this, 100, 56, 0));
+
+        LinearLayout info = column(this);
         TextView badge = label(this,
                 item.isNextPart ? "Phần tiếp" : (item.isPrevPart ? "Tập trước" : "Liên quan"),
                 11, item.isNextPart ? (isYoutube ? 0xFFEA4335 : ACCENT) : DIM);
         badge.setTypeface(Typeface.DEFAULT_BOLD);
-        badge.setPadding(0, 0, dp(8), 0);
-        card.addView(badge);
+        badge.setPadding(0, 0, 0, dp(2));
+        info.addView(badge);
 
         TextView name = label(this, item.title, 13, TEXT);
         name.setMaxLines(2);
         name.setEllipsize(TextUtils.TruncateAt.END);
-        card.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
-
-        if (item.durationMs > 0) {
-            TextView dur = label(this, time((int) item.durationMs), 11, DIM);
-            dur.setPadding(dp(8), 0, 0, 0);
-            card.addView(dur);
-        }
+        info.addView(name);
+        LinearLayout.LayoutParams infoParams = new LinearLayout.LayoutParams(0, -2, 1);
+        infoParams.leftMargin = dp(10);
+        card.addView(info, infoParams);
         return card;
+    }
+
+    /**
+     * Gắn ảnh bìa cho một dòng. Ưu tiên ảnh đã lưu trong máy (video từng mở, không tốn mạng), rồi địa chỉ ảnh đi kèm
+     * danh sách (Facebook), rồi ảnh dựng từ mã video (YouTube). Không có gì thì hiện ô xám có biểu tượng phát.
+     */
+    private void bindRelatedCover(FbExtractor.RelatedItem item, boolean isYoutube, ImageView picture) {
+        if (item.id != null && item.id.matches("[A-Za-z0-9_-]{1,40}")) {
+            Bitmap saved = thumbnail(item.id);
+            if (saved != null) {
+                picture.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                picture.setImageBitmap(saved);
+                return;
+            }
+        }
+        String url = item.thumbnail != null && item.thumbnail.startsWith("http") ? item.thumbnail
+                : (isYoutube ? YtExtractor.thumbUrlForId(item.id) : null);
+        if (url != null) {
+            thumbs.load(url, picture);
+            return;
+        }
+        picture.setScaleType(ImageView.ScaleType.CENTER);
+        picture.setImageResource(R.drawable.ic_play);
     }
 
     // ---------------------------------------------------------------- bảng danh sách tập (xem ngang)

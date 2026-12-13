@@ -151,4 +151,15 @@ public class YtSearchTest {
         assertTrue(YtExtractor.suggest(null).isEmpty());
         assertTrue(YtExtractor.suggest(" a ").isEmpty());
     }
+
+    @Test
+    public void thumbUrlIsBuiltFromElevenCharVideoId() {
+        assertEquals("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg", YtExtractor.thumbUrlForId("dQw4w9WgXcQ"));
+        assertEquals("https://i.ytimg.com/vi/a-_B1c2D3e4/mqdefault.jpg", YtExtractor.thumbUrlForId("a-_B1c2D3e4"));
+        assertNull(YtExtractor.thumbUrlForId(null));
+        assertNull(YtExtractor.thumbUrlForId(""));
+        assertNull(YtExtractor.thumbUrlForId("1234567890")); // thiếu ký tự
+        assertNull(YtExtractor.thumbUrlForId("1234567890123")); // và thừa ký tự (id Facebook)
+        assertNull(YtExtractor.thumbUrlForId("dQw4w9WgXc/")); // ký tự lạ không lọt vào địa chỉ
+    }
 }

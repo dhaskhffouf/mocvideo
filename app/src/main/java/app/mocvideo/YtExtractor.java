@@ -60,6 +60,12 @@ public final class YtExtractor {
         return null;
     }
 
+    /** Ảnh bìa cỡ vừa (320x180) dựng từ mã video 11 ký tự; mã lạ hoặc rỗng thì trả null. */
+    public static String thumbUrlForId(String id) {
+        if (id == null || !id.matches("[A-Za-z0-9_-]{11}")) return null;
+        return "https://i.ytimg.com/vi/" + id + "/mqdefault.jpg";
+    }
+
     public static String videoIdFromUrl(String url) {
         if (url == null) return null;
         Matcher m = VIDEO_ID.matcher(url);
