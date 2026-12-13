@@ -6,8 +6,13 @@ import android.graphics.Color;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -77,6 +82,65 @@ final class Ui {
         view.setContentDescription(description);
         view.setOnClickListener(listener);
         return view;
+    }
+
+    /**
+     * Gắn nút ✕ vào bên phải ô nhập: chạm thì xóa hết chữ và giữ bàn phím để gõ tiếp. Nút chỉ hiện khi ô có chữ;
+     * onlyWhenFocused = true thì còn phải đang được chọn (ô địa chỉ, nơi chữ là địa chỉ trang đang xem). Chữ trong ô
+     * chừa chỗ cho nút nên không bị che. Trả về khung chứa: thêm khung này vào bố cục thay cho ô nhập.
+     */
+    static FrameLayout withClearButton(final Context context, final EditText field, final boolean onlyWhenFocused) {
+        final int basePaddingRight = field.getPaddingRight();
+        final int buttonWidth = dp(context, 36);
+        FrameLayout box = new FrameLayout(context);
+        box.addView(field, new FrameLayout.LayoutParams(-1, -1));
+
+        final ImageView clear = icon(context, R.drawable.ic_close, 0, "Xóa chữ đã nhập", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                field.setText("");
+                field.requestFocus();
+                InputMethodManager imm = (InputMethodManager) context.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.showSoftInput(field, 0);
+            }
+        });
+        clear.setVisibility(View.GONE);
+        box.addView(clear, new FrameLayout.LayoutParams(buttonWidth, -1, Gravity.END | Gravity.CENTER_VERTICAL));
+
+        final Runnable update = new Runnable() {
+            @Override
+            public void run() {
+                boolean show = field.getText().length() > 0 && (!onlyWhenFocused || field.hasFocus());
+                if ((clear.getVisibility() == View.VISIBLE) == show) return;
+                clear.setVisibility(show ? View.VISIBLE : View.GONE);
+                field.setPadding(field.getPaddingLeft(), field.getPaddingTop(),
+                        basePaddingRight + (show ? buttonWidth : 0), field.getPaddingBottom());
+            }
+        };
+        field.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable e) {
+                update.run();
+            }
+        });
+        final View.OnFocusChangeListener previous = field.getOnFocusChangeListener();
+        field.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                if (previous != null) previous.onFocusChange(v, hasFocus);
+                update.run();
+            }
+        });
+        update.run();
+        return box;
     }
 
     /** Kích thước tính bằng dp; -1 = lấp đầy, -2 = vừa nội dung. */

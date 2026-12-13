@@ -211,7 +211,7 @@ final class WebTab extends LinearLayout {
         });
         LinearLayout.LayoutParams addressParams = new LinearLayout.LayoutParams(0, dp(activity, 40), 1);
         addressParams.leftMargin = dp(activity, 6);
-        bar.addView(address, addressParams);
+        bar.addView(withClearButton(activity, address, true), addressParams);
 
         bar.addView(iconButton("↻", new OnClickListener() {
             @Override
@@ -664,7 +664,7 @@ final class WebTab extends LinearLayout {
         search.setHintTextColor(DIM);
         search.setBackground(round(activity, PANEL, 20));
         search.setPadding(dp(activity, 16), 0, dp(activity, 16), 0);
-        box.addView(search, new LinearLayout.LayoutParams(-1, dp(activity, 40)));
+        box.addView(withClearButton(activity, search, false), new LinearLayout.LayoutParams(-1, dp(activity, 40)));
 
         final LinearLayout list = column(activity);
         android.widget.ScrollView scroll = new android.widget.ScrollView(activity);

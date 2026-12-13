@@ -903,7 +903,7 @@ public class MainActivity extends Activity {
                 if (!hasFocus) hideSuggestions();
             }
         });
-        inputRow.addView(linkInput, new LinearLayout.LayoutParams(0, dp(40), 1));
+        inputRow.addView(withClearButton(this, linkInput, false), new LinearLayout.LayoutParams(0, dp(40), 1));
         inputRow.addView(pill(this, "Dán", PANEL, new View.OnClickListener() {
             @Override
             public void onClick(View v) {

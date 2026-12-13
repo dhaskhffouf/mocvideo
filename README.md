@@ -71,7 +71,7 @@ thì tự chép vào thư mục gốc của project.
 | File (trong `app/src/main/java/app/mocvideo`) | Việc làm |
 |---|---|
 | `MainActivity.java` | Màn Trang chủ và màn xem, trình phát, mốc thời gian |
-| `Ui.java` | Màu sắc và nút bấm dùng chung |
+| `Ui.java` | Màu sắc, nút bấm và nút ✕ xóa chữ cho ô nhập dùng chung |
 | `FbExtractor.java` | Đọc link video từ trang Facebook (**sửa ở đây khi Facebook đổi trang**) |
 | `YtExtractor.java` | Thông tin video, gợi ý và tìm kiếm YouTube (không cần khóa API) |
 | `ThumbLoader.java` | Tải ảnh bìa nhỏ cho danh sách kết quả, giữ trong bộ nhớ |
@@ -97,6 +97,7 @@ Chỉ tải video bạn có quyền lưu.
 
 - **Tìm YouTube**: ở tab YouTube, ô phía trên nhận cả link lẫn từ khóa. Link thì mở thẳng, chữ thường thì tìm và hiện danh sách kết quả (nút "Xem thêm", "Đóng kết quả" để về thư viện). Kết quả có ảnh bìa và thời lượng, bỏ quảng cáo, Shorts, kênh và danh sách phát. Gõ từ 2 chữ trở lên thì hiện gợi ý từ khóa bên dưới ô nhập (lấy từ `suggestqueries.google.com`), chạm một gợi ý là tìm ngay.
 - **Nhớ tập**: khi xem video có số tập (tập/phần/part/ep/p N), app nhớ các tập cùng tên đã thấy. Chuyển từ tập 1 sang tập 2 thì tập 3, 4, 5 vẫn còn trong danh sách; YouTube còn tìm bù theo tên series. Tập có số lớn hơn là "Phần tiếp" (nút Tiếp phát tập gần nhất), tập nhỏ hơn hiện nhãn "Tập trước".
+- **Nút ✕ xóa chữ**: ba ô nhập (ô dán link/tìm kiếm ở Trang chủ, ô địa chỉ tab Web, ô "Tìm trong lịch sử") có nút ✕ ở bên phải khi trong ô có chữ; chạm là xóa hết và bàn phím vẫn mở để gõ tiếp. Ô địa chỉ tab Web chỉ hiện ✕ khi đang chọn ô để gõ, vì lúc không gõ ô chứa địa chỉ trang đang xem. Xóa chữ ở ô Trang chủ thì gợi ý từ khóa thu lại, kết quả tìm đang hiện vẫn giữ cho tới khi bấm "Đóng kết quả".
 - **Vùng chết khi vuốt**: 20% phía trên khung phát (ít nhất 48dp) không nhận vuốt chỉnh sáng, âm lượng, toàn màn hình; kéo thanh thông báo xuống thì độ sáng và âm lượng trả về như cũ.
 
 - **Bấm đúp để tua**: bấm đúp 40% bên trái khung phát để lùi 10 giây, 40% bên phải để tới 10 giây; chạm tiếp liền sau đó thì tua thêm 10 giây mỗi lần (hiện "20 giây »"...). Chạm một lần ở giữa vẫn bật/tắt nút điều khiển.
