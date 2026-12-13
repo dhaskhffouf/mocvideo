@@ -195,7 +195,14 @@ public class MainActivity extends Activity {
     private boolean touchInDeadZone;
     // Bấm đúp hai bên khung video để tua
     private final TapGesture tapGesture = new TapGesture(ViewConfiguration.getDoubleTapTimeout(), 750, 0.4f);
-    private TextView seekHint, autoNextButton;
+    private TextView seekHint, episodesButton, episodesTitle;
+    private AutoNextSwitch autoNextSwitch;
+    // Bảng "Danh sách tập" trượt từ bên phải khi xem toàn màn hình (ngang)
+    private FrameLayout episodesLayer;
+    private LinearLayout episodesPanel, episodesList;
+    private View episodesScrim;
+    private boolean episodesOpen;
+    private boolean relatedLoading, relatedYoutube; // trạng thái tải danh sách liên quan, dùng cho bảng danh sách tập
     // Tự phát video tiếp theo khi hết video
     private boolean autoNext = true;
     private String autoNextDoneFor; // video đã tự chuyển tiếp một lần (tránh chuyển lặp khi trang vẫn báo đứng ở cuối)
@@ -459,7 +466,8 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (fullscreen) setFullscreen(false);
+        if (episodesOpen) closeEpisodes(true); // Back đóng bảng danh sách tập trước, bấm tiếp mới thoát toàn màn hình
+        else if (fullscreen) setFullscreen(false);
         else if (currentId != null) showHome();
         else if ("web".equals(activeTab) && webTab != null && webTab.handleBack()) {
             // Tab Web đã xử lý (đóng video toàn màn hình hoặc lùi một trang)
@@ -1078,23 +1086,38 @@ public class MainActivity extends Activity {
         seekHint.setVisibility(View.GONE);
         stage.addView(seekHint, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL | Gravity.LEFT));
 
-        // Nút bật/tắt tự phát video tiếp theo, ở góc trên bên phải như YouTube; hiện cùng các nút điều khiển
-        autoNextButton = pill(this, "", 0x88000000, new View.OnClickListener() {
+        // Công tắc tự phát video tiếp theo, ở góc trên bên phải như YouTube; hiện cùng các nút điều khiển
+        autoNextSwitch = new AutoNextSwitch(this);
+        autoNextSwitch.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 toggleAutoNext();
             }
         });
-        autoNextButton.setTextSize(13);
-        autoNextButton.setTextColor(Color.WHITE);
-        autoNextButton.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_next, 0, 0, 0);
-        autoNextButton.setPadding(dp(8), 0, dp(12), 0);
-        autoNextButton.setVisibility(View.GONE);
-        FrameLayout.LayoutParams autoNextParams = new FrameLayout.LayoutParams(-2, dp(34), Gravity.TOP | Gravity.RIGHT);
-        autoNextParams.topMargin = dp(8);
-        autoNextParams.rightMargin = dp(8);
-        stage.addView(autoNextButton, autoNextParams);
+        autoNextSwitch.setVisibility(View.GONE);
+        FrameLayout.LayoutParams autoNextParams = new FrameLayout.LayoutParams(dp(58), dp(40), Gravity.TOP | Gravity.RIGHT);
+        autoNextParams.topMargin = dp(2);
+        autoNextParams.rightMargin = dp(5);
+        stage.addView(autoNextSwitch, autoNextParams);
         updateAutoNextButton();
+
+        // Nút "Danh sách tập" ở góc dưới bên phải, chỉ hiện khi xem toàn màn hình, cùng nhịp với các nút điều khiển
+        episodesButton = pill(this, "Danh sách tập", 0x88000000, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openEpisodes();
+            }
+        });
+        episodesButton.setTextSize(13);
+        episodesButton.setTextColor(Color.WHITE);
+        episodesButton.setPadding(dp(14), 0, dp(14), 0);
+        episodesButton.setVisibility(View.GONE);
+        FrameLayout.LayoutParams episodesButtonParams = new FrameLayout.LayoutParams(-2, dp(34), Gravity.BOTTOM | Gravity.RIGHT);
+        episodesButtonParams.bottomMargin = dp(8);
+        episodesButtonParams.rightMargin = dp(8);
+        stage.addView(episodesButton, episodesButtonParams);
+
+        buildEpisodesPanel();
 
         setupStageTouch();
         screen.addView(stage, new LinearLayout.LayoutParams(-1, dp(220)));
@@ -1487,6 +1510,8 @@ public class MainActivity extends Activity {
     }
 
     private void clearRelated() {
+        closeEpisodes(false);
+        relatedLoading = false;
         relatedItems = new ArrayList<FbExtractor.RelatedItem>();
         if (relatedBox != null) relatedBox.removeAllViews();
         if (relatedHeader != null) relatedHeader.setText("");
@@ -1885,7 +1910,7 @@ public class MainActivity extends Activity {
     private final Runnable hideControlsRunnable = new Runnable() {
         @Override
         public void run() {
-            if (ready && isPlayingNow() && !dragging) {
+            if (ready && isPlayingNow() && !dragging && !episodesOpen) {
                 setStageOverlayVisible(false);
                 if (fullscreen) {
                     controls.setVisibility(View.GONE);
@@ -1905,8 +1930,10 @@ public class MainActivity extends Activity {
     }
 
     private void setStageOverlayVisible(boolean show) {
-        centerOverlay.setVisibility(show ? View.VISIBLE : View.GONE);
-        if (autoNextButton != null) autoNextButton.setVisibility(show ? View.VISIBLE : View.GONE);
+        boolean visible = show && !episodesOpen; // bảng danh sách tập đang mở thì các nút trên khung video ẩn đi
+        centerOverlay.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (autoNextSwitch != null) autoNextSwitch.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (episodesButton != null) episodesButton.setVisibility(visible && fullscreen ? View.VISIBLE : View.GONE);
     }
 
     private void syncPlayState(boolean isPlaying, boolean showOverlay) {
@@ -2152,10 +2179,9 @@ public class MainActivity extends Activity {
     }
 
     private void updateAutoNextButton() {
-        if (autoNextButton == null) return;
-        autoNextButton.setText(autoNext ? "Tự phát: Bật" : "Tự phát: Tắt");
-        autoNextButton.setBackground(pressable(this, autoNext ? 0xcc2f6fe0 : 0x88000000, 20));
-        autoNextButton.setContentDescription(autoNext ? "Tự phát video tiếp theo đang bật, bấm để tắt"
+        if (autoNextSwitch == null) return;
+        autoNextSwitch.setChecked(autoNext);
+        autoNextSwitch.setContentDescription(autoNext ? "Tự phát video tiếp theo đang bật, bấm để tắt"
                 : "Tự phát video tiếp theo đang tắt, bấm để bật");
     }
 
@@ -2695,6 +2721,7 @@ public class MainActivity extends Activity {
 
     private void setFullscreen(boolean on) {
         fullscreen = on;
+        if (!on) closeEpisodes(false);
         topBar.setVisibility(on ? View.GONE : View.VISIBLE);
         detailScroll.setVisibility(on ? View.GONE : View.VISIBLE);
         if (!on) {
@@ -3050,6 +3077,7 @@ public class MainActivity extends Activity {
         final boolean isYoutube = ytLink != null;
 
         if (link == null) {
+            autoNextOpening = false;
             toast("Hãy dán link Facebook hoặc YouTube hợp lệ");
             return;
         }
@@ -3086,6 +3114,7 @@ public class MainActivity extends Activity {
                         if (isFinishing() || sequence != openSequence) return;
                         resetOpenButton();
                         if (found == null) {
+                            autoNextOpening = false;
                             showError("Không mở được video", problem + "\n\n" + link);
                             return;
                         }
@@ -3248,6 +3277,9 @@ public class MainActivity extends Activity {
         relatedBox.removeAllViews();
         relatedItems = new ArrayList<FbExtractor.RelatedItem>();
         final boolean isYoutube = "yt".equals(found.platform) || YtExtractor.isYouTubeUrl(found.sourceUrl);
+        relatedYoutube = isYoutube;
+        relatedLoading = true;
+        refreshEpisodes();
         relatedHeader.setText(isYoutube ? "Đang tìm video YouTube tiếp theo…" : "Đang tìm các phần Facebook tiếp theo…");
         final int seq = sourceSequence;
         new Thread() {
@@ -3263,44 +3295,162 @@ public class MainActivity extends Activity {
                         if (isFinishing() || seq != sourceSequence) return;
                         relatedBox.removeAllViews();
                         relatedItems = list;
+                        relatedLoading = false;
+                        refreshEpisodes();
                         if (list.isEmpty()) {
                             relatedHeader.setText("Không tìm thấy phần tiếp theo công khai.");
                             return;
                         }
                         relatedHeader.setText("Các phần tiếp theo & liên quan (" + list.size() + ")");
-                        for (final FbExtractor.RelatedItem item : list) {
-                            LinearLayout card = row(MainActivity.this);
-                            card.setBackground(pressable(MainActivity.this, PANEL, 10));
-                            card.setPadding(dp(12), dp(10), dp(12), dp(10));
-                            card.setOnClickListener(new View.OnClickListener() {
-                                @Override
-                                public void onClick(View v) {
-                                    openLink(item.url);
-                                }
-                            });
-                            TextView badge = label(MainActivity.this,
-                                    item.isNextPart ? "Phần tiếp" : (item.isPrevPart ? "Tập trước" : "Liên quan"),
-                                    11, item.isNextPart ? (isYoutube ? 0xFFEA4335 : ACCENT) : DIM);
-                            badge.setTypeface(Typeface.DEFAULT_BOLD);
-                            badge.setPadding(0, 0, dp(8), 0);
-                            card.addView(badge);
-
-                            TextView name = label(MainActivity.this, item.title, 13, TEXT);
-                            name.setMaxLines(2);
-                            name.setEllipsize(TextUtils.TruncateAt.END);
-                            card.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
-
-                            if (item.durationMs > 0) {
-                                TextView dur = label(MainActivity.this, time((int) item.durationMs), 11, DIM);
-                                dur.setPadding(dp(8), 0, 0, 0);
-                                card.addView(dur);
-                            }
-                            relatedBox.addView(card, spaced(6));
+                        for (FbExtractor.RelatedItem item : list) {
+                            relatedBox.addView(relatedCard(item, isYoutube, false), spaced(6));
                         }
                     }
                 });
             }
         }.start();
+    }
+
+    /** Một dòng video liên quan / phần tiếp theo: dùng cho danh sách dọc và cho bảng danh sách tập khi xem ngang. */
+    private View relatedCard(final FbExtractor.RelatedItem item, boolean isYoutube, final boolean fromPanel) {
+        LinearLayout card = row(this);
+        card.setBackground(pressable(this, PANEL, 10));
+        card.setPadding(dp(12), dp(10), dp(12), dp(10));
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (fromPanel) playFromEpisodes(item);
+                else openLink(item.url);
+            }
+        });
+        TextView badge = label(this,
+                item.isNextPart ? "Phần tiếp" : (item.isPrevPart ? "Tập trước" : "Liên quan"),
+                11, item.isNextPart ? (isYoutube ? 0xFFEA4335 : ACCENT) : DIM);
+        badge.setTypeface(Typeface.DEFAULT_BOLD);
+        badge.setPadding(0, 0, dp(8), 0);
+        card.addView(badge);
+
+        TextView name = label(this, item.title, 13, TEXT);
+        name.setMaxLines(2);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        card.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+
+        if (item.durationMs > 0) {
+            TextView dur = label(this, time((int) item.durationMs), 11, DIM);
+            dur.setPadding(dp(8), 0, 0, 0);
+            card.addView(dur);
+        }
+        return card;
+    }
+
+    // ---------------------------------------------------------------- bảng danh sách tập (xem ngang)
+
+    /** Dựng sẵn lớp phủ: nền tối nhẹ (chạm để đóng) + bảng bên phải gồm tiêu đề, nút đóng và danh sách cuộn. */
+    private void buildEpisodesPanel() {
+        episodesLayer = new FrameLayout(this);
+        episodesLayer.setVisibility(View.GONE);
+
+        View.OnClickListener close = new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                closeEpisodes(true);
+            }
+        };
+        episodesScrim = new View(this);
+        episodesScrim.setBackgroundColor(0x55000000);
+        episodesScrim.setOnClickListener(close);
+        episodesLayer.addView(episodesScrim, new FrameLayout.LayoutParams(-1, -1));
+
+        episodesPanel = column(this);
+        episodesPanel.setBackgroundColor(0xF2111419);
+        episodesPanel.setClickable(true); // chạm vào khoảng trống trong bảng không lọt xuống khung video
+
+        LinearLayout head = row(this);
+        head.setPadding(dp(14), dp(4), dp(4), dp(4));
+        episodesTitle = label(this, "Danh sách tập", 14, TEXT);
+        episodesTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        head.addView(episodesTitle, new LinearLayout.LayoutParams(0, -2, 1));
+        head.addView(icon(this, R.drawable.ic_close, 0, "Đóng danh sách tập", close), size(this, 40, 40, 0));
+        episodesPanel.addView(head);
+
+        ScrollView scroll = new ScrollView(this);
+        episodesList = column(this);
+        episodesList.setPadding(dp(10), dp(2), dp(10), dp(12));
+        scroll.addView(episodesList);
+        episodesPanel.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        episodesLayer.addView(episodesPanel, new FrameLayout.LayoutParams(dp(300), -1, Gravity.RIGHT));
+        stage.addView(episodesLayer, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private void openEpisodes() {
+        if (episodesLayer == null || !fullscreen || currentId == null) return;
+        int panelWidth = Math.max(dp(240), Math.min(dp(400), Math.round(stage.getWidth() * 0.4f)));
+        FrameLayout.LayoutParams p = (FrameLayout.LayoutParams) episodesPanel.getLayoutParams();
+        p.width = panelWidth;
+        episodesPanel.setLayoutParams(p);
+        episodesPanel.animate().cancel();
+        episodesScrim.animate().cancel();
+        episodesOpen = true;
+        handler.removeCallbacks(hideControlsRunnable);
+        setStageOverlayVisible(false);
+        rebuildEpisodes();
+        episodesPanel.setTranslationX(panelWidth);
+        episodesScrim.setAlpha(0f);
+        episodesLayer.setVisibility(View.VISIBLE);
+        episodesPanel.animate().translationX(0f).setDuration(180).start();
+        episodesScrim.animate().alpha(1f).setDuration(180).start();
+    }
+
+    /** Đóng bảng. animate = false: ẩn ngay (thoát toàn màn hình, mở video khác). */
+    private void closeEpisodes(boolean animate) {
+        if (episodesLayer == null) return;
+        boolean wasOpen = episodesOpen;
+        episodesOpen = false;
+        episodesPanel.animate().cancel();
+        episodesScrim.animate().cancel();
+        if (!animate || !wasOpen) {
+            episodesLayer.setVisibility(View.GONE);
+        } else {
+            episodesScrim.animate().alpha(0f).setDuration(150).start();
+            episodesPanel.animate().translationX(episodesPanel.getWidth()).setDuration(150)
+                    .withEndAction(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!episodesOpen) episodesLayer.setVisibility(View.GONE);
+                        }
+                    }).start();
+        }
+        if (wasOpen) showControlsTemporarily(isPlayingNow());
+    }
+
+    /** Danh sách vừa tải xong hoặc vừa đổi: bảng đang mở thì vẽ lại cho khớp. */
+    private void refreshEpisodes() {
+        if (episodesOpen) rebuildEpisodes();
+    }
+
+    private void rebuildEpisodes() {
+        if (episodesList == null) return;
+        episodesList.removeAllViews();
+        if (relatedItems.isEmpty()) {
+            episodesTitle.setText("Danh sách tập");
+            TextView empty = label(this, relatedLoading ? "Đang tìm…" : "Không tìm thấy phần tiếp theo công khai.",
+                    13, DIM);
+            empty.setPadding(dp(4), dp(10), dp(4), 0);
+            episodesList.addView(empty);
+            return;
+        }
+        episodesTitle.setText("Danh sách tập (" + relatedItems.size() + ")");
+        for (FbExtractor.RelatedItem item : relatedItems) {
+            episodesList.addView(relatedCard(item, relatedYoutube, true), spaced(6));
+        }
+    }
+
+    /** Chọn một tập trong bảng: đóng bảng rồi mở video đó và vẫn ở toàn màn hình. */
+    private void playFromEpisodes(FbExtractor.RelatedItem item) {
+        closeEpisodes(true);
+        autoNextOpening = fullscreen;
+        openLink(item.url);
     }
 
     /**

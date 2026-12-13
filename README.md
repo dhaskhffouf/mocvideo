@@ -83,6 +83,7 @@ thì tự chép vào thư mục gốc của project.
 | `AdBlocker.java` | Tra danh sách tên miền quảng cáo, CSS ẩn khung quảng cáo |
 | `WebHistory.java` | Lịch sử duyệt web của tab Web (tối đa 500 trang, tìm theo tên/địa chỉ) |
 | `TapGesture.java` | Nhận ra chạm giữa, bấm đúp hai bên để tua và chạm tiếp để tua thêm (kiểm thử được bằng JUnit) |
+| `AutoNextSwitch.java` | Công tắc "Tự phát" kiểu YouTube vẽ bằng code (thanh bo tròn, nút tròn có mũi tên ▶ trượt giữa hai đầu) |
 | `MediaKind.java` | Đoán nhạc hay phim/truyện để chọn tốc độ phát |
 | `NavGuard.java` | Quyết định chặn hay cho đi khi một trang tự nhảy sang web khác |
 | `TabLock.java` | Mật khẩu khóa tab Web (băm PBKDF2, chờ lâu dần khi gõ sai) |
@@ -99,7 +100,8 @@ Chỉ tải video bạn có quyền lưu.
 - **Vùng chết khi vuốt**: 20% phía trên khung phát (ít nhất 48dp) không nhận vuốt chỉnh sáng, âm lượng, toàn màn hình; kéo thanh thông báo xuống thì độ sáng và âm lượng trả về như cũ.
 
 - **Bấm đúp để tua**: bấm đúp 40% bên trái khung phát để lùi 10 giây, 40% bên phải để tới 10 giây; chạm tiếp liền sau đó thì tua thêm 10 giây mỗi lần (hiện "20 giây »"...). Chạm một lần ở giữa vẫn bật/tắt nút điều khiển.
-- **Tự phát video tiếp theo**: nút "Tự phát: Bật/Tắt" ở góc trên bên phải khung phát (hiện cùng các nút điều khiển), nhớ lựa chọn. Bật thì hết video sẽ tự mở phần tiếp theo của phim, không có thì video liên quan đầu tiên, và đang xem toàn màn hình thì xem tiếp toàn màn hình. Hẹn giờ "hết video" vẫn dừng như cũ, không tự phát tiếp.
+- **Tự phát video tiếp theo**: công tắc kiểu YouTube (nút tròn có mũi tên ▶; xanh và nút bên phải là bật, tối và nút bên trái là tắt) ở góc trên bên phải khung phát, hiện cùng các nút điều khiển, nhớ lựa chọn. Bật thì hết video sẽ tự mở phần tiếp theo của phim, không có thì video liên quan đầu tiên, và đang xem toàn màn hình thì xem tiếp toàn màn hình. Hẹn giờ "hết video" vẫn dừng như cũ, không tự phát tiếp.
+- **Danh sách tập khi xem ngang**: ở toàn màn hình có nút "Danh sách tập" ở góc dưới bên phải khung phát (hiện cùng các nút điều khiển). Bấm vào thì một bảng trượt ra từ bên phải (khoảng 40% chiều rộng, cuộn dọc), video vẫn phát ở bên trái. Mỗi dòng giống danh sách khi xem dọc: nhãn Phần tiếp / Tập trước / Liên quan, tiêu đề, thời lượng; chọn dòng nào thì mở video đó và vẫn ở toàn màn hình. Đóng bảng bằng nút ✕, chạm ra ngoài bảng, hoặc nút Back (Back đóng bảng trước, bấm tiếp mới thoát toàn màn hình). Khi bảng mở, vuốt chỉnh sáng/âm lượng trên khung video tạm tắt và các nút điều khiển không tự ẩn. Chế độ xoay vẫn như cũ: toàn màn hình chỉ vào/ra bằng nút, xoay máy không tự vào.
 
 ## Tốc độ phát
 
