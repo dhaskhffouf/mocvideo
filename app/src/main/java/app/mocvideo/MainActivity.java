@@ -36,13 +36,17 @@ import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.DisplayMetrics;
+import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -113,6 +117,7 @@ public class MainActivity extends Activity {
     private static final String KEY_YT_BG_PLAY = "yt_background_play";
     private static final String KEY_AUTO_NEXT = "auto_next";
     private static final String KEY_LIBRARY_GROUP = "library_group";
+    private static final String KEY_GESTURE_GUIDE_SEEN = "gesture_guide_seen";
     private static final int SEEK_STEP_MS = 10000;
     private static final int REQ_BACKUP_EXPORT = 21, REQ_BACKUP_IMPORT = 22;
 
@@ -141,7 +146,7 @@ public class MainActivity extends Activity {
     private ProgressBar progressBar;
     private ImageView playButton, centerPlayButton;
     private TextView titleLabel, sourceLabel, statusLabel, marksHeader, relatedHeader, downloadButton, timeNow, timeTotal, hudLabel;
-    private TextView qualityButton, speedButton, fitModeButton, bgPlayPlayerButton;
+    private TextView qualityButton, speedButton, bgPlayPlayerButton;
 
     // Trạng thái trình phát YouTube WebView
     private boolean usingYtWeb = false;
@@ -240,6 +245,15 @@ public class MainActivity extends Activity {
     private float musicSpeed = 1.0f; // nhạc luôn bắt đầu 1x, chỉnh giữa chừng chỉ áp cho bài đang nghe
     private boolean currentIsMusic;
     private boolean cropToFill = true;
+    private final PinchZoom pinchZoom = new PinchZoom();
+    private ScaleGestureDetector scaleDetector;
+    private LinearLayout stageTopBar; // tên phim ở góc trên khi xem toàn màn hình, như YouTube
+    private TextView stageTitle;
+    private ImageView fullscreenButton;
+    private boolean controlsOverlay; // hàng điều khiển đang nổi trên video (toàn màn hình), không còn nền riêng
+    private boolean guideShowing;
+    private boolean hintShowing; // hudLabel đang hiện chữ báo ngắn (hideHintRunnable sẽ ẩn)
+    private boolean pinching; // đang chạm hai ngón: các cử chỉ một ngón tạm bỏ qua cho tới khi nhấc hết ngón
     private boolean ytBgPlayEnabled = true;
     private boolean currentIsYoutube = false;
     private static final float[] SPEEDS = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
@@ -1084,6 +1098,16 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, -2, 1);
         titleParams.leftMargin = dp(10);
         topBar.addView(titleLabel, titleParams);
+        TextView guideButton = pill(this, "?", PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showGestureGuide();
+            }
+        });
+        guideButton.setContentDescription("Hướng dẫn cử chỉ");
+        guideButton.setMinWidth(dp(36));
+        guideButton.setPadding(0, 0, 0, 0);
+        topBar.addView(guideButton, size(this, 36, 36, 8));
         sleepButton = pill(this, "Hẹn giờ", PANEL, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -1113,6 +1137,20 @@ public class MainActivity extends Activity {
         touchShield = new View(this);
         touchShield.setBackgroundColor(Color.TRANSPARENT);
         stage.addView(touchShield, new FrameLayout.LayoutParams(-1, -1));
+
+        // Tên phim ở góc trên khi xem toàn màn hình, nền mờ dần như YouTube; hiện và ẩn cùng hàng điều khiển
+        stageTopBar = row(this);
+        stageTopBar.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xB3000000, 0x00000000}));
+        stageTopBar.setPadding(dp(16), dp(10), dp(72), dp(26));
+        stageTopBar.setVisibility(View.GONE);
+        stageTitle = label(this, "", 16, Color.WHITE);
+        stageTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        stageTitle.setSingleLine(true);
+        stageTitle.setEllipsize(TextUtils.TruncateAt.END);
+        stageTitle.setShadowLayer(dp(3), 0, 1, 0xCC000000);
+        stageTopBar.addView(stageTitle, new LinearLayout.LayoutParams(0, -2, 1));
+        stage.addView(stageTopBar, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
 
         hudLabel = label(this, "", 14, Color.WHITE);
         hudLabel.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1204,6 +1242,12 @@ public class MainActivity extends Activity {
         buildEpisodesPanel();
 
         setupStageTouch();
+        stage.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
+                if (fullscreen) applyControlsInsets(); // xoay màn hình: tai thỏ đổi bên
+            }
+        });
         screen.addView(stage, new LinearLayout.LayoutParams(-1, dp(220)));
 
         controls = buildControls();
@@ -1826,12 +1870,39 @@ public class MainActivity extends Activity {
     }
 
     private void setupStageTouch() {
+        scaleDetector = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override
+            public boolean onScaleBegin(ScaleGestureDetector detector) {
+                pinchZoom.begin();
+                return true;
+            }
+
+            @Override
+            public boolean onScale(ScaleGestureDetector detector) {
+                applyPinch(pinchZoom.onScale(detector.getScaleFactor()));
+                return true;
+            }
+        });
+        scaleDetector.setQuickScaleEnabled(false); // bấm đúp rồi kéo là tua, không phải thu phóng
         touchShield.setOnTouchListener(new View.OnTouchListener() {
             @Override
             public boolean onTouch(View v, MotionEvent event) {
                 int width = v.getWidth();
                 int height = v.getHeight();
                 if (width <= 0 || height <= 0) return false;
+
+                int actionType = event.getActionMasked();
+                if (actionType == MotionEvent.ACTION_DOWN) pinching = false;
+                scaleDetector.onTouchEvent(event);
+                if (actionType == MotionEvent.ACTION_POINTER_DOWN) {
+                    startPinch();
+                    return true;
+                }
+                if (pinching) {
+                    // Cả lúc một ngón còn lại di chuyển hay nhấc ra cũng không tính là vuốt hay chạm
+                    if (actionType == MotionEvent.ACTION_UP || actionType == MotionEvent.ACTION_CANCEL) pinching = false;
+                    return true;
+                }
 
                 switch (event.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
@@ -1967,6 +2038,51 @@ public class MainActivity extends Activity {
                 return false;
             }
         });
+    }
+
+    /** Ngón thứ hai chạm xuống: hủy mọi cử chỉ một ngón đang dở (vuốt, tua, giữ 2x, bấm đúp) để không kích nhầm. */
+    private void startPinch() {
+        if (pinching) return;
+        pinching = true;
+        handler.removeCallbacks(longPressRunnable);
+        handler.removeCallbacks(singleTapRunnable);
+        tapGesture.reset();
+        if (longPressActive) {
+            longPressActive = false;
+            endHoldBoost();
+        }
+        if (isSeekSwiping) finishSeekSwipe(false);
+        isSwiping = false;
+        touchInDeadZone = false;
+        if (!HOLD_HUD.contentEquals(hudLabel.getText())) hudLabel.setVisibility(View.GONE);
+    }
+
+    /** Banh hai ngón ra thì hình phóng to lấp đầy màn hình, chụm lại thì về vừa khung gốc (như YouTube); chỉ khi toàn màn hình. */
+    private void applyPinch(int result) {
+        if (result == PinchZoom.NONE || !fullscreen) return;
+        boolean fill = result == PinchZoom.ZOOM_IN;
+        if (fill == cropToFill) return;
+        cropToFill = fill;
+        sizeStage();
+        if (usingYtWeb) injectYtCleanPlayerJs();
+        showHint(fill ? "Phóng to để lấp đầy màn hình" : "Thu nhỏ để vừa màn hình");
+    }
+
+    private final Runnable hideHintRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (hudLabel != null && hintShowing) hudLabel.setVisibility(View.GONE);
+            hintShowing = false;
+        }
+    };
+
+    /** Chữ báo ngắn ở giữa phía trên khung video, tự ẩn sau khoảng một giây. */
+    private void showHint(String text) {
+        hudLabel.setText(text);
+        hudLabel.setVisibility(View.VISIBLE);
+        hintShowing = true;
+        handler.removeCallbacks(hideHintRunnable);
+        handler.postDelayed(hideHintRunnable, 1200);
     }
 
     private final Runnable singleTapRunnable = new Runnable() {
@@ -2105,7 +2221,7 @@ public class MainActivity extends Activity {
             handler.removeCallbacks(hideControlsRunnable);
             setStageOverlayVisible(false);
             if (fullscreen) {
-                controls.setVisibility(View.GONE);
+                setControlsVisible(false);
             }
         } else {
             showControlsTemporarily(playing);
@@ -2118,7 +2234,7 @@ public class MainActivity extends Activity {
             if (ready && isPlayingNow() && !dragging && !episodesOpen) {
                 setStageOverlayVisible(false);
                 if (fullscreen) {
-                    controls.setVisibility(View.GONE);
+                    setControlsVisible(false);
                 }
             }
         }
@@ -2127,7 +2243,7 @@ public class MainActivity extends Activity {
     private void showControlsTemporarily(boolean isPlaying) {
         centerPlayButton.setImageResource(isPlaying ? R.drawable.ic_pause : R.drawable.ic_play);
         setStageOverlayVisible(true);
-        controls.setVisibility(View.VISIBLE);
+        setControlsVisible(!episodesOpen); // bảng danh sách tập đang mở thì hàng điều khiển nổi cũng ẩn
         handler.removeCallbacks(hideControlsRunnable);
         if (isPlaying) {
             handler.postDelayed(hideControlsRunnable, 2000);
@@ -2223,37 +2339,13 @@ public class MainActivity extends Activity {
         qualityButton.setPadding(dp(8), 0, dp(8), 0);
         buttons.addView(qualityButton, size(this, -2, 38, 4));
 
-        TextView mark = pill(this, "Mốc", PANEL, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                askMark();
-            }
-        });
-        mark.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_bookmark, 0, 0, 0);
-        mark.setPadding(dp(8), 0, dp(10), 0);
-        buttons.addView(mark, size(this, -2, 38, 4));
-
-        fitModeButton = pill(this, "Tràn", PANEL, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                cropToFill = !cropToFill;
-                fitModeButton.setText(cropToFill ? "Tràn" : "Vừa");
-                sizeStage();
-                if (usingYtWeb) injectYtCleanPlayerJs();
-                showControlsTemporarily(isPlayingNow());
-                toast(cropToFill ? "Chế độ: Tràn viền" : "Chế độ: Vừa khung gốc");
-            }
-        });
-        fitModeButton.setPadding(dp(8), 0, dp(8), 0);
-        fitModeButton.setVisibility(View.GONE);
-        buttons.addView(fitModeButton, size(this, -2, 38, 4));
-
-        buttons.addView(icon(this, R.drawable.ic_expand, PANEL, "Toàn màn hình", new View.OnClickListener() {
+        fullscreenButton = icon(this, R.drawable.ic_expand, PANEL, "Toàn màn hình", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 setFullscreen(!fullscreen);
             }
-        }), size(this, 38, 38, 4));
+        });
+        buttons.addView(fullscreenButton, size(this, 38, 38, 4));
         box.addView(buttons);
         return box;
     }
@@ -2853,6 +2945,33 @@ public class MainActivity extends Activity {
         showControlsTemporarily(isPlayingNow());
     }
 
+    /** Mở hộp hướng dẫn cử chỉ (nút ?, và tự mở một lần khi mở video đầu tiên); đóng rồi thì ghi nhớ là đã xem. */
+    private void showGestureGuide() {
+        if (guideShowing || isFinishing()) return;
+        guideShowing = true;
+        GestureGuideDialog.open(this, new Runnable() {
+            @Override
+            public void run() {
+                guideShowing = false;
+                prefs.edit().putBoolean(KEY_GESTURE_GUIDE_SEEN, true).apply();
+            }
+        });
+    }
+
+    private final Runnable gestureGuideRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (currentId != null && playerScreen.getVisibility() == View.VISIBLE) showGestureGuide();
+        }
+    };
+
+    /** Lần đầu mở video (kể cả máy đã cài bản cũ): hiện hướng dẫn cử chỉ một lần. */
+    private void maybeShowGestureGuide() {
+        if (prefs.getBoolean(KEY_GESTURE_GUIDE_SEEN, false) || guideShowing) return;
+        handler.removeCallbacks(gestureGuideRunnable);
+        handler.postDelayed(gestureGuideRunnable, 900);
+    }
+
     private void toggleLoop() {
         if (currentId == null) return;
         setLoop(!loopEnabled);
@@ -2868,7 +2987,7 @@ public class MainActivity extends Activity {
             evalYtJs("var v=document.querySelector('video');if(v)v.loop=" + on + ";");
         }
         if (loopButton != null) {
-            loopButton.setColorFilter(on ? ACCENT : DIM);
+            updateLoopTint();
             loopButton.setContentDescription(on ? "Tắt lặp video" : "Lặp video");
         }
     }
@@ -2994,18 +3113,103 @@ public class MainActivity extends Activity {
         });
     }
 
+    /**
+     * Toàn màn hình: hàng điều khiển chuyển vào trong khung video và nổi trên hình (không nền, chỉ có lớp tối mờ dần),
+     * khung video chiếm cả màn hình. Thoát ra thì trả hàng điều khiển về dưới khung video như cũ.
+     */
+    private void placeControls(boolean overlay) {
+        ViewGroup parent = (ViewGroup) controls.getParent();
+        if (overlay && parent != stage) {
+            if (parent != null) parent.removeView(controls);
+            stage.addView(controls, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+        } else if (!overlay && parent == stage) {
+            stage.removeView(controls);
+            LinearLayout screen = (LinearLayout) stage.getParent();
+            screen.addView(controls, screen.indexOfChild(stage) + 1, new LinearLayout.LayoutParams(-1, -2));
+        }
+        styleControls(overlay);
+        if (overlay) {
+            applyControlsInsets();
+            stage.post(new Runnable() { // lúc này cửa sổ có thể chưa báo tai thỏ, tính lại sau khi bố cục xong
+                @Override
+                public void run() {
+                    applyControlsInsets();
+                }
+            });
+        } else {
+            controls.setPadding(dp(10), dp(4), dp(10), dp(6));
+        }
+        FrameLayout.LayoutParams ep = (FrameLayout.LayoutParams) episodesButton.getLayoutParams();
+        ep.bottomMargin = overlay ? dp(90) : dp(8); // nổi trên hàng điều khiển cho khỏi chồng nhau
+        episodesButton.setLayoutParams(ep);
+        updateStageTitleBar();
+    }
+
+    /** Kiểu hàng điều khiển: nổi trên video thì nút không nền, chữ trắng có bóng, nền là lớp tối mờ dần; ngược lại như cũ. */
+    private void styleControls(boolean overlay) {
+        controlsOverlay = overlay;
+        int clear = Color.TRANSPARENT;
+        playButton.setBackground(pressable(this, overlay ? clear : ACCENT, 20));
+        loopButton.setBackground(pressable(this, overlay ? clear : PANEL, 20));
+        speedButton.setBackground(pressable(this, overlay ? clear : PANEL, 20));
+        qualityButton.setBackground(pressable(this, overlay ? clear : PANEL, 20));
+        fullscreenButton.setBackground(pressable(this, overlay ? clear : PANEL, 20));
+        TextView[] texts = {speedButton, qualityButton, timeNow, timeTotal};
+        for (TextView t : texts) t.setShadowLayer(overlay ? dp(3) : 0, 0, 1, 0xCC000000);
+        speedButton.setTextColor(overlay ? Color.WHITE : TEXT);
+        qualityButton.setTextColor(overlay ? Color.WHITE : TEXT);
+        timeNow.setTextColor(overlay ? Color.WHITE : TEXT);
+        timeTotal.setTextColor(overlay ? 0xCCFFFFFF : DIM);
+        seekBar.setProgressBackgroundTintList(overlay ? ColorStateList.valueOf(0x66FFFFFF) : null);
+        controls.setBackground(overlay ? new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x00000000, 0xB3000000}) : null);
+        updateLoopTint();
+    }
+
+    private void updateLoopTint() {
+        loopButton.setColorFilter(loopEnabled ? ACCENT : (controlsOverlay ? 0xB3FFFFFF : DIM));
+    }
+
+    /** Chừa lề theo tai thỏ (camera) ở hai bên khi hàng điều khiển và tên phim nổi trên video. */
+    private void applyControlsInsets() {
+        if (!fullscreen || !controlsOverlay) return;
+        int left = 0, right = 0;
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowInsets insets = getWindow().getDecorView().getRootWindowInsets();
+            DisplayCutout cutout = insets == null ? null : insets.getDisplayCutout();
+            if (cutout != null) {
+                left = cutout.getSafeInsetLeft();
+                right = cutout.getSafeInsetRight();
+            }
+        }
+        int side = dp(16);
+        controls.setPadding(Math.max(side, left + dp(8)), dp(26), Math.max(side, right + dp(8)), dp(8));
+        stageTopBar.setPadding(Math.max(side, left + dp(8)), dp(10), right + dp(72), dp(26));
+        FrameLayout.LayoutParams ep = (FrameLayout.LayoutParams) episodesButton.getLayoutParams();
+        int rightMargin = Math.max(dp(8), right + dp(8));
+        if (ep.rightMargin != rightMargin) { // chỉ đổi khi khác: hàm này chạy mỗi lần bố cục khung video đổi, đừng gây bố cục lại liên tục
+            ep.rightMargin = rightMargin;
+            episodesButton.setLayoutParams(ep);
+        }
+    }
+
+    private void setControlsVisible(boolean visible) {
+        controls.setVisibility(visible ? View.VISIBLE : View.GONE);
+        updateStageTitleBar();
+    }
+
+    private void updateStageTitleBar() {
+        boolean show = fullscreen && controls.getVisibility() == View.VISIBLE && !episodesOpen;
+        if (show) stageTitle.setText(titleLabel.getText());
+        stageTopBar.setVisibility(show ? View.VISIBLE : View.GONE);
+    }
+
     private void setFullscreen(boolean on) {
         fullscreen = on;
         if (!on) closeEpisodes(false);
         topBar.setVisibility(on ? View.GONE : View.VISIBLE);
         detailScroll.setVisibility(on ? View.GONE : View.VISIBLE);
-        if (!on) {
-            controls.setVisibility(View.VISIBLE);
-        }
-        if (fitModeButton != null) {
-            fitModeButton.setVisibility(on ? View.VISIBLE : View.GONE);
-            fitModeButton.setText(cropToFill ? "Tràn" : "Vừa");
-        }
+        placeControls(on);
         setRequestedOrientation(on ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         applySystemBars();
@@ -3457,7 +3661,8 @@ public class MainActivity extends Activity {
         updateIntroButton();
         homeScreen.setVisibility(View.GONE);
         playerScreen.setVisibility(View.VISIBLE);
-        controls.setVisibility(View.VISIBLE);
+        setControlsVisible(true);
+        maybeShowGestureGuide();
         sizeStage();
         seekBar.setMax(Math.max(1, item.duration));
         seekBar.setProgress(resumeAt);
@@ -3820,6 +4025,7 @@ public class MainActivity extends Activity {
         episodesOpen = true;
         handler.removeCallbacks(hideControlsRunnable);
         setStageOverlayVisible(false);
+        setControlsVisible(false);
         rebuildEpisodes();
         episodesPanel.setTranslationX(panelWidth);
         episodesScrim.setAlpha(0f);
@@ -4223,94 +4429,15 @@ public class MainActivity extends Activity {
         }
     };
 
-    // ---------------------------------------------------------------- mốc thời gian
-
-    private void askMark() {
-        if (currentId == null || !ready) {
-            toast("Đợi video phát rồi đánh dấu");
-            return;
-        }
-        final String id = currentId;
-        final int at = position();
-        final boolean wasPlaying = isPlayingNow();
-        if (wasPlaying) {
-            if (usingYtWeb) {
-                ytWebUserPaused = true;
-                evalYtJs("var v=document.querySelector('video');if(v)v.pause();");
-                ytWebPlaying = false;
-            } else if (exoPlayer != null) {
-                exoPlayer.pause();
-            }
-            syncPlayState(false, false);
-        }
-
-        final EditText note = new EditText(this);
-        note.setHint("Ghi chú (không bắt buộc)");
-        note.setSingleLine(true);
-        note.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        note.setImeOptions(EditorInfo.IME_ACTION_DONE);
-        FrameLayout wrap = new FrameLayout(this);
-        wrap.setPadding(dp(20), dp(4), dp(20), 0);
-        wrap.addView(note);
-
-        final Runnable save = new Runnable() {
-            @Override
-            public void run() {
-                store.addMark(id, at, note.getText().toString().trim());
-                if (id.equals(currentId)) refreshMarks();
-                toast("Đã lưu mốc " + time(at));
-            }
-        };
-        final AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Đánh dấu " + time(at))
-                .setView(wrap)
-                .setNegativeButton("Hủy", null)
-                .setPositiveButton("Lưu", new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface d, int which) {
-                        save.run();
-                    }
-                })
-                .create();
-        note.setOnEditorActionListener(new TextView.OnEditorActionListener() {
-            @Override
-            public boolean onEditorAction(TextView v, int action, KeyEvent event) {
-                if (dialog.isShowing()) {
-                    save.run();
-                    dialog.dismiss();
-                }
-                return true;
-            }
-        });
-        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
-            @Override
-            public void onDismiss(DialogInterface d) {
-                if (wasPlaying && ready && id.equals(currentId)) {
-                    if (usingYtWeb) {
-                        ytWebUserPaused = false;
-                        evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
-                        ytWebPlaying = true;
-                        applyPlaybackSpeed();
-                        syncPlayState(true, true);
-                    } else if (exoPlayer != null) {
-                        exoPlayer.play();
-                        applyPlaybackSpeed();
-                        syncPlayState(true, true);
-                    }
-                }
-            }
-        });
-        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
-        note.requestFocus();
-        dialog.show();
-    }
+    // ---------------------------------------------------------------- mốc thời gian (chỉ xem và nhảy tới các mốc đã lưu)
 
     private void refreshMarks() {
         marksBox.removeAllViews();
         if (currentId == null) return;
         List<Store.Mark> marks = store.marks(currentId);
-        marksHeader.setText(marks.isEmpty() ? "Chưa có mốc. Bấm \"Mốc\" khi đang xem."
-                : "Mốc đã lưu (" + marks.size() + ")");
+        // Không còn nút thêm mốc mới: video chưa có mốc cũ thì ẩn cả mục này
+        marksHeader.setText(marks.isEmpty() ? "" : "Mốc đã lưu (" + marks.size() + ")");
+        marksHeader.setVisibility(marks.isEmpty() ? View.GONE : View.VISIBLE);
         for (final Store.Mark mark : marks) {
             LinearLayout line = row(this);
             line.setBackground(pressable(this, PANEL, 10));

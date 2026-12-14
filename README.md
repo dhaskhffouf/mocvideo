@@ -70,7 +70,7 @@ thì tự chép vào thư mục gốc của project.
 
 | File (trong `app/src/main/java/app/mocvideo`) | Việc làm |
 |---|---|
-| `MainActivity.java` | Màn Trang chủ và màn xem, trình phát, mốc thời gian |
+| `MainActivity.java` | Màn Trang chủ và màn xem, trình phát, xem lại các mốc đã lưu |
 | `Ui.java` | Màu sắc, nút bấm và nút ✕ xóa chữ cho ô nhập dùng chung |
 | `FbExtractor.java` | Đọc link video từ trang Facebook (**sửa ở đây khi Facebook đổi trang**) |
 | `YtExtractor.java` | Thông tin video, gợi ý và tìm kiếm YouTube (không cần khóa API) |
@@ -79,6 +79,9 @@ thì tự chép vào thư mục gốc của project.
 | `SeriesMemory.java` | Nhớ các tập của series để chuyển tập vẫn thấy các tập sau, gộp và xếp danh sách theo số tập |
 | `SeriesMatch.java` | Nhận ra hai video cùng một bộ phim theo từ khóa tên phim, không phụ thuộc số tập nằm ở đâu trong tiêu đề |
 | `SkipIntro.java` | Nhớ điểm bắt đầu (hết đoạn mở đầu) của từng bộ phim, tập khác của bộ phim tự nhảy tới đó (kiểm thử được bằng JUnit) |
+| `PinchZoom.java` | Nhận ra hai ngón banh ra hay chụm lại (một lần mỗi cử chỉ) để phóng to lấp đầy hoặc thu về vừa khung (kiểm thử được bằng JUnit) |
+| `GestureGuide.java` | Nội dung 3 trang hướng dẫn cử chỉ và việc chuyển trang (kiểm thử được bằng JUnit) |
+| `GestureGuideDialog.java` | Hộp hướng dẫn cử chỉ dạng kính (nền mờ trong suốt, làm mờ thật trên Android 12 trở lên nếu máy bật) |
 | `LibraryGroups.java` | Gộp các tập cùng bộ phim trong thư viện thành nhóm (khớp chắc theo `SeriesMatch`, kết quả không phụ thuộc thứ tự), xếp tập theo số tập, tìm tập xem gần nhất (kiểm thử được bằng JUnit) |
 | `LibraryFilter.java` | Phân loại video trong thư viện: đã xem xong (từ 95% thời lượng) hay chưa (kiểm thử được bằng JUnit) |
 | `Downloader.java` | Tải, ghép hình và tiếng, lưu vào `Movies/MocVideo` |
@@ -123,6 +126,10 @@ Chỉ tải video bạn có quyền lưu.
 - **Chạm tên để đọc đủ**: trong danh sách tập (dọc và bảng ngang), chạm vào phần chữ của một dòng thì tên hiện đủ nhiều dòng, chạm lần nữa thì thu về 2 dòng. Chạm ảnh bìa hoặc phần còn lại của dòng vẫn phát video. Trạng thái mở rộng nhớ cho tới khi danh sách tập đổi (mở video khác). Hàng đợi, thư viện và kết quả tìm kiếm không áp dụng.
 - **Lọc và dọn thư viện**: ở mỗi tab (Facebook, YouTube) có hai mục lọc "Chưa xong (n)" và "Đã xong (n)" (không có mục "Tất cả"; mặc định là Chưa xong, nhớ trong lúc app mở). "Đã xong" là xem tới 95% thời lượng trở lên (chưa biết thời lượng thì tính là chưa xong), nên video đã xong chỉ nằm trong mục Đã xong. Khi có video đã xong, nút "Dọn N video đã xem xong" xóa **tất cả** chúng khỏi danh sách của tab đó cùng ảnh bìa đã lưu và **các mốc** của chúng, sau khi hỏi xác nhận (nêu số video và số mốc); file đã tải về vẫn được giữ. Không có bước hoàn tác.
 - **Gộp thư viện theo bộ phim**: chip "Gộp bộ phim: Bật/Tắt" cạnh hai mục lọc (mặc định Bật, nhớ cả khi tắt app). Bật thì các tập **khớp chắc** theo `SeriesMatch` (từ 2 tập trở lên, kể cả khớp qua chuỗi tập trung gian, nên không phụ thuộc thứ tự) gộp thành một thẻ nhóm; video lẻ vẫn là thẻ riêng. Lọc trước rồi gộp sau, nên mục Chưa xong chỉ gộp các tập chưa xong. Thẻ nhóm hiện ảnh bìa, tên và thanh tiến độ của tập xem gần nhất, dòng "▶ 5 tập · đã xong 2 · gần nhất: Tập 4"; chạm thẻ để mở (▼) hoặc đóng (▶) danh sách tập bên dưới, các tập xếp theo số tập tăng dần, tập không có số xuống cuối (mới xem trước). Nút "Tiếp tục" trên thẻ mở thẳng tập xem gần nhất (không hiện ở mục Đã xong). ✕ ở thẻ nhóm xóa các tập của nhóm đang hiện (hỏi xác nhận, nêu số tập và số mốc sẽ mất; file đã tải vẫn giữ). Nhóm nào đang mở được nhớ trong lúc app mở. Hai bộ phim tên quá giống nhau có thể bị gộp nhầm; khi đó tắt chip Gộp để xem từng video.
+- **Điều khiển nổi kiểu YouTube khi xem toàn màn hình**: hàng thanh tua và nút (⏸, ⟳ lặp, tốc độ, chất lượng, thu nhỏ) không còn nằm trong dải đen dưới video mà nổi sát đáy khung, đè lên hình, nút không nền (chữ trắng có bóng), có lớp tối mờ dần ở mép dưới và mép trên cho dễ đọc. Khung video chiếm cả màn hình nên chế độ "Vừa" cho hình to hơn trước. Góc trên bên trái hiện tên phim (một dòng, dài thì cắt "…"), ẩn và hiện cùng các nút. Lề hai bên chừa theo tai thỏ (camera) của màn hình. Mở bảng "Danh sách tập" thì hàng điều khiển và tên phim tạm ẩn, nút "Danh sách tập" nằm cao hơn hàng điều khiển. Chế độ dọc không đổi: hàng điều khiển vẫn ở dưới khung video.
+- **Phóng to, thu nhỏ bằng hai ngón (thay nút "Tràn/Vừa")**: khi xem toàn màn hình, banh hai ngón ra thì hình phóng to lấp đầy màn hình (cắt phần thừa), chụm lại thì về vừa khung gốc (không cắt), có dòng chữ báo ngắn. Dùng cho cả Facebook và YouTube. Mỗi lần chạm hai ngón chỉ đổi một lần; khi ngón thứ hai chạm xuống, các cử chỉ một ngón đang dở (vuốt chỉnh sáng, âm lượng, tua, giữ 2x, bấm đúp) bị hủy. Mặc định là lấp đầy và không nhớ sau khi tắt app, như nút cũ. Bấm đúp rồi kéo vẫn là tua, không phải thu phóng.
+- **Hướng dẫn cử chỉ**: hộp dạng kính (trong suốt, thấy video phía sau) gồm 3 trang: (1) bản đồ ba vùng trái 30% / giữa 40% / phải 30% cho độ sáng, toàn màn hình, âm lượng; (2) bấm đúp tua, kéo ngang, giữ 2x, chạm giữa; (3) hai ngón phóng to thu nhỏ. Tự hiện **một lần** khi mở video đầu tiên, kể cả máy đã cài bản cũ rồi cập nhật; bấm "Bỏ qua", "Đã hiểu" hay Back đều tính là đã xem. Nút "?" ở thanh trên màn hình phát để xem lại bất cứ lúc nào.
+- **Không còn nút "Mốc"**: nút thêm mốc đã bỏ vì app tự nhớ chỗ xem dở (giờ đã xem hiện trong thư viện). Các mốc đã lưu trước đây vẫn hiện dưới video để bấm nhảy tới hoặc xóa, mục này tự ẩn khi video chưa có mốc nào; sao lưu và "Dọn video đã xem xong" vẫn tính các mốc đó.
 
 ## Tốc độ phát
 
