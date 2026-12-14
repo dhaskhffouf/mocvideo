@@ -133,7 +133,8 @@ public class MainActivity extends Activity {
     private static final String UPDATE_CHANNEL_ID = "update";
     private static final int UPDATE_NOTIFICATION_ID = 7001;
     private static final String ACTION_SHOW_UPDATE = "app.mocvideo.SHOW_UPDATE";
-    private static final String KEY_GESTURE_GUIDE_SEEN = "gesture_guide_seen";
+    /** Khóa mới (hướng dẫn chỉ hiện khi xoay ngang): máy đã xem bản cũ ở chế độ dọc vẫn được hiện lại một lần. */
+    private static final String KEY_GESTURE_GUIDE_SEEN = "gesture_guide_seen_landscape";
     private static final int SEEK_STEP_MS = 10000;
     private static final int REQ_BACKUP_EXPORT = 21, REQ_BACKUP_IMPORT = 22;
 
@@ -1164,16 +1165,6 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, -2, 1);
         titleParams.leftMargin = dp(10);
         topBar.addView(titleLabel, titleParams);
-        TextView guideButton = pill(this, "?", PANEL, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showGestureGuide();
-            }
-        });
-        guideButton.setContentDescription("Hướng dẫn cử chỉ");
-        guideButton.setMinWidth(dp(36));
-        guideButton.setPadding(0, 0, 0, 0);
-        topBar.addView(guideButton, size(this, 36, 36, 8));
         sleepButton = pill(this, "Hẹn giờ", PANEL, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -1216,6 +1207,19 @@ public class MainActivity extends Activity {
         stageTitle.setEllipsize(TextUtils.TruncateAt.END);
         stageTitle.setShadowLayer(dp(3), 0, 1, 0xCC000000);
         stageTopBar.addView(stageTitle, new LinearLayout.LayoutParams(0, -2, 1));
+        // Nút ? mở lại hướng dẫn cử chỉ; chỉ có khi xem toàn màn hình (xoay ngang), cạnh công tắc tự phát tiếp
+        TextView stageGuide = pill(this, "?", 0x44000000, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showGestureGuide();
+            }
+        });
+        stageGuide.setContentDescription("Hướng dẫn cử chỉ");
+        stageGuide.setTextColor(Color.WHITE);
+        stageGuide.setTypeface(Typeface.DEFAULT_BOLD);
+        stageGuide.setMinWidth(dp(36));
+        stageGuide.setPadding(0, 0, 0, 0);
+        stageTopBar.addView(stageGuide, size(this, 36, 36, 8));
         stage.addView(stageTopBar, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
 
         hudLabel = label(this, "", 14, Color.WHITE);
@@ -3139,9 +3143,9 @@ public class MainActivity extends Activity {
         showControlsTemporarily(isPlayingNow());
     }
 
-    /** Mở hộp hướng dẫn cử chỉ (nút ?, và tự mở một lần khi mở video đầu tiên); đóng rồi thì ghi nhớ là đã xem. */
+    /** Mở hộp hướng dẫn cử chỉ (nút ? khi xem toàn màn hình, và tự mở một lần lần đầu xoay ngang); đóng rồi thì ghi nhớ là đã xem. */
     private void showGestureGuide() {
-        if (guideShowing || isFinishing()) return;
+        if (guideShowing || isFinishing() || !fullscreen) return;
         guideShowing = true;
         GestureGuideDialog.open(this, new Runnable() {
             @Override
@@ -3155,15 +3159,15 @@ public class MainActivity extends Activity {
     private final Runnable gestureGuideRunnable = new Runnable() {
         @Override
         public void run() {
-            if (currentId != null && playerScreen.getVisibility() == View.VISIBLE) showGestureGuide();
+            if (currentId != null && playerScreen.getVisibility() == View.VISIBLE && fullscreen) showGestureGuide();
         }
     };
 
-    /** Lần đầu mở video (kể cả máy đã cài bản cũ): hiện hướng dẫn cử chỉ một lần. */
+    /** Lần đầu vào toàn màn hình (xoay ngang), kể cả máy đã cài bản cũ: hiện hướng dẫn cử chỉ một lần. */
     private void maybeShowGestureGuide() {
         if (prefs.getBoolean(KEY_GESTURE_GUIDE_SEEN, false) || guideShowing) return;
         handler.removeCallbacks(gestureGuideRunnable);
-        handler.postDelayed(gestureGuideRunnable, 900);
+        handler.postDelayed(gestureGuideRunnable, 700);   // chờ màn hình xoay xong
     }
 
     private void toggleLoop() {
@@ -3400,6 +3404,8 @@ public class MainActivity extends Activity {
 
     private void setFullscreen(boolean on) {
         fullscreen = on;
+        if (on) maybeShowGestureGuide();
+        else handler.removeCallbacks(gestureGuideRunnable);
         if (!on) closeEpisodes(false);
         topBar.setVisibility(on ? View.GONE : View.VISIBLE);
         detailScroll.setVisibility(on ? View.GONE : View.VISIBLE);
@@ -3856,7 +3862,6 @@ public class MainActivity extends Activity {
         homeScreen.setVisibility(View.GONE);
         playerScreen.setVisibility(View.VISIBLE);
         setControlsVisible(true);
-        maybeShowGestureGuide();
         sizeStage();
         seekBar.setMax(Math.max(1, item.duration));
         seekBar.setProgress(resumeAt);

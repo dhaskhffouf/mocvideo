@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Mũi tên hai đầu hướng lên và xuống, dùng trong hướng dẫn cử chỉ. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp" android:height="48dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#FFFFFF" android:strokeColor="#FFFFFF" android:strokeWidth="1" android:strokeLineJoin="round"
+        android:pathData="M12,2L18,9H14V15H18L12,22L6,15H10V9H6Z" />
+</vector>
