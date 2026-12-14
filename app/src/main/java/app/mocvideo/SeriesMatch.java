@@ -57,8 +57,11 @@ final class SeriesMatch {
 
     /** Mức giống nhau của hai tiêu đề: {@link #NONE}, {@link #WEAK} hoặc {@link #STRONG}. */
     static int level(String currentTitle, String candidateTitle) {
-        Set<String> a = keywords(currentTitle);
-        Set<String> b = keywords(candidateTitle);
+        return levelOfKeywords(keywords(currentTitle), keywords(candidateTitle));
+    }
+
+    /** Như {@link #level(String, String)} nhưng đã có sẵn từ khóa, dùng khi so nhiều cặp (không phải tách lại tiêu đề). */
+    static int levelOfKeywords(Set<String> a, Set<String> b) {
         int shared = 0;
         for (String w : a) {
             if (b.contains(w)) shared++;

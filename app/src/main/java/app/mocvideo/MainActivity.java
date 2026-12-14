@@ -112,6 +112,7 @@ public class MainActivity extends Activity {
     private static final String KEY_PLAYBACK_SPEED = "playback_speed";
     private static final String KEY_YT_BG_PLAY = "yt_background_play";
     private static final String KEY_AUTO_NEXT = "auto_next";
+    private static final String KEY_LIBRARY_GROUP = "library_group";
     private static final int SEEK_STEP_MS = 10000;
     private static final int REQ_BACKUP_EXPORT = 21, REQ_BACKUP_IMPORT = 22;
 
@@ -209,7 +210,9 @@ public class MainActivity extends Activity {
     private ImageView loopButton;
     private boolean loopEnabled; // lặp video đang xem; tự tắt khi mở video khác
     private final Set<String> expandedTitles = new HashSet<String>(); // dòng đang mở rộng tên trong danh sách tập
-    private int libraryFilter = LibraryFilter.ALL;
+    private int libraryFilter = LibraryFilter.UNFINISHED; // Chưa xong hoặc Đã xong (không có mục Tất cả)
+    private boolean libraryGroupEnabled = true; // gộp các tập cùng bộ phim thành một nhóm
+    private final Set<String> expandedGroups = new HashSet<String>(); // nhóm đang mở trong thư viện
     // Vòng quay giữa khung video khi mạng chậm phải đợi dữ liệu
     private FrameLayout bufferSpinner;
     private boolean bufferingWanted;
@@ -312,6 +315,7 @@ public class MainActivity extends Activity {
         playbackSpeed = prefs.getFloat(KEY_PLAYBACK_SPEED, 1.0f);
         ytBgPlayEnabled = prefs.getBoolean(KEY_YT_BG_PLAY, true);
         autoNext = prefs.getBoolean(KEY_AUTO_NEXT, true);
+        libraryGroupEnabled = prefs.getBoolean(KEY_LIBRARY_GROUP, true);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
         initExoPlayer();
@@ -4415,12 +4419,25 @@ public class MainActivity extends Activity {
         } else {
             addLibraryFilterBar(filtered, platformName);
         }
-        int shown = 0;
+        List<Store.Item> shownItems = new ArrayList<Store.Item>();
         for (Store.Item item : filtered) {
-            if (!LibraryFilter.matches(libraryFilter, item.position, item.duration)) continue;
-            libraryBox.addView(libraryCard(item), spaced(8));
-            shown++;
+            if (LibraryFilter.matches(libraryFilter, item.position, item.duration)) shownItems.add(item);
         }
+        if (libraryGroupEnabled && shownItems.size() > 1) {
+            Map<String, Store.Item> byId = new HashMap<String, Store.Item>();
+            List<LibraryGroups.Video> videos = new ArrayList<LibraryGroups.Video>();
+            for (Store.Item item : shownItems) {
+                byId.put(item.id, item);
+                videos.add(new LibraryGroups.Video(item.id, item.title, item.position, item.duration, item.updated));
+            }
+            for (LibraryGroups.Group group : LibraryGroups.build(videos)) {
+                if (group.isSeries()) libraryBox.addView(groupView(group, byId), spaced(8));
+                else libraryBox.addView(libraryCard(byId.get(group.latest.id)), spaced(8));
+            }
+        } else {
+            for (Store.Item item : shownItems) libraryBox.addView(libraryCard(item), spaced(8));
+        }
+        int shown = shownItems.size();
         if (!filtered.isEmpty() && shown == 0) {
             TextView none = label(this, "Không có video nào trong mục này", 14, DIM);
             none.setPadding(dp(2), dp(10), 0, 0);
@@ -4438,9 +4455,18 @@ public class MainActivity extends Activity {
             else unfinished++;
         }
         LinearLayout chips = row(this);
-        chips.addView(filterChip("Tất cả (" + filtered.size() + ")", LibraryFilter.ALL), size(this, -2, 34, 0));
-        chips.addView(filterChip("Chưa xong (" + unfinished + ")", LibraryFilter.UNFINISHED), size(this, -2, 34, 6));
+        chips.addView(filterChip("Chưa xong (" + unfinished + ")", LibraryFilter.UNFINISHED), size(this, -2, 34, 0));
         chips.addView(filterChip("Đã xong (" + finished.size() + ")", LibraryFilter.FINISHED), size(this, -2, 34, 6));
+        TextView groupChip = pill(this, "Gộp bộ phim: " + (libraryGroupEnabled ? "Bật" : "Tắt"),
+                libraryGroupEnabled ? PANEL_HI : PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                libraryGroupEnabled = !libraryGroupEnabled;
+                prefs.edit().putBoolean(KEY_LIBRARY_GROUP, libraryGroupEnabled).apply();
+                refreshLibrary();
+            }
+        });
+        chips.addView(groupChip, size(this, -2, 34, 14));
         HorizontalScrollView scroller = new HorizontalScrollView(this);
         scroller.setHorizontalScrollBarEnabled(false);
         scroller.addView(chips);
@@ -4484,6 +4510,142 @@ public class MainActivity extends Activity {
         return chip;
     }
 
+    private ImageView libraryPicture(String id) {
+        ImageView picture = new ImageView(this);
+        picture.setBackground(round(this, PANEL_HI, 8));
+        picture.setClipToOutline(true);
+        Bitmap bitmap = thumbnail(id);
+        if (bitmap != null) {
+            picture.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            picture.setImageBitmap(bitmap);
+        } else {
+            picture.setScaleType(ImageView.ScaleType.CENTER);
+            picture.setImageResource(R.drawable.ic_play);
+        }
+        return picture;
+    }
+
+    /** Thanh tiến độ mỏng dưới tên video trong thư viện. */
+    private void addLibraryProgress(LinearLayout info, Store.Item item) {
+        float watched = item.duration > 0 ? Math.min(1f, (float) item.position / item.duration) : 0f;
+        LinearLayout bar = row(this);
+        bar.setBackground(round(this, PANEL_HI, 2));
+        View done = new View(this);
+        done.setBackground(round(this, "yt".equals(activeTab) ? 0xFFEA4335 : ACCENT, 2));
+        bar.addView(done, new LinearLayout.LayoutParams(0, -1, watched));
+        bar.addView(new View(this), new LinearLayout.LayoutParams(0, -1, 1f - watched));
+        LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(-1, dp(3));
+        barParams.topMargin = dp(5);
+        info.addView(bar, barParams);
+    }
+
+    private String groupSubtitle(LibraryGroups.Group group, boolean open) {
+        StringBuilder sb = new StringBuilder(open ? "▼ " : "▶ ");
+        sb.append(group.episodes.size()).append(" tập");
+        int done = group.finishedCount();
+        if (done > 0 && done < group.episodes.size()) sb.append(" · đã xong ").append(done);
+        if (group.latest.part > 0) sb.append(" · gần nhất: Tập ").append(group.latest.part);
+        return sb.toString();
+    }
+
+    /**
+     * Thẻ của một nhóm tập cùng bộ phim: ảnh và tên của tập xem gần nhất, số tập, nút Tiếp tục và ✕ xóa cả nhóm.
+     * Chạm thẻ để mở hoặc đóng danh sách tập bên dưới (các thẻ tập chỉ được dựng khi mở lần đầu).
+     */
+    private View groupView(final LibraryGroups.Group group, final Map<String, Store.Item> byId) {
+        final Store.Item latest = byId.get(group.latest.id);
+        final LinearLayout box = column(this);
+        final LinearLayout body = column(this);
+        body.setPadding(dp(14), 0, 0, 0);
+
+        LinearLayout card = row(this);
+        card.setBackground(pressable(this, PANEL, 12));
+        card.setPadding(dp(8), dp(8), dp(2), dp(8));
+        card.addView(libraryPicture(latest.id), size(this, 104, 64, 0));
+
+        LinearLayout info = column(this);
+        TextView title = label(this, FbExtractor.cleanTitle(latest.title), 14, TEXT);
+        title.setMaxLines(2);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(title);
+        final TextView subtitle = label(this, groupSubtitle(group, expandedGroups.contains(group.key)), 12, DIM);
+        info.addView(subtitle);
+        addLibraryProgress(info, latest);
+        if (libraryFilter != LibraryFilter.FINISHED) { // trong mục Đã xong không còn gì để xem tiếp
+            TextView resume = pill(this, "Tiếp tục", PANEL_HI, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    openVideo(latest.id);
+                }
+            });
+            resume.setTextSize(13);
+            LinearLayout.LayoutParams resumeParams = size(this, -2, 30, 0);
+            resumeParams.topMargin = dp(8);
+            info.addView(resume, resumeParams);
+        }
+        LinearLayout.LayoutParams infoParams = new LinearLayout.LayoutParams(0, -2, 1);
+        infoParams.leftMargin = dp(10);
+        card.addView(info, infoParams);
+
+        card.addView(icon(this, R.drawable.ic_close, 0, "Xóa cả nhóm", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                confirmDeleteGroup(group, byId);
+            }
+        }), size(this, 36, 36, 0));
+
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                boolean open = !expandedGroups.contains(group.key);
+                if (open) expandedGroups.add(group.key);
+                else expandedGroups.remove(group.key);
+                subtitle.setText(groupSubtitle(group, open));
+                if (open && body.getChildCount() == 0) {
+                    fillGroupBody(body, group, byId);
+                    updateHomeJobs();
+                }
+                body.setVisibility(open ? View.VISIBLE : View.GONE);
+            }
+        });
+
+        box.addView(card);
+        boolean open = expandedGroups.contains(group.key);
+        if (open) fillGroupBody(body, group, byId);
+        body.setVisibility(open ? View.VISIBLE : View.GONE);
+        box.addView(body);
+        return box;
+    }
+
+    private void fillGroupBody(LinearLayout body, LibraryGroups.Group group, Map<String, Store.Item> byId) {
+        for (LibraryGroups.Video video : group.episodes) {
+            body.addView(libraryCard(byId.get(video.id)), spaced(6));
+        }
+    }
+
+    private void confirmDeleteGroup(final LibraryGroups.Group group, Map<String, Store.Item> byId) {
+        int marks = 0;
+        for (LibraryGroups.Video video : group.episodes) marks += store.marks(video.id).size();
+        String which = libraryFilter == LibraryFilter.FINISHED ? " đã xong"
+                : libraryFilter == LibraryFilter.UNFINISHED ? " chưa xong" : "";
+        String question = "Xóa " + group.episodes.size() + " tập" + which + " của \""
+                + FbExtractor.cleanTitle(byId.get(group.latest.id).title) + "\" khỏi danh sách"
+                + (marks > 0 ? ", cùng " + marks + " mốc đã lưu" : "")
+                + "? File đã tải vẫn được giữ. Không hoàn tác được.";
+        confirm(question, new Runnable() {
+            @Override
+            public void run() {
+                for (LibraryGroups.Video video : group.episodes) {
+                    store.delete(video.id);
+                    resolved.remove(video.id);
+                    thumbFile(video.id).delete();
+                }
+                expandedGroups.remove(group.key);
+                refreshLibrary();
+            }
+        });
+    }
+
     private View libraryCard(final Store.Item item) {
         LinearLayout card = row(this);
         card.setBackground(pressable(this, PANEL, 12));
@@ -4495,18 +4657,7 @@ public class MainActivity extends Activity {
             }
         });
 
-        ImageView picture = new ImageView(this);
-        picture.setBackground(round(this, PANEL_HI, 8));
-        picture.setClipToOutline(true);
-        Bitmap bitmap = thumbnail(item.id);
-        if (bitmap != null) {
-            picture.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            picture.setImageBitmap(bitmap);
-        } else {
-            picture.setScaleType(ImageView.ScaleType.CENTER);
-            picture.setImageResource(R.drawable.ic_play);
-        }
-        card.addView(picture, size(this, 104, 64, 0));
+        card.addView(libraryPicture(item.id), size(this, 104, 64, 0));
 
         LinearLayout info = column(this);
         TextView title = label(this, FbExtractor.cleanTitle(item.title), 14, TEXT);
@@ -4520,16 +4671,7 @@ public class MainActivity extends Activity {
         info.addView(job);
         jobLabels.put(item.id, job);
 
-        float watched = item.duration > 0 ? Math.min(1f, (float) item.position / item.duration) : 0f;
-        LinearLayout bar = row(this);
-        bar.setBackground(round(this, PANEL_HI, 2));
-        View done = new View(this);
-        done.setBackground(round(this, "yt".equals(activeTab) ? 0xFFEA4335 : ACCENT, 2));
-        bar.addView(done, new LinearLayout.LayoutParams(0, -1, watched));
-        bar.addView(new View(this), new LinearLayout.LayoutParams(0, -1, 1f - watched));
-        LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(-1, dp(3));
-        barParams.topMargin = dp(5);
-        info.addView(bar, barParams);
+        addLibraryProgress(info, item);
 
         LinearLayout.LayoutParams infoParams = new LinearLayout.LayoutParams(0, -2, 1);
         infoParams.leftMargin = dp(10);
