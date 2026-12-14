@@ -36,10 +36,6 @@ import android.os.Handler;
 import android.os.SystemClock;
 import android.os.ParcelFileDescriptor;
 import android.text.Editable;
-import android.text.SpannableStringBuilder;
-import android.text.Spanned;
-import android.text.style.ForegroundColorSpan;
-import android.text.style.RelativeSizeSpan;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
@@ -125,7 +121,6 @@ public class MainActivity extends Activity {
     private static final String KEY_YT_BG_PLAY = "yt_background_play";
     private static final String KEY_AUTO_NEXT = "auto_next";
     private static final String KEY_LIBRARY_GROUP = "library_group";
-    private static final String KEY_ACCENT = "accent_index";
     private static final String KEY_UPDATE_LAST_CHECK = "update_last_check";
     private static final String KEY_UPDATE_TAG = "update_available_tag";
     private static final String KEY_UPDATE_NOTIFIED = "update_notified_tag";
@@ -323,7 +318,6 @@ public class MainActivity extends Activity {
         CookieManager.getInstance().setAcceptCookie(true);
         store = Store.get(this);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        applyAccent(prefs.getInt(KEY_ACCENT, AccentPalette.DEFAULT));
         thumbs = new ThumbLoader();
         seriesMemory = new SeriesMemory(new SeriesMemory.Storage() {
             @Override
@@ -900,19 +894,6 @@ public class MainActivity extends Activity {
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView name = label(this, "Mốc Video", 22, TEXT);
         name.setTypeface(Typeface.DEFAULT_BOLD);
-        // Chấm màu nhấn sau tên app: chạm vào tên để đổi màu giao diện.
-        SpannableStringBuilder nameText = new SpannableStringBuilder("Mốc Video  ●");
-        int dot = nameText.length() - 1;
-        nameText.setSpan(new ForegroundColorSpan(ACCENT), dot, nameText.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        nameText.setSpan(new RelativeSizeSpan(0.6f), dot, nameText.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        name.setText(nameText);
-        name.setContentDescription("Mốc Video. Chạm để đổi màu giao diện");
-        name.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showThemeDialog();
-            }
-        });
         titleRow.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
 
         TextView backupButton = pill(this, "Sao lưu", PANEL, new View.OnClickListener() {
@@ -2500,51 +2481,6 @@ public class MainActivity extends Activity {
         } catch (RuntimeException ignored) {
             // thông báo chỉ là phần thêm: lỗi hệ thống thì vẫn còn thẻ nhắc trong app
         }
-    }
-
-    /** Hộp chọn màu nhấn. Màu áp dụng khi dựng lại giao diện (recreate), nên chỉ đổi ở màn hình chính. */
-    private void showThemeDialog() {
-        final int current = AccentPalette.clamp(prefs.getInt(KEY_ACCENT, AccentPalette.DEFAULT));
-        LinearLayout box = column(this);
-        box.setPadding(dp(20), dp(8), dp(20), dp(4));
-        box.addView(label(this, "Màu của nút, tab và thanh tiến độ.", 14, DIM));
-        LinearLayout swatches = row(this);
-        swatches.setWeightSum(AccentPalette.COLORS.length);
-        final AlertDialog[] holder = new AlertDialog[1];
-        for (int i = 0; i < AccentPalette.COLORS.length; i++) {
-            final int index = i;
-            LinearLayout cell = column(this);
-            cell.setGravity(Gravity.CENTER_HORIZONTAL);
-            View dot = new View(this);
-            GradientDrawable circle = new GradientDrawable();
-            circle.setShape(GradientDrawable.OVAL);
-            circle.setColor(AccentPalette.COLORS[i]);
-            circle.setStroke(dp(i == current ? 3 : 1), i == current ? Color.WHITE : 0x55ffffff);
-            dot.setBackground(circle);
-            cell.addView(dot, new LinearLayout.LayoutParams(dp(42), dp(42)));
-            TextView name = label(this, AccentPalette.NAMES[i], 11, i == current ? TEXT : DIM);
-            name.setGravity(Gravity.CENTER);
-            name.setPadding(0, dp(6), 0, 0);
-            cell.addView(name);
-            cell.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    if (holder[0] != null) holder[0].dismiss();
-                    if (index == current) return;
-                    prefs.edit().putInt(KEY_ACCENT, index).apply();
-                    applyAccent(index);
-                    if (currentId == null) recreate();
-                    else toast("Màu mới sẽ áp dụng khi mở lại app");
-                }
-            });
-            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1);
-            p.topMargin = dp(14);
-            swatches.addView(cell, p);
-        }
-        box.addView(swatches);
-        holder[0] = new AlertDialog.Builder(this).setTitle("Màu giao diện").setView(box)
-                .setNegativeButton("Đóng", null).create();
-        holder[0].show();
     }
 
     private void askBackup() {

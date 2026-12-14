@@ -23,12 +23,8 @@ final class Ui {
     static final int BG = 0xff0d1226, PANEL = 0x26ffffff, PANEL_HI = 0x3dffffff,
             TEXT = 0xffffffff, DIM = 0xb3ffffff, MARK = 0xffffc24c, ERROR = 0xffff8585;
     static final int GLASS_BORDER = 0x38ffffff;
-    /** Màu nhấn đang dùng; đổi bằng applyAccent trước khi dựng giao diện. */
-    static int ACCENT = AccentPalette.color(AccentPalette.DEFAULT);
-
-    static void applyAccent(int index) {
-        ACCENT = AccentPalette.color(index);
-    }
+    /** Màu nhấn (nút đang chọn, tab, thanh tiến độ): tím. */
+    static final int ACCENT = 0xff8b6cff;
 
     static int dp(Context context, int value) {
         return Math.round(value * context.getResources().getDisplayMetrics().density);
