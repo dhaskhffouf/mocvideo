@@ -19,24 +19,42 @@ import android.widget.TextView;
 
 /** Màu sắc và các thành phần giao diện dùng chung. */
 final class Ui {
-    static final int BG = 0xff0f1116, PANEL = 0xff1a1e27, PANEL_HI = 0xff2a303d, ACCENT = 0xff4c8dff,
-            TEXT = 0xffe8eaf0, DIM = 0xff8f97a8, MARK = 0xffffc24c, ERROR = 0xffff8585;
+    /** Giao diện Kính: nền gradient xanh đêm (xem GlassBackground), thẻ và nút trong mờ có viền sáng mảnh. */
+    static final int BG = 0xff0d1226, PANEL = 0x26ffffff, PANEL_HI = 0x3dffffff,
+            TEXT = 0xffffffff, DIM = 0xb3ffffff, MARK = 0xffffc24c, ERROR = 0xffff8585;
+    static final int GLASS_BORDER = 0x38ffffff;
+    /** Màu nhấn đang dùng; đổi bằng applyAccent trước khi dựng giao diện. */
+    static int ACCENT = AccentPalette.color(AccentPalette.DEFAULT);
+
+    static void applyAccent(int index) {
+        ACCENT = AccentPalette.color(index);
+    }
 
     static int dp(Context context, int value) {
         return Math.round(value * context.getResources().getDisplayMetrics().density);
     }
 
+    /** Thẻ, nút, ô nhập (màu trong mờ, góc từ 10dp) được viền sáng và bo thêm cho mềm. */
+    private static boolean isGlass(int color, int radius) {
+        return (color == PANEL || color == PANEL_HI) && radius >= 10;
+    }
+
+    private static int shapeRadius(int color, int radius) {
+        return isGlass(color, radius) && radius <= 16 ? radius + 6 : radius;
+    }
+
     static Drawable round(Context context, int color, int radius) {
         GradientDrawable shape = new GradientDrawable();
         shape.setColor(color);
-        shape.setCornerRadius(dp(context, radius));
+        shape.setCornerRadius(dp(context, shapeRadius(color, radius)));
+        if (isGlass(color, radius)) shape.setStroke(Math.max(1, dp(context, 1)), GLASS_BORDER);
         return shape;
     }
 
     /** Nền bo góc, có hiệu ứng khi chạm. */
     static Drawable pressable(Context context, int color, int radius) {
         return new RippleDrawable(ColorStateList.valueOf(0x40ffffff),
-                round(context, color, radius), round(context, Color.WHITE, radius));
+                round(context, color, radius), round(context, Color.WHITE, shapeRadius(color, radius)));
     }
 
     static LinearLayout column(Context context) {
