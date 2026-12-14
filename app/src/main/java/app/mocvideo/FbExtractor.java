@@ -316,77 +316,122 @@ public final class FbExtractor {
 
     // ==================== TÌM PHẦN TIẾP THEO / VIDEO LIÊN QUAN FACEBOOK ====================
 
+    /** Quét thường (tối đa {@link SeriesQueries#NORMAL_CALLS} lần gọi mạng). */
     public static List<RelatedItem> findRelatedVideos(Video current) {
+        return findRelatedVideos(current, false);
+    }
+
+    /**
+     * Tìm các phần tiếp theo và video liên quan. {@code deep} = quét sâu (nút "Quét lại"): thêm nhiều câu tìm hơn,
+     * tối đa {@link SeriesQueries#DEEP_CALLS} lần gọi mạng. Tiêu đề báo đây đã là tập cuối thì không gọi mạng thêm.
+     */
+    public static List<RelatedItem> findRelatedVideos(Video current, boolean deep) {
         List<RelatedItem> results = new ArrayList<RelatedItem>();
         if (current == null) return results;
 
         Set<String> seenIds = new HashSet<String>();
         if (current.id != null) seenIds.add(current.id);
 
-        String baseTitle = extractBaseSeriesTitle(current.title);
-        int currentPart = extractPartNumber(current.title);
+        String title = current.title;
+        EpisodeTitle cur = EpisodeTitle.parse(title);
 
         for (RelatedItem cand : current.initialCandidates) {
             if (cand.id == null || seenIds.contains(cand.id)) continue;
             seenIds.add(cand.id);
-            boolean isNext = isLikelyNextPart(baseTitle, currentPart, cand.title);
+            boolean isNext = isNextOf(title, cand.title);
             results.add(new RelatedItem(cand.id, cand.url, cand.title, cand.thumbnail, cand.durationMs, isNext));
         }
 
+        int budget = deep ? SeriesQueries.DEEP_CALLS : SeriesQueries.NORMAL_CALLS;
         String html = current.rawHtml;
-        if ((html == null || html.isEmpty()) && current.sourceUrl != null) {
+        if ((html == null || html.isEmpty()) && current.sourceUrl != null && budget > 0) {
+            budget--;
             try {
                 html = Http.getPage(pageUrlFor(current.sourceUrl)).body;
             } catch (Exception ignored) {
             }
         }
         if (html != null) {
-            parseCandidatesFromHtml(html, baseTitle, currentPart, seenIds, results);
+            parseCandidatesFromHtml(html, title, seenIds, results);
         }
 
-        if (countNextParts(results) < 4 && html != null) {
-            String channelVideosUrl = extractChannelVideosUrl(html, current.sourceUrl);
-            if (channelVideosUrl != null) {
+        if (!cur.finalEp) {
+            if (budget > 0 && html != null && needMore(results, cur, 4)) {
+                String channelVideosUrl = extractChannelVideosUrl(html, current.sourceUrl);
+                if (channelVideosUrl != null) {
+                    budget--;
+                    try {
+                        Http.Page channelPage = Http.getPage(channelVideosUrl);
+                        parseCandidatesFromHtml(channelPage.body, title, seenIds, results);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+
+            // Tìm theo tên phim lần lượt: tên đầy đủ, vài từ khóa chính, "tên + tập kế tiếp", tên không dấu...
+            // Dừng khi đã thấy tập kế tiếp và đủ phần tiếp, hoặc hết lượt gọi mạng
+            int enough = deep ? 6 : 3;
+            for (String query : SeriesQueries.build(title, deep)) {
+                if (budget <= 0 || !needMore(results, cur, enough)) break;
+                budget--;
                 try {
-                    Http.Page channelPage = Http.getPage(channelVideosUrl);
-                    parseCandidatesFromHtml(channelPage.body, baseTitle, currentPart, seenIds, results);
+                    String searchUrl = "https://www.facebook.com/watch/search/?q=" + URLEncoder.encode(query, "UTF-8");
+                    Http.Page searchPage = Http.getPage(searchUrl);
+                    parseCandidatesFromHtml(searchPage.body, title, seenIds, results);
                 } catch (Exception ignored) {
                 }
             }
         }
 
-        if (countNextParts(results) < 3 && baseTitle.length() >= 4) {
-            try {
-                String query = URLEncoder.encode(baseTitle, "UTF-8");
-                String searchUrl = "https://www.facebook.com/watch/search/?q=" + query;
-                Http.Page searchPage = Http.getPage(searchUrl);
-                parseCandidatesFromHtml(searchPage.body, baseTitle, currentPart, seenIds, results);
-            } catch (Exception ignored) {
-            }
-        }
+        return sortScanResults(results, cur, 15);
+    }
 
+    /**
+     * Xếp kết quả quét: các phần tiếp theo (theo mùa rồi số tập tăng dần) lên đầu, rồi các video liên quan khác.
+     * Cắt còn {@code cap} mục.
+     */
+    static List<RelatedItem> sortScanResults(List<RelatedItem> results, EpisodeTitle cur, int cap) {
         List<RelatedItem> nextParts = new ArrayList<RelatedItem>();
         List<RelatedItem> others = new ArrayList<RelatedItem>();
         for (RelatedItem item : results) {
             if (item.isNextPart) nextParts.add(item);
             else others.add(item);
         }
+        final int defaultSeason = cur == null ? 0 : cur.season;
         Collections.sort(nextParts, new Comparator<RelatedItem>() {
             @Override
             public int compare(RelatedItem a, RelatedItem b) {
-                int pa = extractPartNumber(a.title);
-                int pb = extractPartNumber(b.title);
-                if (pa > 0 && pb > 0 && pa != pb) return Integer.compare(pa, pb);
-                return 0;
+                long ka = EpisodeTitle.parse(a.title).orderKey(defaultSeason);
+                long kb = EpisodeTitle.parse(b.title).orderKey(defaultSeason);
+                // mục không có số tập (Long.MAX_VALUE) đứng sau; hai mục cùng khóa giữ thứ tự cũ
+                return ka == kb ? 0 : (ka < kb ? -1 : 1);
             }
         });
 
         List<RelatedItem> finalList = new ArrayList<RelatedItem>(nextParts);
         finalList.addAll(others);
-        return finalList.size() > 15 ? finalList.subList(0, 15) : finalList;
+        return finalList.size() > cap ? new ArrayList<RelatedItem>(finalList.subList(0, cap)) : finalList;
     }
 
-    private static int countNextParts(List<RelatedItem> list) {
+    /**
+     * Còn cần tìm thêm không: chưa thấy tập kế tiếp ngay sau tập đang xem (khi tiêu đề có số tập),
+     * hoặc số phần tiếp theo chưa tới {@code enough}.
+     */
+    static boolean needMore(List<RelatedItem> results, EpisodeTitle cur, int enough) {
+        if (countNextParts(results) < enough) return true;
+        return cur != null && cur.episode > 0 && !hasExactNext(results, cur);
+    }
+
+    /** Trong danh sách có tập đúng kế tiếp (số tập = tập cuối của tập đang xem + 1) không. */
+    static boolean hasExactNext(List<RelatedItem> results, EpisodeTitle cur) {
+        if (results == null || cur == null || cur.episode <= 0) return false;
+        for (RelatedItem item : results) {
+            if (item.isNextPart && EpisodeTitle.parse(item.title).isExactNextOf(cur)) return true;
+        }
+        return false;
+    }
+
+    static int countNextParts(List<RelatedItem> list) {
         int c = 0;
         for (RelatedItem item : list) {
             if (item.isNextPart) c++;
@@ -394,7 +439,7 @@ public final class FbExtractor {
         return c;
     }
 
-    private static void parseCandidatesFromHtml(String html, String baseTitle, int currentPart,
+    private static void parseCandidatesFromHtml(String html, String currentTitle,
                                                 Set<String> seenIds, List<RelatedItem> out) {
         if (html == null) return;
         Map<String, Video> found = new LinkedHashMap<String, Video>();
@@ -423,7 +468,7 @@ public final class FbExtractor {
             String title = cleanTitle(v.title.replaceAll("\\s+", " ").trim());
             if (title.startsWith("http")) continue;
             seenIds.add(v.id);
-            boolean isNext = isLikelyNextPart(baseTitle, currentPart, title);
+            boolean isNext = isNextOf(currentTitle, title);
             out.add(new RelatedItem(
                     v.id,
                     "https://www.facebook.com/watch/?v=" + v.id,
@@ -446,7 +491,7 @@ public final class FbExtractor {
                 continue;
             }
             seenIds.add(vid);
-            boolean isNext = isLikelyNextPart(baseTitle, currentPart, title);
+            boolean isNext = isNextOf(currentTitle, title);
             out.add(new RelatedItem(
                     vid,
                     "https://www.facebook.com/watch/?v=" + vid,
@@ -477,44 +522,34 @@ public final class FbExtractor {
 
     /**
      * Tên series, bỏ số tập và phần thừa. Số tập đứng cuối ("Phim X Tập 3 | ...") thì lấy phần trước số tập;
-     * số tập đứng đầu tiêu đề ("P3 Phim X ...") thì lấy phần sau số tập.
+     * số tập đứng đầu tiêu đề ("P3 Phim X ...") thì lấy phần sau số tập. Nhận nhiều kiểu ghi số tập, khoảng tập và
+     * mùa, xem {@link EpisodeTitle}.
      */
     public static String extractBaseSeriesTitle(String title) {
-        if (title == null) return "";
-        String s = cleanTitle(title);
-        s = s.replaceAll("#\\S+", " ");
-        Matcher m = Pattern.compile("(?i)\\b(?:" + PART_WORDS + ")\\s*\\d+").matcher(s);
-        if (m.find()) {
-            String before = s.substring(0, m.start());
-            if (MediaKind.flat(before).trim().length() < 4) {
-                s = s.substring(m.end()).replaceFirst("^[\\s:.,\\-–—|)\\]]+", "");
-            } else {
-                s = before;
-            }
-        }
-        s = s.replaceAll("(?i)\\b(full|trọn bộ|thuyết minh|vietsub|lồng tiếng|hd|1080p|720p)\\b.*", " ");
-        s = s.replaceAll("[\\[\\]()【】|_-]+", " ").replaceAll("\\s+", " ").trim();
-        return s.length() > 45 ? s.substring(0, 45).trim() : s;
+        return EpisodeTitle.baseOf(title);
     }
 
+    /** Số tập của tiêu đề (đầu khoảng tập "Tập 1 - 30" là 1), -1 nếu không có. */
     public static int extractPartNumber(String title) {
-        if (title == null) return -1;
-        Matcher m = Pattern.compile("(?i)\\b(?:" + PART_WORDS + ")\\s*(\\d+)").matcher(title);
-        if (m.find()) {
-            try {
-                return Integer.parseInt(m.group(1));
-            } catch (Exception ignored) {
-            }
-        }
-        return -1;
+        return EpisodeTitle.partOf(title);
     }
 
-    /** Cùng series với tiêu đề gốc baseTitle (tiêu đề ứng viên có chứa phần tên gốc). */
+    /**
+     * Cùng series với tiêu đề gốc baseTitle: tiêu đề ứng viên có chứa phần tên gốc, hoặc (khi ứng viên bị cắt "…" nên
+     * ngắn hơn) tên gốc của ứng viên là phần đầu của tên gốc này.
+     */
     public static boolean isSameSeries(String baseTitle, String candidateTitle) {
         if (baseTitle == null || candidateTitle == null) return false;
         // So sánh sau khi bỏ dấu, ký tự lạ và biểu tượng cảm xúc, để "-", "|", emoji hay dấu cách thừa không làm lệch
         String base = MediaKind.flat(baseTitle).trim();
-        return base.length() >= 4 && MediaKind.flat(candidateTitle).contains(base);
+        if (base.length() < 4) return false;
+        if (MediaKind.flat(candidateTitle).contains(base)) return true;
+        String t = candidateTitle.trim();
+        if (t.endsWith("…") || t.endsWith("...")) {
+            String candBase = MediaKind.flat(EpisodeTitle.baseOf(candidateTitle)).trim();
+            return candBase.length() >= 16 && base.startsWith(candBase);
+        }
+        return false;
     }
 
     /**
@@ -525,11 +560,30 @@ public final class FbExtractor {
         if (candidateTitle == null || !isSameSeries(baseTitle, candidateTitle)) return false;
         int candPart = extractPartNumber(candidateTitle);
         if (candPart > 0) return currentPart <= 0 || candPart > currentPart;
+        return noNumberLooksLikeNext(candidateTitle, currentPart <= 0);
+    }
+
+    /**
+     * Như {@link #isLikelyNextPart(String, int, String)} nhưng so cả mùa và khoảng tập, và nhận ứng viên cùng phim
+     * theo hai lớp: chứa tên gốc, hoặc khớp chắc theo từ khóa tên phim ({@link SeriesMatch#STRONG}).
+     */
+    public static boolean isNextOf(String currentTitle, String candidateTitle) {
+        if (candidateTitle == null) return false;
+        EpisodeTitle cur = EpisodeTitle.parse(currentTitle);
+        boolean same = isSameSeries(cur.base, candidateTitle)
+                || SeriesMatch.level(currentTitle, candidateTitle) == SeriesMatch.STRONG;
+        if (!same) return false;
+        EpisodeTitle cand = EpisodeTitle.parse(candidateTitle);
+        if (cand.episode > 0) return cand.isLaterThan(cur);
+        return cand.finalEp || noNumberLooksLikeNext(candidateTitle, cur.episode <= 0);
+    }
+
+    private static boolean noNumberLooksLikeNext(String candidateTitle, boolean currentHasNoNumber) {
         String candLower = candidateTitle.toLowerCase(Locale.ROOT);
         boolean hasPartKeyword = candLower.contains("tập ") || candLower.contains("phần ")
                 || candLower.contains("full") || candLower.contains("cuối");
         // Không có số tập: chỉ coi là phần tiếp khi có từ khóa (full, cuối...) hoặc tập đang xem cũng không có số
-        return hasPartKeyword || currentPart <= 0;
+        return hasPartKeyword || currentHasNoNumber;
     }
 
     private static String unescapeJson(String s) {

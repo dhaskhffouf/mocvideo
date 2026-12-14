@@ -31,13 +31,25 @@ final class SeriesMemory {
         final String id, url, title;
         final long durationMs;
         final int part;
+        /** Số mùa ghi trong tiêu đề, 0 nếu không ghi. */
+        final int season;
 
         Ep(String id, String url, String title, long durationMs, int part) {
+            this(id, url, title, durationMs, part, 0);
+        }
+
+        Ep(String id, String url, String title, long durationMs, int part, int season) {
             this.id = id;
             this.url = url;
             this.title = title;
             this.durationMs = durationMs;
             this.part = part;
+            this.season = season;
+        }
+
+        /** Khóa phân biệt tập: mùa + số tập (mùa không ghi là 0). */
+        long key() {
+            return season * 100000L + part;
         }
     }
 
@@ -67,7 +79,8 @@ final class SeriesMemory {
     /** Ghi nhớ video đang xem nếu nó là một tập có số (tập/phần/part/ep/p N). */
     void remember(String platform, String id, String url, String title, long durationMs) {
         List<Ep> one = new ArrayList<Ep>();
-        one.add(new Ep(id, url, title, durationMs, FbExtractor.extractPartNumber(title)));
+        EpisodeTitle t = EpisodeTitle.parse(title);
+        one.add(new Ep(id, url, title, durationMs, t.episode, t.season));
         remember(platform, title, one);
     }
 
@@ -78,7 +91,8 @@ final class SeriesMemory {
         List<Ep> eps = new ArrayList<Ep>();
         for (FbExtractor.RelatedItem it : items) {
             if (it == null || it.title == null || !sameSeries(keyTitle, base, it.title)) continue;
-            eps.add(new Ep(it.id, it.url, it.title, it.durationMs, FbExtractor.extractPartNumber(it.title)));
+            EpisodeTitle t = EpisodeTitle.parse(it.title);
+            eps.add(new Ep(it.id, it.url, it.title, it.durationMs, t.episode, t.season));
         }
         remember(platform, keyTitle, eps);
     }
@@ -114,7 +128,8 @@ final class SeriesMemory {
                     if (e == null) continue;
                     boolean replaced = false;
                     for (Ep n : add) {
-                        if (n.id.equals(e.optString("id")) || n.part == e.optInt("p")) {
+                        if (n.id.equals(e.optString("id"))
+                                || (n.part == e.optInt("p") && n.season == e.optInt("s", 0))) {
                             replaced = true;
                             break;
                         }
@@ -122,15 +137,16 @@ final class SeriesMemory {
                     if (!replaced) kept.put(e);
                 }
             }
-            Set<Integer> parts = new HashSet<Integer>();
+            Set<Long> parts = new HashSet<Long>();
             for (Ep n : add) {
-                if (!parts.add(n.part)) continue; // hai bản cùng số tập: giữ bản đầu danh sách
+                if (!parts.add(n.key())) continue; // hai bản cùng số tập: giữ bản đầu danh sách
                 JSONObject e = new JSONObject();
                 e.put("id", n.id);
                 e.put("u", n.url);
                 e.put("t", n.title);
                 e.put("d", n.durationMs);
                 e.put("p", n.part);
+                if (n.season > 0) e.put("s", n.season);
                 kept.put(e);
             }
             while (kept.length() > MAX_EPISODES) kept = remove(kept, 0);
@@ -160,14 +176,14 @@ final class SeriesMemory {
                 JSONObject e = eps.optJSONObject(j);
                 if (e == null) continue;
                 out.add(new Ep(e.optString("id"), e.optString("u"), e.optString("t"),
-                        e.optLong("d", 0), e.optInt("p", 0)));
+                        e.optLong("d", 0), e.optInt("p", 0), e.optInt("s", 0)));
             }
             break;
         }
         Collections.sort(out, new Comparator<Ep>() {
             @Override
             public int compare(Ep a, Ep b) {
-                return Integer.compare(a.part, b.part);
+                return a.key() == b.key() ? 0 : (a.key() < b.key() ? -1 : 1);
             }
         });
         return out;
@@ -207,13 +223,15 @@ final class SeriesMemory {
      */
     static List<FbExtractor.RelatedItem> arrange(List<FbExtractor.RelatedItem> found, List<Ep> remembered,
                                                  String currentId, String currentTitle) {
-        String base = FbExtractor.extractBaseSeriesTitle(currentTitle);
-        int cur = FbExtractor.extractPartNumber(currentTitle);
+        EpisodeTitle curT = EpisodeTitle.parse(currentTitle);
+        String base = curT.base;
+        int cur = curT.episode;
+        final int defSeason = curT.season;
 
         Set<String> seenIds = new HashSet<String>();
         if (currentId != null) seenIds.add(currentId);
-        Set<Integer> seenParts = new HashSet<Integer>();
-        if (cur > 0) seenParts.add(cur);
+        Set<Long> seenParts = new HashSet<Long>();
+        if (cur > 0) seenParts.add(curT.orderKey(defSeason));
 
         List<FbExtractor.RelatedItem> next = new ArrayList<FbExtractor.RelatedItem>();
         List<FbExtractor.RelatedItem> prev = new ArrayList<FbExtractor.RelatedItem>();
@@ -223,11 +241,12 @@ final class SeriesMemory {
         if (found != null) {
             for (FbExtractor.RelatedItem it : found) {
                 if (it == null || it.id == null || !seenIds.add(it.id)) continue;
-                int p = FbExtractor.extractPartNumber(it.title);
+                EpisodeTitle et = EpisodeTitle.parse(it.title);
+                int p = et.episode;
                 boolean series = it.title != null && sameSeries(currentTitle, base, it.title);
                 if (series && p > 0) {
-                    if (!seenParts.add(p)) continue; // đã có một bản của tập này
-                    if (cur > 0 && p < cur) prev.add(copy(it, false, true));
+                    if (!seenParts.add(et.orderKey(defSeason))) continue; // đã có một bản của tập này
+                    if (cur > 0 && !et.isLaterThan(curT)) prev.add(copy(it, false, true));
                     else next.add(copy(it, true, false));
                 } else if (it.isNextPart) {
                     next.add(copy(it, true, false)); // không có số tập (full, cuối...)
@@ -242,9 +261,10 @@ final class SeriesMemory {
             for (Ep e : remembered) {
                 if (e.id == null || e.id.isEmpty() || e.part <= 0 || seenIds.contains(e.id)) continue;
                 if (!sameSeries(currentTitle, base, e.title)) continue; // khóa rút gọn có thể trùng với series khác
-                if (!seenParts.add(e.part)) continue;
+                EpisodeTitle et = EpisodeTitle.parse(e.title);
+                if (!seenParts.add(et.orderKey(defSeason))) continue;
                 seenIds.add(e.id);
-                boolean later = e.part > cur;
+                boolean later = et.isLaterThan(curT);
                 FbExtractor.RelatedItem item = new FbExtractor.RelatedItem(
                         e.id, e.url, e.title, null, e.durationMs, later, !later);
                 if (later) next.add(item);
@@ -252,27 +272,25 @@ final class SeriesMemory {
             }
         }
         for (FbExtractor.RelatedItem it : weak) {
-            int p = FbExtractor.extractPartNumber(it.title);
+            EpisodeTitle et = EpisodeTitle.parse(it.title);
             // trùng số với tập đã có (kể cả tập đang xem): nhiều khả năng là phim khác hoặc bản đăng lại
-            if (!seenParts.add(p)) {
+            if (!seenParts.add(et.orderKey(defSeason))) {
                 others.add(copy(it, false, false));
                 continue;
             }
             FbExtractor.RelatedItem item = new FbExtractor.RelatedItem(
                     it.id, it.url, it.title, it.thumbnail, it.durationMs, false, false, true);
-            if (cur > 0 && p < cur) prev.add(item);
+            if (cur > 0 && !et.isLaterThan(curT)) prev.add(item);
             else next.add(item);
         }
 
         Comparator<FbExtractor.RelatedItem> byPart = new Comparator<FbExtractor.RelatedItem>() {
             @Override
             public int compare(FbExtractor.RelatedItem a, FbExtractor.RelatedItem b) {
-                int pa = FbExtractor.extractPartNumber(a.title);
-                int pb = FbExtractor.extractPartNumber(b.title);
                 // mục không có số tập (full, cuối...) đứng sau các tập có số
-                if (pa <= 0) pa = Integer.MAX_VALUE;
-                if (pb <= 0) pb = Integer.MAX_VALUE;
-                return pa == pb ? 0 : (pa < pb ? -1 : 1);
+                long ka = EpisodeTitle.parse(a.title).orderKey(defSeason);
+                long kb = EpisodeTitle.parse(b.title).orderKey(defSeason);
+                return ka == kb ? 0 : (ka < kb ? -1 : 1);
             }
         };
         Collections.sort(next, byPart); // sort ổn định, giữ thứ tự cũ khi bằng nhau
@@ -307,5 +325,55 @@ final class SeriesMemory {
             if (first == null && !it.isPrevPart) first = it;
         }
         return first;
+    }
+
+    /** Kết quả chọn video phát tiếp: video, có phải tập cuối không, và các tập bị bỏ qua nếu có. */
+    static final class NextPlan {
+        /** Video sẽ phát; null nếu không có gì để phát. */
+        final FbExtractor.RelatedItem item;
+        /** Tập đang xem là tập cuối của phim (và không còn tập nào sau nó). */
+        final boolean finalEpisode;
+        /** Tập đầu tiên bị bỏ qua (tập đang xem + 1), 0 nếu không thiếu tập nào. */
+        final int missingFrom;
+        /** Số tập bị bỏ qua giữa tập đang xem và video sẽ phát. */
+        final int missingCount;
+        /** Số tập của video sẽ phát, 0 nếu không rõ. */
+        final int playingEpisode;
+
+        NextPlan(FbExtractor.RelatedItem item, boolean finalEpisode, int missingFrom, int missingCount,
+                 int playingEpisode) {
+            this.item = item;
+            this.finalEpisode = finalEpisode;
+            this.missingFrom = missingFrom;
+            this.missingCount = missingCount;
+            this.playingEpisode = playingEpisode;
+        }
+
+        boolean hasGap() {
+            return item != null && missingCount > 0;
+        }
+
+        /** "tập 6" hoặc "tập 6–8"; chuỗi rỗng khi không thiếu. */
+        String missingLabel() {
+            if (missingCount <= 0) return "";
+            if (missingCount == 1) return "tập " + missingFrom;
+            return "tập " + missingFrom + "–" + (missingFrom + missingCount - 1);
+        }
+    }
+
+    /**
+     * Chọn video phát khi hết tập hoặc bấm "Tiếp", kèm thông tin thiếu tập/tập cuối.
+     * Ưu tiên tập đúng kế tiếp (danh sách đã xếp tập nhỏ trước nên tập N+1 luôn đứng đầu nếu có). Không có thì phát
+     * tập sau gần nhất và báo thiếu tập. Tập đang xem là tập cuối mà không còn phần tiếp thì không phát gì.
+     */
+    static NextPlan planNext(List<FbExtractor.RelatedItem> items, String currentId, String currentTitle) {
+        EpisodeTitle cur = EpisodeTitle.parse(currentTitle);
+        FbExtractor.RelatedItem item = pickNext(items, currentId);
+        boolean isPart = item != null && item.isNextPart;
+        if (!isPart && cur.finalEp) return new NextPlan(null, true, 0, 0, 0);
+        if (!isPart) return new NextPlan(item, false, 0, 0, 0);
+        EpisodeTitle et = EpisodeTitle.parse(item.title);
+        int missing = et.missingAfter(cur);
+        return new NextPlan(item, false, missing > 0 ? cur.episodeEnd + 1 : 0, missing, Math.max(et.episode, 0));
     }
 }

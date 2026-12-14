@@ -242,6 +242,7 @@ public class MainActivity extends Activity {
     private boolean loopEnabled; // lặp video đang xem; tự tắt khi mở video khác
     private final Set<String> expandedTitles = new HashSet<String>(); // dòng đang mở rộng tên trong danh sách tập
     private int libraryFilter = LibraryFilter.UNFINISHED; // Chưa xong hoặc Đã xong (không có mục Tất cả)
+    private boolean libraryFiltersOpen; // mũi tên ▼ cạnh "đã xem (N)": mở bộ lọc và nút dọn; chỉ nhớ khi app còn chạy
     private boolean libraryGroupEnabled = true; // gộp các tập cùng bộ phim thành một nhóm
     private final Set<String> expandedGroups = new HashSet<String>(); // nhóm đang mở trong thư viện
     // Vòng quay giữa khung video khi mạng chậm phải đợi dữ liệu
@@ -253,6 +254,10 @@ public class MainActivity extends Activity {
     private View episodesScrim;
     private boolean episodesOpen;
     private boolean relatedLoading, relatedYoutube; // trạng thái tải danh sách liên quan, dùng cho bảng danh sách tập
+    private FbExtractor.Video relatedSource; // video đã dùng để quét danh sách liên quan, để bấm "Quét lại"
+    private String relatedTitle; // tiêu đề dùng để xếp tập và chọn tập kế tiếp
+    private TextView rescanButton, episodesRescanButton, relatedHint, episodesHint;
+    private String relatedHintText; // thông báo thiếu tập / tập cuối dưới tiêu đề danh sách
     // Tự phát video tiếp theo khi hết video
     private boolean autoNext = true;
     private String autoNextDoneFor; // video đã tự chuyển tiếp một lần (tránh chuyển lặp khi trang vẫn báo đứng ở cuối)
@@ -1379,9 +1384,27 @@ public class MainActivity extends Activity {
         marksBox = column(this);
         details.addView(marksBox);
 
+        // Tiêu đề danh sách phần tiếp theo, nút "Quét lại" nằm ngay cạnh
+        LinearLayout relatedRow = row(this);
+        relatedRow.setPadding(0, dp(18), 0, dp(4));
         relatedHeader = label(this, "", 13, DIM);
-        relatedHeader.setPadding(dp(2), dp(18), 0, dp(4));
-        details.addView(relatedHeader);
+        relatedHeader.setPadding(dp(2), 0, dp(8), 0);
+        relatedRow.addView(relatedHeader, new LinearLayout.LayoutParams(0, -2, 1));
+        rescanButton = pill(this, "⟳ Quét lại", PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                rescanRelated();
+            }
+        });
+        rescanButton.setTextSize(12);
+        rescanButton.setPadding(dp(12), 0, dp(12), 0);
+        rescanButton.setContentDescription("Quét lại các phần tiếp theo, tìm kỹ hơn");
+        relatedRow.addView(rescanButton, size(this, -2, 32, 0));
+        details.addView(relatedRow);
+        relatedHint = label(this, "", 12, MARK);
+        relatedHint.setPadding(dp(2), 0, 0, dp(4));
+        relatedHint.setVisibility(View.GONE);
+        details.addView(relatedHint);
         relatedBox = column(this);
         details.addView(relatedBox);
 
@@ -1725,9 +1748,14 @@ public class MainActivity extends Activity {
         closeEpisodes(false);
         expandedTitles.clear();
         relatedLoading = false;
+        relatedSource = null;
+        relatedTitle = null;
+        relatedHintText = null;
         relatedItems = new ArrayList<FbExtractor.RelatedItem>();
         if (relatedBox != null) relatedBox.removeAllViews();
         if (relatedHeader != null) relatedHeader.setText("");
+        updateRelatedHint();
+        updateRescanButtons();
     }
 
     /** Mở trình phát ngay; tiêu đề và thời lượng lấy sau ở luồng nền. */
@@ -2673,11 +2701,25 @@ public class MainActivity extends Activity {
      * video liên quan đầu tiên (không lấy tập trước).
      */
     private FbExtractor.RelatedItem nextRelated() {
+        return nextPlan().item;
+    }
+
+    /**
+     * Như {@link #nextRelated()} kèm thông tin: tập đang xem là tập cuối, hay danh sách bị thiếu tập (sẽ nhảy qua tập
+     * nào). Hàng đợi "Xem sau" luôn đi trước.
+     */
+    private SeriesMemory.NextPlan nextPlan() {
         WatchQueue.Entry queued = queue == null ? null : queue.first(currentId);
         if (queued != null) {
-            return new FbExtractor.RelatedItem(queued.id, queued.url, queued.title, queued.thumbnail, queued.durationMs, true);
+            return new SeriesMemory.NextPlan(new FbExtractor.RelatedItem(queued.id, queued.url, queued.title,
+                    queued.thumbnail, queued.durationMs, true), false, 0, 0, 0);
         }
-        return SeriesMemory.pickNext(relatedItems, currentId);
+        return SeriesMemory.planNext(relatedItems, currentId, relatedTitle);
+    }
+
+    /** "Thiếu tập 6, đang phát tập 7" (hoặc "tập 6–8"). */
+    private String gapMessage(SeriesMemory.NextPlan plan) {
+        return "Thiếu " + plan.missingLabel() + ", đang phát tập " + plan.playingEpisode;
     }
 
     private void toggleAutoNext() {
@@ -2708,14 +2750,16 @@ public class MainActivity extends Activity {
         }
         if (!autoNext || currentId.equals(autoNextDoneFor)) return false;
         autoNextDoneFor = currentId;
-        FbExtractor.RelatedItem next = nextRelated();
+        SeriesMemory.NextPlan plan = nextPlan();
+        FbExtractor.RelatedItem next = plan.item;
         if (next == null) {
-            toast("Hết video. Chưa có video tiếp theo để tự phát");
+            toast(plan.finalEpisode ? "Đây là tập cuối. Hết phim rồi"
+                    : "Hết video. Chưa có video tiếp theo để tự phát");
             return false;
         }
-        toast("Tự phát tiếp: " + FbExtractor.cleanTitle(next.title));
+        toast(plan.hasGap() ? gapMessage(plan) : "Tự phát tiếp: " + FbExtractor.cleanTitle(next.title));
         autoNextOpening = fullscreen;
-        skipNext();
+        skipNext(true);
         return true;
     }
 
@@ -2724,7 +2768,10 @@ public class MainActivity extends Activity {
      * tự phát, hoặc khi app đã có video tiếp theo để phát. Bật tự phát mà app chưa có gì thì để YouTube tự chọn.
      */
     private boolean wantEndGuard() {
-        return !loopEnabled && (sleepMode == SLEEP_END || !autoNext || nextRelated() != null);
+        if (loopEnabled) return false;
+        if (sleepMode == SLEEP_END || !autoNext) return true;
+        SeriesMemory.NextPlan plan = nextPlan();
+        return plan.item != null || plan.finalEpisode; // tập cuối: giữ ở cuối, đừng để YouTube tự phát video khác
     }
 
     private String endGuardJs() {
@@ -2732,12 +2779,19 @@ public class MainActivity extends Activity {
     }
 
     private void skipNext() {
+        skipNext(false);
+    }
+
+    /** {@code auto}: do tự phát khi hết video (thông báo đã được báo rồi, không báo lại). */
+    private void skipNext(boolean auto) {
         if (currentId == null) return;
-        FbExtractor.RelatedItem next = nextRelated();
+        SeriesMemory.NextPlan plan = nextPlan();
+        FbExtractor.RelatedItem next = plan.item;
         if (next == null) {
-            toast("Chưa có video tiếp theo (đang tìm hoặc không có)");
+            toast(plan.finalEpisode ? "Đây là tập cuối" : "Chưa có video tiếp theo (đang tìm hoặc không có)");
             return;
         }
+        if (!auto && plan.hasGap()) toast(gapMessage(plan));
         String yt = YtExtractor.findLink(next.url);
         if (yt == null) {
             openLink(next.url); // Facebook: lấy link xong mới mở, và không chạy nền
@@ -3631,8 +3685,8 @@ public class MainActivity extends Activity {
     private void renderSearch() {
         libraryBox.removeAllViews();
         jobLabels.clear();
-        libraryHeader.setText("Kết quả YouTube cho “" + searchQuery + "”"
-                + (searchItems.isEmpty() ? "" : " (" + searchItems.size() + ")"));
+        setViewedHeader(libraryHeader, "Kết quả YouTube cho “" + searchQuery + "”"
+                + (searchItems.isEmpty() ? "" : " (" + searchItems.size() + ")"), false);
 
         LinearLayout top = row(this);
         top.addView(pill(this, "Đóng kết quả", PANEL, new View.OnClickListener() {
@@ -3963,21 +4017,32 @@ public class MainActivity extends Activity {
     }
 
     private void loadRelatedVideos(final FbExtractor.Video found) {
+        loadRelatedVideos(found, false);
+    }
+
+    /** Quét danh sách phần tiếp theo và video liên quan. {@code deep}: quét sâu (nút "Quét lại"), giữ danh sách cũ trong lúc quét. */
+    private void loadRelatedVideos(final FbExtractor.Video found, final boolean deep) {
         if (relatedBox == null || relatedHeader == null) return;
-        relatedBox.removeAllViews();
-        relatedItems = new ArrayList<FbExtractor.RelatedItem>();
+        if (!deep) {
+            relatedBox.removeAllViews();
+            relatedItems = new ArrayList<FbExtractor.RelatedItem>();
+        }
         final boolean isYoutube = "yt".equals(found.platform) || YtExtractor.isYouTubeUrl(found.sourceUrl);
         relatedYoutube = isYoutube;
+        relatedSource = found;
+        relatedTitle = found.title;
         relatedLoading = true;
+        updateRescanButtons();
         refreshEpisodes();
-        relatedHeader.setText(isYoutube ? "Đang tìm video YouTube tiếp theo…" : "Đang tìm các phần Facebook tiếp theo…");
+        relatedHeader.setText(deep ? "Đang quét kỹ các phần tiếp theo…"
+                : (isYoutube ? "Đang tìm video YouTube tiếp theo…" : "Đang tìm các phần Facebook tiếp theo…"));
         final int seq = sourceSequence;
         new Thread() {
             @Override
             public void run() {
                 List<FbExtractor.RelatedItem> raw = isYoutube
-                        ? YtExtractor.findRelatedVideos(found)
-                        : FbExtractor.findRelatedVideos(found);
+                        ? YtExtractor.findRelatedVideos(found, deep)
+                        : FbExtractor.findRelatedVideos(found, deep);
                 final List<FbExtractor.RelatedItem> list = withSeriesMemory(found, isYoutube ? "yt" : "fb", raw);
                 handler.post(new Runnable() {
                     @Override
@@ -3986,7 +4051,11 @@ public class MainActivity extends Activity {
                         relatedBox.removeAllViews();
                         relatedItems = list;
                         relatedLoading = false;
+                        relatedHintText = seriesHint(list, found.title, deep);
+                        updateRelatedHint();
+                        updateRescanButtons();
                         refreshEpisodes();
+                        if (deep) toast(rescanSummary(list, found.title));
                         if (list.isEmpty()) {
                             relatedHeader.setText("Không tìm thấy phần tiếp theo công khai.");
                             return;
@@ -3999,6 +4068,74 @@ public class MainActivity extends Activity {
                 });
             }
         }.start();
+    }
+
+    /** Nút "Quét lại": quét sâu hơn (nhiều câu tìm hơn) cho video đang xem. */
+    private void rescanRelated() {
+        if (currentId == null) return;
+        if (relatedLoading) {
+            toast("Đang quét, đợi một chút…");
+            return;
+        }
+        if (relatedSource == null) {
+            toast("Video chưa tải xong nên chưa quét được. Thử lại sau vài giây");
+            return;
+        }
+        loadRelatedVideos(relatedSource, true);
+    }
+
+    private void updateRescanButtons() {
+        String text = relatedLoading ? "Đang quét…" : "⟳ Quét lại";
+        float alpha = relatedLoading ? 0.6f : 1f;
+        if (rescanButton != null) {
+            rescanButton.setText(text);
+            rescanButton.setAlpha(alpha);
+        }
+        if (episodesRescanButton != null) {
+            episodesRescanButton.setText(text);
+            episodesRescanButton.setAlpha(alpha);
+        }
+    }
+
+    /**
+     * Dòng báo dưới tiêu đề danh sách: "Đây là tập cuối", hoặc thiếu tập (sẽ phát tập sau gần nhất); null nếu không
+     * có gì cần báo.
+     */
+    private String seriesHint(List<FbExtractor.RelatedItem> list, String title, boolean deepDone) {
+        if (title == null) return null;
+        SeriesMemory.NextPlan plan = SeriesMemory.planNext(list, currentId, title);
+        EpisodeTitle cur = EpisodeTitle.parse(title);
+        if (plan.item == null && plan.finalEpisode) return "Đây là tập cuối của phim.";
+        if (plan.hasGap()) {
+            return "Chưa tìm thấy " + plan.missingLabel() + (deepDone ? " dù đã quét kỹ" : "")
+                    + ". Hết tập này sẽ phát tập " + plan.playingEpisode + ".";
+        }
+        if (deepDone && cur.episode > 0 && !FbExtractor.hasExactNext(list, cur)) {
+            return "Quét kỹ xong nhưng chưa thấy tập " + (cur.episodeEnd + 1) + ".";
+        }
+        return null;
+    }
+
+    private String rescanSummary(List<FbExtractor.RelatedItem> list, String title) {
+        EpisodeTitle cur = EpisodeTitle.parse(title);
+        if (cur.finalEp) return "Quét lại xong: đây là tập cuối";
+        if (cur.episode > 0) {
+            return FbExtractor.hasExactNext(list, cur) ? "Quét lại xong: đã có tập " + (cur.episodeEnd + 1)
+                    : "Quét lại xong: chưa thấy tập " + (cur.episodeEnd + 1);
+        }
+        return "Quét lại xong: " + list.size() + " video";
+    }
+
+    private void updateRelatedHint() {
+        boolean show = relatedHintText != null && relatedHintText.length() > 0;
+        if (relatedHint != null) {
+            relatedHint.setText(show ? relatedHintText : "");
+            relatedHint.setVisibility(show ? View.VISIBLE : View.GONE);
+        }
+        if (episodesHint != null) {
+            episodesHint.setText(show ? relatedHintText : "");
+            episodesHint.setVisibility(show ? View.VISIBLE : View.GONE);
+        }
     }
 
     /**
@@ -4199,9 +4336,25 @@ public class MainActivity extends Activity {
         head.setPadding(dp(14), dp(4), dp(4), dp(4));
         episodesTitle = label(this, "Danh sách tập", 14, TEXT);
         episodesTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        episodesTitle.setSingleLine(true);
+        episodesTitle.setEllipsize(TextUtils.TruncateAt.END);
         head.addView(episodesTitle, new LinearLayout.LayoutParams(0, -2, 1));
+        episodesRescanButton = pill(this, "⟳ Quét lại", PANEL_HI, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                rescanRelated();
+            }
+        });
+        episodesRescanButton.setTextSize(12);
+        episodesRescanButton.setPadding(dp(10), 0, dp(10), 0);
+        episodesRescanButton.setContentDescription("Quét lại các phần tiếp theo, tìm kỹ hơn");
+        head.addView(episodesRescanButton, size(this, -2, 30, 6));
         head.addView(icon(this, R.drawable.ic_close, 0, "Đóng danh sách tập", close), size(this, 40, 40, 0));
         episodesPanel.addView(head);
+        episodesHint = label(this, "", 12, MARK);
+        episodesHint.setPadding(dp(14), dp(2), dp(10), dp(4));
+        episodesHint.setVisibility(View.GONE);
+        episodesPanel.addView(episodesHint);
 
         ScrollView scroll = new ScrollView(this);
         episodesList = column(this);
@@ -4714,10 +4867,10 @@ public class MainActivity extends Activity {
                 : "Video " + platformName + " đã xem (" + filtered.size() + ")";
         final List<WatchQueue.Entry> queued = queue.list();
         if (queued.isEmpty()) {
-            libraryHeader.setText(viewedTitle);
+            setViewedHeader(libraryHeader, viewedTitle, !filtered.isEmpty());
         } else {
             // Hàng đợi nằm trên cùng, bên dưới là danh sách đã xem với tiêu đề riêng
-            libraryHeader.setText("Hàng đợi xem sau (" + queued.size() + ")");
+            setViewedHeader(libraryHeader, "Hàng đợi xem sau (" + queued.size() + ")", false);
             LinearLayout top = row(this);
             top.addView(pill(this, "Xóa hết hàng đợi", PANEL, new View.OnClickListener() {
                 @Override
@@ -4735,6 +4888,7 @@ public class MainActivity extends Activity {
             for (WatchQueue.Entry entry : queued) libraryBox.addView(queueCard(entry), spaced(8));
             TextView viewedHeader = label(this, viewedTitle, 13, DIM);
             viewedHeader.setPadding(dp(2), dp(20), 0, 0);
+            setViewedHeader(viewedHeader, viewedTitle, !filtered.isEmpty());
             libraryBox.addView(viewedHeader);
         }
         if (filtered.isEmpty()) {
@@ -4772,8 +4926,40 @@ public class MainActivity extends Activity {
         updateHomeJobs();
     }
 
-    /** Hàng chọn Tất cả, Chưa xong, Đã xong, và nút dọn các video đã xem xong của tab đang mở. */
+    /**
+     * Tiêu đề "Video … đã xem (N)". Có video thì kèm mũi tên: ▼ khi đóng (kèm tên bộ lọc đang chọn), ▲ khi mở;
+     * chạm chữ hoặc mũi tên để mở/đóng hàng bộ lọc và nút dọn bên dưới.
+     */
+    private void setViewedHeader(TextView header, String title, boolean toggle) {
+        int top = header.getPaddingTop();
+        if (!toggle) {
+            header.setText(title);
+            header.setOnClickListener(null);
+            header.setClickable(false);
+            header.setContentDescription(null);
+            header.setPadding(dp(2), top, 0, 0);
+            return;
+        }
+        String filterName = libraryFilter == LibraryFilter.FINISHED ? "Đã xong"
+                : libraryFilter == LibraryFilter.UNFINISHED ? "Chưa xong" : "";
+        header.setText(libraryFiltersOpen ? title + "  ▲"
+                : title + (filterName.isEmpty() ? "" : " · " + filterName) + "  ▼");
+        header.setContentDescription(title + (libraryFiltersOpen ? ", bộ lọc đang mở, chạm để đóng"
+                : ", bộ lọc đang đóng, chạm để mở"));
+        header.setPadding(dp(2), top, dp(12), dp(8));
+        header.setClickable(true);
+        header.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                libraryFiltersOpen = !libraryFiltersOpen;
+                refreshLibrary();
+            }
+        });
+    }
+
+    /** Hàng chọn Chưa xong, Đã xong, Gộp bộ phim, và nút dọn các video đã xem xong; chỉ hiện khi mũi tên ▼ đã mở. */
     private void addLibraryFilterBar(final List<Store.Item> filtered, String platformName) {
+        if (!libraryFiltersOpen) return;
         int unfinished = 0;
         final List<Store.Item> finished = new ArrayList<Store.Item>();
         for (Store.Item item : filtered) {

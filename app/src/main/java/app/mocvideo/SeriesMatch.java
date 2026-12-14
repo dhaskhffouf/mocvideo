@@ -41,11 +41,17 @@ final class SeriesMatch {
     private SeriesMatch() {
     }
 
+    /** Từ (đã bỏ dấu, chữ thường) quá chung chung để dùng làm từ khóa tìm phim. */
+    static boolean isGeneric(String flatWord) {
+        return flatWord == null || flatWord.length() < 2 || GENERIC.contains(flatWord) || flatWord.matches("\\d+");
+    }
+
     /** Các từ đặc trưng của tiêu đề, không trùng lặp, giữ thứ tự xuất hiện. */
     static Set<String> keywords(String title) {
         Set<String> out = new LinkedHashSet<String>();
         if (title == null) return out;
-        String s = FbExtractor.cleanTitle(title);
+        // bỏ số tập/mùa/khoảng tập ở bất cứ kiểu ghi nào (xem EpisodeTitle), rồi hashtag
+        String s = EpisodeTitle.removeMarkers(title);
         s = s.replaceAll("#\\S+", " ");
         s = PART.matcher(s).replaceAll(" ");
         for (String w : MediaKind.flat(s).trim().split("\\s+")) {

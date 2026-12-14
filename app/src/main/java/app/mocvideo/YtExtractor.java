@@ -163,8 +163,16 @@ public final class YtExtractor {
         return video;
     }
 
-    /** Tìm danh sách video tiếp theo và video liên quan trên YouTube. */
+    /** Tìm danh sách video tiếp theo và video liên quan trên YouTube (quét thường). */
     public static List<FbExtractor.RelatedItem> findRelatedVideos(FbExtractor.Video current) {
+        return findRelatedVideos(current, false);
+    }
+
+    /**
+     * Như {@link #findRelatedVideos(FbExtractor.Video)}; {@code deep} = quét sâu (nút "Quét lại") với nhiều câu tìm
+     * hơn. Lượt gọi mạng tối đa tính cả lần gọi lấy danh sách gợi ý của YouTube.
+     */
+    public static List<FbExtractor.RelatedItem> findRelatedVideos(FbExtractor.Video current, boolean deep) {
         List<FbExtractor.RelatedItem> results = new ArrayList<FbExtractor.RelatedItem>();
         if (current == null || current.id == null) return results;
 
@@ -184,65 +192,47 @@ public final class YtExtractor {
 
             Set<String> seenIds = new HashSet<String>();
             seenIds.add(current.id);
-            String baseTitle = FbExtractor.extractBaseSeriesTitle(current.title);
-            int currentPart = FbExtractor.extractPartNumber(current.title);
+            String title = current.title;
+            EpisodeTitle cur = EpisodeTitle.parse(title);
 
-            walkRelated(root, baseTitle, currentPart, seenIds, results, 0);
+            walkRelated(root, title, seenIds, results, 0);
 
-            // Tìm bù: YouTube hay chỉ gợi ý vài tập, nên tìm thêm theo tên series để lấp các tập còn thiếu
-            if (currentPart > 0 && baseTitle.length() >= 4 && countNextParts(results) < 3) {
-                try {
-                    SearchPage page = search(baseTitle, null);
-                    for (SearchItem si : page.items) {
-                        if (si.id == null || seenIds.contains(si.id)) continue;
-                        if (!FbExtractor.isSameSeries(baseTitle, si.title)) continue;
-                        seenIds.add(si.id);
-                        results.add(new FbExtractor.RelatedItem(si.id, si.url(), si.title, null, si.durationMs,
-                                FbExtractor.isLikelyNextPart(baseTitle, currentPart, si.title)));
+            // Tìm bù: YouTube hay chỉ gợi ý vài tập, nên tìm thêm theo tên series để lấp các tập còn thiếu.
+            // Thử lần lượt: tên đầy đủ, vài từ khóa chính, "tên + tập kế tiếp", tên không dấu... (cho tới khi đủ)
+            if (cur.episode > 0 && !cur.finalEp) {
+                int budget = (deep ? SeriesQueries.DEEP_CALLS : SeriesQueries.NORMAL_CALLS) - 1; // 1 lần đã gọi ở trên
+                int enough = deep ? 6 : 3;
+                for (String query : SeriesQueries.build(title, deep)) {
+                    if (budget <= 0 || !FbExtractor.needMore(results, cur, enough)) break;
+                    budget--;
+                    try {
+                        SearchPage page = search(query, null);
+                        for (SearchItem si : page.items) {
+                            if (si.id == null || seenIds.contains(si.id)) continue;
+                            if (!FbExtractor.isSameSeries(cur.base, si.title)
+                                    && SeriesMatch.level(title, si.title) != SeriesMatch.STRONG) continue;
+                            seenIds.add(si.id);
+                            results.add(new FbExtractor.RelatedItem(si.id, si.url(), si.title, null, si.durationMs,
+                                    FbExtractor.isNextOf(title, si.title)));
+                        }
+                    } catch (Exception ignored) {
                     }
-                } catch (Exception ignored) {
                 }
             }
 
-            List<FbExtractor.RelatedItem> nextParts = new ArrayList<FbExtractor.RelatedItem>();
-            List<FbExtractor.RelatedItem> others = new ArrayList<FbExtractor.RelatedItem>();
-            for (FbExtractor.RelatedItem item : results) {
-                if (item.isNextPart) nextParts.add(item);
-                else others.add(item);
-            }
-            Collections.sort(nextParts, new Comparator<FbExtractor.RelatedItem>() {
-                @Override
-                public int compare(FbExtractor.RelatedItem a, FbExtractor.RelatedItem b) {
-                    int pa = FbExtractor.extractPartNumber(a.title);
-                    int pb = FbExtractor.extractPartNumber(b.title);
-                    if (pa > 0 && pb > 0 && pa != pb) return Integer.compare(pa, pb);
-                    return 0;
-                }
-            });
-
-            List<FbExtractor.RelatedItem> finalList = new ArrayList<FbExtractor.RelatedItem>(nextParts);
-            finalList.addAll(others);
-            return finalList.size() > 30 ? finalList.subList(0, 30) : finalList;
+            return FbExtractor.sortScanResults(results, cur, 30);
         } catch (Exception ignored) {
             return results;
         }
     }
 
-    private static int countNextParts(List<FbExtractor.RelatedItem> list) {
-        int c = 0;
-        for (FbExtractor.RelatedItem item : list) {
-            if (item.isNextPart) c++;
-        }
-        return c;
-    }
-
-    private static void walkRelated(Object node, String baseTitle, int currentPart,
+    private static void walkRelated(Object node, String currentTitle,
                                     Set<String> seenIds, List<FbExtractor.RelatedItem> out, int depth) {
         if (depth > 40 || out.size() >= 30) return;
         if (node instanceof JSONArray) {
             JSONArray arr = (JSONArray) node;
             for (int i = 0; i < arr.length(); i++) {
-                walkRelated(arr.opt(i), baseTitle, currentPart, seenIds, out, depth + 1);
+                walkRelated(arr.opt(i), currentTitle, seenIds, out, depth + 1);
             }
             return;
         }
@@ -257,7 +247,7 @@ public final class YtExtractor {
                 long durMs = parseDurationText(readText(r.optJSONObject("lengthText")));
                 if (vid != null && vid.length() == 11 && !seenIds.contains(vid) && title.length() >= 3) {
                     seenIds.add(vid);
-                    boolean isNext = FbExtractor.isLikelyNextPart(baseTitle, currentPart, title);
+                    boolean isNext = FbExtractor.isNextOf(currentTitle, title);
                     out.add(new FbExtractor.RelatedItem(
                             vid,
                             "https://www.youtube.com/watch?v=" + vid,
@@ -277,7 +267,7 @@ public final class YtExtractor {
                 String title = findFirstText(lvm);
                 if (vid != null && vid.length() == 11 && !seenIds.contains(vid) && title.length() >= 3) {
                     seenIds.add(vid);
-                    boolean isNext = FbExtractor.isLikelyNextPart(baseTitle, currentPart, title);
+                    boolean isNext = FbExtractor.isNextOf(currentTitle, title);
                     out.add(new FbExtractor.RelatedItem(
                             vid,
                             "https://www.youtube.com/watch?v=" + vid,
@@ -294,7 +284,7 @@ public final class YtExtractor {
         while (keys.hasNext()) {
             Object child = o.opt((String) keys.next());
             if (child instanceof JSONObject || child instanceof JSONArray) {
-                walkRelated(child, baseTitle, currentPart, seenIds, out, depth + 1);
+                walkRelated(child, currentTitle, seenIds, out, depth + 1);
             }
         }
     }
