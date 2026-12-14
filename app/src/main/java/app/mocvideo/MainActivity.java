@@ -1237,15 +1237,8 @@ public class MainActivity extends Activity {
         stage.addView(hudLabel, hudParams);
 
         centerOverlay = row(this);
-        centerOverlay.setGravity(Gravity.CENTER_VERTICAL);
+        centerOverlay.setGravity(Gravity.CENTER);
         centerOverlay.setVisibility(View.GONE);
-
-        centerOverlay.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-
-        TextView back10Btn = stageJumpButton("-10s", -10000);
-        centerOverlay.addView(back10Btn, new LinearLayout.LayoutParams(dp(56), dp(46)));
-
-        centerOverlay.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1.4f));
 
         centerPlayButton = icon(this, R.drawable.ic_play, 0x88000000, "Phát hoặc tạm dừng", new View.OnClickListener() {
             @Override
@@ -1255,13 +1248,6 @@ public class MainActivity extends Activity {
         });
         centerPlayButton.setBackground(pressable(this, 0x88000000, 32));
         centerOverlay.addView(centerPlayButton, new LinearLayout.LayoutParams(dp(64), dp(64)));
-
-        centerOverlay.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1.4f));
-
-        TextView forward10Btn = stageJumpButton("+10s", 10000);
-        centerOverlay.addView(forward10Btn, new LinearLayout.LayoutParams(dp(56), dp(46)));
-
-        centerOverlay.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
 
         stage.addView(centerOverlay, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
 
@@ -1949,23 +1935,6 @@ public class MainActivity extends Activity {
     }
 
     // ---------------------------------------------------------------- cử chỉ chạm
-
-    private TextView stageJumpButton(String text, final int delta) {
-        TextView btn = pill(this, text, 0x88000000, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (ready) {
-                    boolean shouldKeepPlaying = isPlayingNow();
-                    seek(position() + delta);
-                    showControlsTemporarily(shouldKeepPlaying);
-                }
-            }
-        });
-        btn.setBackground(pressable(this, 0x88000000, 23));
-        btn.setTextColor(Color.WHITE);
-        btn.setPadding(0, 0, 0, 0);
-        return btn;
-    }
 
     private void setupStageTouch() {
         scaleDetector = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {

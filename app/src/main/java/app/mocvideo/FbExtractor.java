@@ -439,8 +439,8 @@ public final class FbExtractor {
         return c;
     }
 
-    private static void parseCandidatesFromHtml(String html, String currentTitle,
-                                                Set<String> seenIds, List<RelatedItem> out) {
+    static void parseCandidatesFromHtml(String html, String currentTitle,
+                                        Set<String> seenIds, List<RelatedItem> out) {
         if (html == null) return;
         Map<String, Video> found = new LinkedHashMap<String, Video>();
         int at = 0;
@@ -479,13 +479,14 @@ public final class FbExtractor {
             ));
         }
 
-        Pattern p = Pattern.compile(
-                "\"(?:video_id|id)\"\\s*:\\s*\"(\\d{10,20})\"[^{}]{0,600}?\"(?:name|title|text)\"\\s*:\\s*\"([^\"]{4,200})\"");
-        Matcher m = p.matcher(html);
+        Matcher m = FALLBACK_CANDIDATE.matcher(html);
         while (m.find()) {
-            String vid = m.group(1);
+            String vid = m.group(2);
             if (seenIds.contains(vid)) continue;
-            String rawTitle = unescapeJson(m.group(2));
+            // Mã dài kèm một cái tên cũng là dạng của trang, người đăng hay người bình luận (đường dẫn video của họ
+            // không phát được), nên chỉ nhận khi có khoá video_id hoặc khối dữ liệu ghi rõ là Video
+            if (!"video_id".equals(m.group(1)) && !insideVideoObject(html, m.start(), m.end())) continue;
+            String rawTitle = unescapeJson(m.group(3));
             String title = cleanTitle(rawTitle.replaceAll("\\s+", " ").trim());
             if (title.length() < 4 || title.startsWith("http") || title.equals("Facebook") || title.equals("Watch")) {
                 continue;
@@ -501,6 +502,22 @@ public final class FbExtractor {
                     isNext
             ));
         }
+    }
+
+    private static final Pattern FALLBACK_CANDIDATE = Pattern.compile(
+            "\"(video_id|id)\"\\s*:\\s*\"(\\d{10,20})\"[^{}]{0,600}?\"(?:name|title|text)\"\\s*:\\s*\"([^\"]{4,200})\"");
+    private static final Pattern TYPENAME_VIDEO = Pattern.compile("\"__typename\"\\s*:\\s*\"Video\"");
+
+    /**
+     * Đoạn [start, end) nằm trong một khối JSON có "__typename":"Video" (cả khối, từ dấu { mở gần nhất tới dấu }
+     * đóng đầu tiên). Khối User, Page, Group... không tính.
+     */
+    static boolean insideVideoObject(String html, int start, int end) {
+        int open = html.lastIndexOf('{', start);
+        if (open < 0) return false;
+        int close = html.indexOf('}', end);
+        if (close < 0) close = Math.min(html.length(), end + 400);
+        return TYPENAME_VIDEO.matcher(html.substring(open, Math.min(close, open + 2000))).find();
     }
 
     private static String extractChannelVideosUrl(String html, String sourceUrl) {
