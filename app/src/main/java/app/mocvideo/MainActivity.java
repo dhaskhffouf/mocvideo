@@ -21,6 +21,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.media.AudioManager;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
@@ -56,6 +57,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -202,6 +204,12 @@ public class MainActivity extends Activity {
     private TextView seekHint, episodesButton, episodesTitle;
     private AutoNextSwitch autoNextSwitch;
     private WatchQueue queue; // hàng đợi "Xem sau"
+    private SkipIntro skipIntro; // điểm bắt đầu (bỏ qua mở đầu) theo từng bộ phim
+    private TextView introButton;
+    private ImageView loopButton;
+    private boolean loopEnabled; // lặp video đang xem; tự tắt khi mở video khác
+    private final Set<String> expandedTitles = new HashSet<String>(); // dòng đang mở rộng tên trong danh sách tập
+    private int libraryFilter = LibraryFilter.ALL;
     // Vòng quay giữa khung video khi mạng chậm phải đợi dữ liệu
     private FrameLayout bufferSpinner;
     private boolean bufferingWanted;
@@ -288,6 +296,17 @@ public class MainActivity extends Activity {
             @Override
             public void save(String json) {
                 prefs.edit().putString("watch_queue", json).apply();
+            }
+        });
+        skipIntro = new SkipIntro(new SkipIntro.Storage() {
+            @Override
+            public String load() {
+                return prefs.getString("skip_intro", null);
+            }
+
+            @Override
+            public void save(String json) {
+                prefs.edit().putString("skip_intro", json).apply();
             }
         });
         playbackSpeed = prefs.getFloat(KEY_PLAYBACK_SPEED, 1.0f);
@@ -420,6 +439,7 @@ public class MainActivity extends Activity {
                     + "var v=document.querySelector('video');"
                     + "if(!v)return '';"
                     + endGuardJs()
+                    + "if(v.loop!==" + loopEnabled + ")v.loop=" + loopEnabled + ";"
                     + (justLeft ? "if(v.muted)v.muted=false;if(v.paused&&!v.ended){try{v.play();}catch(e){}}" : "")
                     + "if(document.querySelector('.ad-showing'))return '';"
                     + JS_PAGE_VIDEO_ID
@@ -1191,6 +1211,10 @@ public class MainActivity extends Activity {
 
         LinearLayout actionRow = row(this);
         actionRow.setGravity(Gravity.CENTER_VERTICAL);
+        GradientDrawable gap = new GradientDrawable(); // khoảng cách 8dp giữa các nút đang hiện
+        gap.setSize(dp(8), 1);
+        actionRow.setDividerDrawable(gap);
+        actionRow.setShowDividers(LinearLayout.SHOW_DIVIDER_MIDDLE);
         downloadButton = pill(this, "Tải về chất lượng cao", PANEL, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -1199,6 +1223,15 @@ public class MainActivity extends Activity {
         });
         downloadButton.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_download, 0, 0, 0);
         actionRow.addView(downloadButton, size(this, -2, 38, 0));
+
+        introButton = pill(this, "Điểm bắt đầu", PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleIntro();
+            }
+        });
+        introButton.setPadding(dp(12), 0, dp(12), 0);
+        actionRow.addView(introButton, size(this, -2, 38, 0));
 
         bgPlayPlayerButton = pill(this, "Nền: Bật", 0xFFD93025, new View.OnClickListener() {
             @Override
@@ -1426,6 +1459,7 @@ public class MainActivity extends Activity {
                 + "  var playBtn = document.querySelector('.ytp-large-play-button,button[aria-label*=\"Phát\"],button[aria-label*=\"Play\"]');"
                 + "  if (v.paused && playBtn && v.currentTime === 0) { try { playBtn.click(); } catch(e){} }"
                 + "  if (v.muted) v.muted = false;"
+                + "  if (v.loop !== " + loopEnabled + ") v.loop = " + loopEnabled + ";"
                 + "  if (v.readyState > 0 && Math.abs(v.playbackRate - " + effectiveSpeed() + ") > 0.01) v.playbackRate = " + effectiveSpeed() + ";"
                 + JS_PAGE_VIDEO_ID
                 + "  var dur = (v.duration && isFinite(v.duration)) ? Math.round(v.duration * 1000) : 0;"
@@ -1571,6 +1605,7 @@ public class MainActivity extends Activity {
 
     private void clearRelated() {
         closeEpisodes(false);
+        expandedTitles.clear();
         relatedLoading = false;
         relatedItems = new ArrayList<FbExtractor.RelatedItem>();
         if (relatedBox != null) relatedBox.removeAllViews();
@@ -2155,6 +2190,15 @@ public class MainActivity extends Activity {
         });
         buttons.addView(playButton, size(this, 46, 38, 0));
 
+        loopButton = icon(this, R.drawable.ic_repeat, PANEL, "Lặp video", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleLoop();
+            }
+        });
+        loopButton.setColorFilter(DIM);
+        buttons.addView(loopButton, size(this, 38, 38, 4));
+
         buttons.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
 
         speedButton = pill(this, speedButtonText(), PANEL, new View.OnClickListener() {
@@ -2363,7 +2407,7 @@ public class MainActivity extends Activity {
      * liên quan đầu tiên). Trả về true nếu đã dừng hoặc đã chuyển video.
      */
     private boolean onVideoEnded() {
-        if (currentId == null) return false;
+        if (currentId == null || loopEnabled) return false;
         if (sleepMode == SLEEP_END) {
             fireSleep(true);
             return true;
@@ -2386,7 +2430,7 @@ public class MainActivity extends Activity {
      * tự phát, hoặc khi app đã có video tiếp theo để phát. Bật tự phát mà app chưa có gì thì để YouTube tự chọn.
      */
     private boolean wantEndGuard() {
-        return sleepMode == SLEEP_END || !autoNext || nextRelated() != null;
+        return !loopEnabled && (sleepMode == SLEEP_END || !autoNext || nextRelated() != null);
     }
 
     private String endGuardJs() {
@@ -2773,6 +2817,55 @@ public class MainActivity extends Activity {
             musicSpeed = 1.0f;
             if (speedButton != null) speedButton.setText(speedButtonText());
             applyPlaybackSpeed();
+        }
+    }
+
+    /** Bộ phim của video đang xem đã có điểm bắt đầu thì nút hiện mốc và dấu ✕ (bấm để xóa), chưa có thì bấm để đặt. */
+    private void updateIntroButton() {
+        if (introButton == null) return;
+        Store.Item item = currentId == null ? null : store.item(currentId);
+        int start = item == null ? 0 : skipIntro.startFor(item.title);
+        introButton.setText(start > 0 ? "Bắt đầu: " + time(start) + " ✕" : "Điểm bắt đầu");
+    }
+
+    private void toggleIntro() {
+        Store.Item item = currentId == null ? null : store.item(currentId);
+        if (item == null) return;
+        if (skipIntro.startFor(item.title) > 0) {
+            skipIntro.clear(item.title);
+            toast("Đã xóa điểm bắt đầu của bộ phim này");
+        } else {
+            int now = position();
+            int result = skipIntro.set(item.title, now);
+            if (result == SkipIntro.SAVED) {
+                toast("Đã lưu điểm bắt đầu " + time(now) + ". Các tập khác của bộ phim này sẽ tự nhảy tới đây");
+            } else if (result == SkipIntro.TOO_EARLY) {
+                toast("Hãy tua tới hết đoạn mở đầu rồi bấm lại");
+            } else {
+                toast("Tên video quá ngắn nên app không nhận ra các tập khác của bộ phim");
+            }
+        }
+        updateIntroButton();
+        showControlsTemporarily(isPlayingNow());
+    }
+
+    private void toggleLoop() {
+        if (currentId == null) return;
+        setLoop(!loopEnabled);
+        toast(loopEnabled ? "Lặp video: Bật" : "Lặp video: Tắt");
+        showControlsTemporarily(isPlayingNow());
+    }
+
+    /** Bật hoặc tắt lặp video đang xem. Bật thì video hết sẽ phát lại từ đầu, không tự chuyển tập. */
+    private void setLoop(boolean on) {
+        loopEnabled = on;
+        if (exoPlayer != null) exoPlayer.setRepeatMode(on ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);
+        if (usingYtWeb && ytWebPlayer != null) {
+            evalYtJs("var v=document.querySelector('video');if(v)v.loop=" + on + ";");
+        }
+        if (loopButton != null) {
+            loopButton.setColorFilter(on ? ACCENT : DIM);
+            loopButton.setContentDescription(on ? "Tắt lặp video" : "Lặp video");
         }
     }
 
@@ -3334,6 +3427,7 @@ public class MainActivity extends Activity {
         store.savePosition(id, item.position, 0);
         boolean sameVideo = id.equals(currentId);
         currentId = id;
+        if (!sameVideo) setLoop(false); // lặp chỉ áp cho một video
         currentIsYoutube = YtExtractor.isYouTubeUrl(item.url);
         updateBgPlayVisuals();
         if (currentIsYoutube && ytBgPlayEnabled) {
@@ -3341,6 +3435,12 @@ public class MainActivity extends Activity {
         }
         if (mediaSession != null) mediaSession.setActive(true);
         resumeAt = item.position;
+        // Tập mới của bộ phim đã có điểm bắt đầu thì bỏ qua đoạn mở đầu; tập xem dở thì tiếp tục chỗ cũ
+        int introStart = SkipIntro.skipTarget(skipIntro.startFor(item.title), resumeAt, item.duration);
+        if (introStart > 0) {
+            resumeAt = introStart;
+            toast("Đã bỏ qua mở đầu (" + time(introStart) + ")");
+        }
         autoPlay = true;
         jobWasRunning = false;
         videoWidth = 0;
@@ -3350,13 +3450,14 @@ public class MainActivity extends Activity {
         refreshKind();
         if (speedButton != null) speedButton.setText(speedButtonText());
         titleLabel.setText(FbExtractor.cleanTitle(item.title));
+        updateIntroButton();
         homeScreen.setVisibility(View.GONE);
         playerScreen.setVisibility(View.VISIBLE);
         controls.setVisibility(View.VISIBLE);
         sizeStage();
         seekBar.setMax(Math.max(1, item.duration));
-        seekBar.setProgress(item.position);
-        timeNow.setText(time(item.position));
+        seekBar.setProgress(resumeAt);
+        timeNow.setText(time(resumeAt));
         timeTotal.setText(time(item.duration));
         refreshMarks();
         detailScroll.scrollTo(0, 0);
@@ -3518,10 +3619,19 @@ public class MainActivity extends Activity {
         badge.setPadding(0, 0, 0, dp(2));
         info.addView(badge);
 
-        TextView name = label(this, item.title, 13, TEXT);
-        name.setMaxLines(2);
-        name.setEllipsize(TextUtils.TruncateAt.END);
+        final TextView name = label(this, item.title, 13, TEXT);
+        applyTitleExpansion(name, expandedTitles.contains(item.id));
         info.addView(name);
+        // Chạm vào chữ thì mở rộng cho đọc đủ tên, chạm lần nữa thì thu lại. Chạm ảnh bìa hoặc phần còn lại thì phát.
+        info.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                boolean expand = !expandedTitles.contains(item.id);
+                if (expand) expandedTitles.add(item.id);
+                else expandedTitles.remove(item.id);
+                applyTitleExpansion(name, expand);
+            }
+        });
         LinearLayout.LayoutParams infoParams = new LinearLayout.LayoutParams(0, -2, 1);
         infoParams.leftMargin = dp(10);
         card.addView(info, infoParams);
@@ -3529,6 +3639,11 @@ public class MainActivity extends Activity {
         card.addView(queueToggle(new WatchQueue.Entry(item.id, item.url, item.title, item.thumbnail, item.durationMs)),
                 size(this, 36, 40, 0));
         return card;
+    }
+
+    private static void applyTitleExpansion(TextView name, boolean expanded) {
+        name.setMaxLines(expanded ? Integer.MAX_VALUE : 2);
+        name.setEllipsize(expanded ? null : TextUtils.TruncateAt.END);
     }
 
     /** Ảnh bìa có ô thời lượng ở góc dưới phải, dùng cho danh sách tập, hàng đợi. */
@@ -3862,6 +3977,7 @@ public class MainActivity extends Activity {
                 .setHandleAudioBecomingNoisy(true) // rút tai nghe thì tự dừng
                 .setWakeMode(C.WAKE_MODE_NETWORK)
                 .build();
+        exoPlayer.setRepeatMode(loopEnabled ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);
 
         exoPlayer.addListener(new Player.Listener() {
             @Override
@@ -4296,9 +4412,76 @@ public class MainActivity extends Activity {
                     + platformName + " bấm Chia sẻ rồi chọn Mốc Video.", 14, DIM);
             hint.setPadding(dp(2), dp(10), 0, 0);
             libraryBox.addView(hint);
+        } else {
+            addLibraryFilterBar(filtered, platformName);
         }
-        for (Store.Item item : filtered) libraryBox.addView(libraryCard(item), spaced(8));
+        int shown = 0;
+        for (Store.Item item : filtered) {
+            if (!LibraryFilter.matches(libraryFilter, item.position, item.duration)) continue;
+            libraryBox.addView(libraryCard(item), spaced(8));
+            shown++;
+        }
+        if (!filtered.isEmpty() && shown == 0) {
+            TextView none = label(this, "Không có video nào trong mục này", 14, DIM);
+            none.setPadding(dp(2), dp(10), 0, 0);
+            libraryBox.addView(none);
+        }
         updateHomeJobs();
+    }
+
+    /** Hàng chọn Tất cả, Chưa xong, Đã xong, và nút dọn các video đã xem xong của tab đang mở. */
+    private void addLibraryFilterBar(final List<Store.Item> filtered, String platformName) {
+        int unfinished = 0;
+        final List<Store.Item> finished = new ArrayList<Store.Item>();
+        for (Store.Item item : filtered) {
+            if (LibraryFilter.isFinished(item.position, item.duration)) finished.add(item);
+            else unfinished++;
+        }
+        LinearLayout chips = row(this);
+        chips.addView(filterChip("Tất cả (" + filtered.size() + ")", LibraryFilter.ALL), size(this, -2, 34, 0));
+        chips.addView(filterChip("Chưa xong (" + unfinished + ")", LibraryFilter.UNFINISHED), size(this, -2, 34, 6));
+        chips.addView(filterChip("Đã xong (" + finished.size() + ")", LibraryFilter.FINISHED), size(this, -2, 34, 6));
+        HorizontalScrollView scroller = new HorizontalScrollView(this);
+        scroller.setHorizontalScrollBarEnabled(false);
+        scroller.addView(chips);
+        libraryBox.addView(scroller, spaced(8));
+
+        if (finished.isEmpty()) return;
+        int markCount = 0;
+        for (Store.Item item : finished) markCount += store.marks(item.id).size();
+        final String question = "Xóa " + finished.size() + " video đã xem xong khỏi danh sách " + platformName
+                + (markCount > 0 ? ", cùng " + markCount + " mốc đã lưu của chúng" : "")
+                + "? File đã tải vẫn được giữ. Không hoàn tác được.";
+        LinearLayout clean = row(this);
+        clean.addView(pill(this, "Dọn " + finished.size() + " video đã xem xong", PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                confirm(question, new Runnable() {
+                    @Override
+                    public void run() {
+                        for (Store.Item item : finished) {
+                            store.delete(item.id);
+                            resolved.remove(item.id);
+                            thumbFile(item.id).delete();
+                        }
+                        refreshLibrary();
+                    }
+                });
+            }
+        }), size(this, -2, 34, 0));
+        libraryBox.addView(clean, spaced(8));
+    }
+
+    private TextView filterChip(String text, final int mode) {
+        TextView chip = pill(this, text, libraryFilter == mode ? ACCENT : PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                libraryFilter = mode;
+                refreshLibrary();
+            }
+        });
+        chip.setPadding(dp(12), 0, dp(12), 0);
+        return chip;
     }
 
     private View libraryCard(final Store.Item item) {
