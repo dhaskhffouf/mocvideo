@@ -39,7 +39,18 @@ public final class Updater {
         }
     }
 
-    public static void check(final Activity activity, final boolean manual) {
+    /** Nhận kết quả mỗi lần kiểm tra thành công (chạy trên luồng giao diện): tag bản mới, hoặc null nếu đang dùng bản mới nhất. */
+    public interface Listener {
+        void onChecked(String newerTag);
+    }
+
+    public static void check(Activity activity, boolean manual) {
+        check(activity, manual, true, null);
+    }
+
+    /** showDialog = false: chỉ báo qua listener, không bật hộp thoại (dùng khi kiểm tra lại lúc quay về app). */
+    public static void check(final Activity activity, final boolean manual, final boolean showDialog,
+                             final Listener listener) {
         final Handler handler = new Handler(Looper.getMainLooper());
         if (manual) {
             Toast.makeText(activity, "Đang kiểm tra bản cập nhật…", Toast.LENGTH_SHORT).show();
@@ -105,9 +116,11 @@ public final class Updater {
                                             "Đang dùng bản mới nhất (" + currentVer + ")",
                                             Toast.LENGTH_SHORT).show();
                                 }
+                                if (listener != null) listener.onChecked(null);
                                 return;
                             }
-                            showUpdateDialog(activity, tagName, currentVer, notes, apkUrl);
+                            if (listener != null) listener.onChecked(tagName);
+                            if (showDialog) showUpdateDialog(activity, tagName, currentVer, notes, apkUrl);
                         }
                     });
                 } catch (Exception e) {
@@ -127,21 +140,7 @@ public final class Updater {
     }
 
     private static boolean isNewerVersion(String remoteTag, String localVersion) {
-        if (remoteTag == null || remoteTag.isEmpty()) return false;
-        String r = remoteTag.replaceFirst("^[vV]", "").trim();
-        String l = localVersion == null ? "0" : localVersion.replaceFirst("^[vV]", "").trim();
-        if (r.equalsIgnoreCase(l)) return false;
-
-        String[] rParts = r.split("[^0-9]+");
-        String[] lParts = l.split("[^0-9]+");
-        int max = Math.max(rParts.length, lParts.length);
-        for (int i = 0; i < max; i++) {
-            int rv = i < rParts.length && !rParts[i].isEmpty() ? Integer.parseInt(rParts[i]) : 0;
-            int lv = i < lParts.length && !lParts[i].isEmpty() ? Integer.parseInt(lParts[i]) : 0;
-            if (rv > lv) return true;
-            if (rv < lv) return false;
-        }
-        return false;
+        return UpdatePolicy.isNewerVersion(remoteTag, localVersion);
     }
 
     private static void showUpdateDialog(final Activity activity, final String newVersion,

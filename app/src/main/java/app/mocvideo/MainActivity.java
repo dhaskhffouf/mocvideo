@@ -5,6 +5,10 @@ import static app.mocvideo.Ui.*;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -122,6 +126,13 @@ public class MainActivity extends Activity {
     private static final String KEY_AUTO_NEXT = "auto_next";
     private static final String KEY_LIBRARY_GROUP = "library_group";
     private static final String KEY_ACCENT = "accent_index";
+    private static final String KEY_UPDATE_LAST_CHECK = "update_last_check";
+    private static final String KEY_UPDATE_TAG = "update_available_tag";
+    private static final String KEY_UPDATE_NOTIFIED = "update_notified_tag";
+    private static final String KEY_UPDATE_NOTIF_ASKED = "update_notif_asked";
+    private static final String UPDATE_CHANNEL_ID = "update";
+    private static final int UPDATE_NOTIFICATION_ID = 7001;
+    private static final String ACTION_SHOW_UPDATE = "app.mocvideo.SHOW_UPDATE";
     private static final String KEY_GESTURE_GUIDE_SEEN = "gesture_guide_seen";
     private static final int SEEK_STEP_MS = 10000;
     private static final int REQ_BACKUP_EXPORT = 21, REQ_BACKUP_IMPORT = 22;
@@ -136,6 +147,15 @@ public class MainActivity extends Activity {
     private LinearLayout homeScreen, libraryBox, ytBgRow, homeTitleRow, homeInputRow;
     private ScrollView libraryScroll;
     private EditText linkInput;
+    private TextView updateBanner;
+    /** Thẻ phát hành của bản mới đã tìm thấy (null nếu đang dùng bản mới nhất hoặc chưa biết). */
+    private String updateAvailableTag;
+    private final Updater.Listener updateListener = new Updater.Listener() {
+        @Override
+        public void onChecked(String newerTag) {
+            applyUpdateState(newerTag, true);
+        }
+    };
     private TextView openButton, libraryHeader, tabFbButton, tabYtButton, tabWebButton, updateButton, ytBgHomeToggle, ytLoginButton;
     private String activeTab = "fb"; // "fb", "yt" hoặc "web"
     private WebTab webTab; // tạo khi mở tab Web lần đầu
@@ -348,9 +368,10 @@ public class MainActivity extends Activity {
         setupBackgroundServiceListener();
         if (!Downloader.anyRunning()) Downloader.delete(new File(getFilesDir(), "tmp"));
         showLastCrash();
+        restoreUpdateState();
         if (state == null) {
             handleShare(getIntent());
-            Updater.check(this, false);
+            checkUpdateNow(true);
         }
     }
 
@@ -358,6 +379,10 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         handleShare(intent);
+        if (intent != null && ACTION_SHOW_UPDATE.equals(intent.getAction())) {
+            intent.setAction(null);   // bấm thông báo: mở hộp thoại cập nhật
+            Updater.check(this, true, true, updateListener);
+        }
     }
 
     /** Nhận link từ nút Chia sẻ (ACTION_SEND) hoặc khi bấm link YouTube/Facebook rồi chọn mở bằng Mốc Video (ACTION_VIEW). */
@@ -375,6 +400,10 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        if (UpdatePolicy.shouldRecheck(System.currentTimeMillis(), prefs.getLong(KEY_UPDATE_LAST_CHECK, 0),
+                UpdatePolicy.RECHECK_INTERVAL_MS)) {
+            checkUpdateNow(false);
+        }
         if (sleepMode == SLEEP_MINUTES) {
             handler.removeCallbacks(sleepTick);
             handler.post(sleepTick); // đồng hồ trên nút chạy từng giây khi đang mở app
@@ -902,6 +931,23 @@ public class MainActivity extends Activity {
         screen.addView(titleRow);
         homeTitleRow = titleRow;
 
+        // Thẻ nhắc bản mới: hiện khi tìm thấy bản cập nhật và ở lại cho tới khi cập nhật xong
+        updateBanner = label(this, "", 14, Color.WHITE);
+        updateBanner.setTypeface(Typeface.DEFAULT_BOLD);
+        updateBanner.setGravity(Gravity.CENTER_VERTICAL);
+        updateBanner.setPadding(dp(14), dp(10), dp(14), dp(10));
+        updateBanner.setBackground(pressable(this, ACCENT, 14));
+        updateBanner.setVisibility(View.GONE);
+        updateBanner.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Updater.check(MainActivity.this, true, true, updateListener);
+            }
+        });
+        LinearLayout.LayoutParams bannerParams = new LinearLayout.LayoutParams(-1, -2);
+        bannerParams.topMargin = dp(10);
+        screen.addView(updateBanner, bannerParams);
+
         // Hàng 2: 3 Tab chuyển đổi Facebook / YouTube / Web
         LinearLayout tabRow = row(this);
         tabRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -1086,6 +1132,7 @@ public class MainActivity extends Activity {
         // Tab Web chiếm cả màn hình bên dưới hàng tab, nên ẩn tiêu đề, ô dán link và thư viện
         int libraryVisibility = isWeb ? View.GONE : View.VISIBLE;
         if (homeTitleRow != null) homeTitleRow.setVisibility(libraryVisibility);
+        updateUpdateUi(libraryVisibility == View.VISIBLE);
         if (homeInputRow != null) homeInputRow.setVisibility(libraryVisibility);
         if (libraryHeader != null) libraryHeader.setVisibility(libraryVisibility);
         if (libraryScroll != null) libraryScroll.setVisibility(libraryVisibility);
@@ -2370,6 +2417,89 @@ public class MainActivity extends Activity {
     }
 
     // ---------------------------------------------------------------- sao lưu & khôi phục
+
+    // ---------------------------------------------------------------- báo bản cập nhật mới
+
+    /** Kiểm tra bản mới ngay. Lúc mở app có hộp thoại; lúc quay lại app chỉ báo bằng thẻ nhắc và thông báo. */
+    private void checkUpdateNow(boolean showDialog) {
+        prefs.edit().putLong(KEY_UPDATE_LAST_CHECK, System.currentTimeMillis()).apply();
+        Updater.check(this, false, showDialog, updateListener);
+    }
+
+    /** Nạp bản mới đã biết từ lần trước, để thẻ nhắc hiện ngay cả khi chưa có mạng. */
+    private void restoreUpdateState() {
+        String saved = prefs.getString(KEY_UPDATE_TAG, null);
+        if (saved != null && UpdatePolicy.isNewerVersion(saved, Updater.currentVersionName(this))) {
+            applyUpdateState(saved, false);
+        } else {
+            applyUpdateState(null, false);
+        }
+    }
+
+    private void applyUpdateState(String newerTag, boolean mayNotify) {
+        updateAvailableTag = newerTag;
+        if (newerTag == null) prefs.edit().remove(KEY_UPDATE_TAG).apply();
+        else prefs.edit().putString(KEY_UPDATE_TAG, newerTag).apply();
+        updateUpdateUi(!"web".equals(activeTab));
+        if (newerTag == null) {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(UPDATE_NOTIFICATION_ID);
+        } else if (mayNotify) {
+            maybeNotifyUpdate(newerTag);
+        }
+    }
+
+    private void updateUpdateUi(boolean homeVisible) {
+        boolean has = updateAvailableTag != null;
+        if (updateBanner != null) {
+            updateBanner.setText("⬆  Có bản mới " + (has ? updateAvailableTag : "") + " — chạm để cập nhật");
+            updateBanner.setBackground(pressable(this, ACCENT, 14));
+            updateBanner.setVisibility(has && homeVisible ? View.VISIBLE : View.GONE);
+        }
+        if (updateButton != null) {
+            String ver = Updater.currentVersionName(this);
+            String verLabel = ver.startsWith("v") || ver.startsWith("V") ? ver : "v" + ver;
+            updateButton.setText(has ? "Có bản mới " + updateAvailableTag : "Cập nhật (" + verLabel + ")");
+            updateButton.setBackground(pressable(this, has ? ACCENT : PANEL, 20));
+            updateButton.setTextColor(has ? Color.WHITE : TEXT);
+        }
+    }
+
+    /** Báo bản mới lên thanh trạng thái, mỗi phiên bản một lần. Android 13 trở lên hỏi quyền thông báo đúng một lần. */
+    private void maybeNotifyUpdate(String tag) {
+        if (!UpdatePolicy.shouldNotify(tag, prefs.getString(KEY_UPDATE_NOTIFIED, null))) return;
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            if (!prefs.getBoolean(KEY_UPDATE_NOTIF_ASKED, false)) {
+                prefs.edit().putBoolean(KEY_UPDATE_NOTIF_ASKED, true).apply();
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2);
+            }
+            return;
+        }
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        try {
+            NotificationChannel channel = new NotificationChannel(UPDATE_CHANNEL_ID, "Bản cập nhật Mốc Video",
+                    NotificationManager.IMPORTANCE_DEFAULT);
+            nm.createNotificationChannel(channel);
+            Intent open = new Intent(this, MainActivity.class);
+            open.setAction(ACTION_SHOW_UPDATE);
+            open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            PendingIntent pending = PendingIntent.getActivity(this, UPDATE_NOTIFICATION_ID, open,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            Notification notification = new Notification.Builder(this, UPDATE_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_play)
+                    .setContentTitle("Mốc Video có bản mới " + tag)
+                    .setContentText("Chạm để xem nội dung mới và cập nhật")
+                    .setContentIntent(pending)
+                    .setAutoCancel(true)
+                    .build();
+            nm.notify(UPDATE_NOTIFICATION_ID, notification);
+            prefs.edit().putString(KEY_UPDATE_NOTIFIED, tag).apply();
+        } catch (RuntimeException ignored) {
+            // thông báo chỉ là phần thêm: lỗi hệ thống thì vẫn còn thẻ nhắc trong app
+        }
+    }
 
     /** Hộp chọn màu nhấn. Màu áp dụng khi dựng lại giao diện (recreate), nên chỉ đổi ở màn hình chính. */
     private void showThemeDialog() {
@@ -4955,7 +5085,9 @@ public class MainActivity extends Activity {
 
     @Override
     public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
-        if (code == 1 && results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) download();
+        boolean granted = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
+        if (code == 1 && granted) download();
+        if (code == 2 && granted && updateAvailableTag != null) maybeNotifyUpdate(updateAvailableTag);
     }
 
     private void showJob() {
