@@ -74,7 +74,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class WebTab extends LinearLayout {
     private static final String PREF_FILE = "mocvideo_web";
-    private static final String K_DESKTOP = "desktop", K_ENGINE = "engine", K_HOME = "home_url", K_ALLOW = "ad_allow", K_ASKED = "lock_asked",
+    private static final String K_DESKTOP = "desktop", K_ENGINE = "engine", K_ALLOW = "ad_allow", K_ASKED = "lock_asked",
             K_GUARD = "nav_guard", K_HISTORY = "history", K_HISTORY_ON = "history_on", K_PLAYER_TOUCH = "player_touch",
             HIDE_PREFIX = "hide:";
     private static final String START_PAGE = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -376,6 +376,7 @@ final class WebTab extends LinearLayout {
             cancelBiometric();
             hideKeyboard();
             hideCustomView();
+            if (!locked) lockNow(); // rời tab Web sang tab khác là khóa luôn (nếu đã đặt mật khẩu)
             if (!locked) {
                 pauseMedia();
                 web.onPause();
@@ -832,11 +833,13 @@ final class WebTab extends LinearLayout {
         v.destroy();
     }
 
+    /** Nút 🏠: về trang trống và vào thẳng ô nhập địa chỉ/từ khóa (như khi mở tab mới), không mở sẵn trang tìm kiếm nào. */
     private void goHomePage() {
-        boolean google = "google".equals(prefs.getString(K_ENGINE, "ddg"));
-        web.loadUrl(HomePage.urlFor(prefs.getString(K_HOME, null), google));
-        web.requestFocus();
-        hideKeyboard();
+        if (locked) return;
+        loadStartPage();
+        address.setText("");
+        address.requestFocus();
+        showKeyboard(address);
     }
 
     /** Giữ chạm vào liên kết chữ: hỏi mở trong tab mới. true = đã xử lý (không hiện thao tác mặc định). */
@@ -1505,28 +1508,6 @@ final class WebTab extends LinearLayout {
                 toast("Đã đổi sang " + (google ? "DuckDuckGo" : "Google"));
             }
         });
-        final String homeToSave = HomePage.toStore(web.getUrl());
-        if (homeToSave != null) {
-            labels.add("Đặt trang hiện tại làm trang chủ");
-            actions.add(new Runnable() {
-                @Override
-                public void run() {
-                    prefs.edit().putString(K_HOME, homeToSave).apply();
-                    toast("Đã đặt làm trang chủ: " + hostOf(homeToSave));
-                }
-            });
-        }
-        final String homeNow = prefs.getString(K_HOME, null);
-        if (HomePage.isUsable(homeNow)) {
-            labels.add("Trang chủ đang đặt: " + hostOf(homeNow) + " (bấm để về trang tìm kiếm mặc định)");
-            actions.add(new Runnable() {
-                @Override
-                public void run() {
-                    prefs.edit().remove(K_HOME).apply();
-                    toast("Đã đặt lại trang chủ mặc định");
-                }
-            });
-        }
         if (!pageHost.isEmpty()) {
             labels.add("Ẩn quảng cáo nổi (chạm vào để ẩn)");
             actions.add(new Runnable() {
