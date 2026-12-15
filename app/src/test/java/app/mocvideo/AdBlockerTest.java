@@ -7,11 +7,15 @@ import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.InputStreamReader;
 import java.lang.reflect.Field;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 
 public class AdBlockerTest {
     private static AdBlocker with(String... domains) throws Exception {
@@ -102,7 +106,106 @@ public class AdBlockerTest {
         String[] fine = {"google.com", "www.google.com", "facebook.com", "m.youtube.com", "www.youtube.com",
                 "i.ytimg.com", "rr1---sn-abc.googlevideo.com", "wikipedia.org", "vi.wikipedia.org", "github.com",
                 "duckduckgo.com", "vnexpress.net", "tuoitre.vn", "dantri.com.vn", "cdn.jsdelivr.net",
-                "fonts.googleapis.com", "fonts.gstatic.com", "scontent.fbcdn.net", "example.com"};
+                "fonts.googleapis.com", "fonts.gstatic.com", "scontent.fbcdn.net", "example.com",
+                "zalo.me", "shopee.vn", "tiktok.com", "reddit.com", "imgur.com", "unpkg.com", "cdnjs.cloudflare.com",
+                "bilutv.org", "ophim.cc", "phimmoichill.net", "animehay17.site", "amazonaws.com", "blogspot.com",
+                "github.io", "cloudfront.net", "googleusercontent.com", "akamaihd.net", "workers.dev"};
         for (String h : fine) assertFalse(h, b.isBlockedHost(h));
+    }
+
+    @Test
+    public void bundledListCoversAllFourSources() throws Exception {
+        AdBlocker b = with(AdBlocker.parse(new FileInputStream(new File("src/main/assets/adhosts.txt"))));
+        assertTrue("danh sách gộp 4 nguồn phải có trên 100.000 tên miền, hiện " + b.size(), b.size() > 100000);
+        // StevenBlack, hostsVN: lấy mẫu từ các nguồn cũ
+        assertTrue(b.isBlockedHost("eclick.vn"));
+        assertTrue(b.isBlockedHost("adtima.vn"));
+        // 1Hosts Lite và anudeepND: tên miền chỉ có trong hai nguồn mới
+        assertTrue(b.isBlockedHost("0-105.com"));
+        assertTrue(b.isBlockedHost("free-counters.co.uk"));
+        assertTrue(b.isBlockedHost("005.free-counters.co.uk"));
+    }
+
+    @Test
+    public void bundledListHasNoRedundantEntries() throws Exception {
+        // Mỗi dòng một tên miền, không lặp, và không có tên miền con khi đã có tên miền mẹ (chặn mẹ là chặn cả con)
+        Set<String> all = new HashSet<String>();
+        int lines = 0;
+        BufferedReader r = new BufferedReader(new InputStreamReader(
+                new FileInputStream(new File("src/main/assets/adhosts.txt")), "UTF-8"));
+        try {
+            String line;
+            while ((line = r.readLine()) != null) {
+                String d = AdBlocker.domainOf(line);
+                if (d == null) continue;
+                lines++;
+                all.add(d);
+            }
+        } finally {
+            r.close();
+        }
+        assertEquals("có tên miền bị lặp", lines, all.size());
+        for (String d : all) {
+            String parent = d;
+            while (true) {
+                int dot = parent.indexOf('.');
+                if (dot < 0 || parent.indexOf('.', dot + 1) < 0) break;
+                parent = parent.substring(dot + 1);
+                assertFalse(d + " thừa vì đã có " + parent, all.contains(parent));
+            }
+        }
+    }
+
+    @Test
+    public void bundledListHeaderNamesEverySourceAndLicence() throws Exception {
+        BufferedReader r = new BufferedReader(new InputStreamReader(
+                new FileInputStream(new File("src/main/assets/adhosts.txt")), "UTF-8"));
+        StringBuilder head = new StringBuilder();
+        try {
+            String line;
+            while ((line = r.readLine()) != null && line.startsWith("#")) head.append(line).append('\n');
+        } finally {
+            r.close();
+        }
+        String h = head.toString();
+        assertTrue(h.contains("StevenBlack/hosts"));
+        assertTrue(h.contains("bigdargon/hostsVN"));
+        assertTrue(h.contains("badmojr/1Hosts"));
+        assertTrue(h.contains("MPL-2.0"));
+        assertTrue(h.contains("anudeepND/blacklist"));
+    }
+
+    @Test
+    public void parseDropsDuplicateEntries() throws Exception {
+        long[] list = AdBlocker.parse(new ByteArrayInputStream(
+                "a.example.com\n0.0.0.0 a.example.com\nA.EXAMPLE.COM\nb.example.com\n127.0.0.1 b.example.com\n"
+                        .getBytes("UTF-8")));
+        assertEquals(2, list.length);
+        assertTrue(list[0] < list[1]);
+    }
+
+    @Test
+    public void headerOfHostsFilesIsIgnored() throws Exception {
+        // Đầu file của 1Hosts và anudeepND toàn dòng ghi chú
+        String text = "# Title: 1Hosts (Lite)\n# Last modified: 2026-09-03T12:23:55.371Z\n#  |Count: 202,954 rules!\n"
+                + "#  \\......................................\n# Domain count: 42,531\n"
+                + "# ===================================================================\n"
+                + "0.0.0.0 0001-cab8-4c8c-43de.reporo.net\n0.0.0.0 002-slq-470.mktoresp.com\n";
+        long[] list = AdBlocker.parse(new ByteArrayInputStream(text.getBytes("UTF-8")));
+        assertEquals(2, list.length);
+    }
+
+    @Test
+    public void updateSourcesAreGithubRawHostsFiles() {
+        String[] urls = AdBlocker.UPDATE_URLS;
+        assertEquals(4, urls.length);
+        Set<String> seen = new HashSet<String>();
+        for (String u : urls) {
+            assertTrue(u, u.startsWith("https://raw.githubusercontent.com/"));
+            assertFalse(u, u.contains(" "));
+            assertTrue("nguồn lặp: " + u, seen.add(u));
+        }
+        assertTrue(Arrays.asList(urls).contains("https://raw.githubusercontent.com/badmojr/1Hosts/master/Lite/hosts.txt"));
+        assertTrue(Arrays.asList(urls).contains("https://raw.githubusercontent.com/anudeepND/blacklist/master/adservers.txt"));
     }
 }

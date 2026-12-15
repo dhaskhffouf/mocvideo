@@ -19,18 +19,20 @@ import java.util.Locale;
  * Chặn quảng cáo cho tab Web: danh sách tên miền quảng cáo/theo dõi (chặn từ lúc trang gửi yêu cầu)
  * và CSS ẩn các khung quảng cáo còn sót.
  *
- * Danh sách có hàng chục nghìn tên miền nên chỉ giữ mã băm 64 bit đã sắp xếp (khoảng 700 KB bộ nhớ),
+ * Danh sách có hàng trăm nghìn tên miền nên chỉ giữ mã băm 64 bit đã sắp xếp và bỏ trùng (vài MB bộ nhớ),
  * tra bằng tìm nhị phân.
  */
 final class AdBlocker {
-    /** Các nguồn danh sách (đều giấy phép MIT), gộp lại thành một. */
+    /** Các nguồn danh sách (MIT, riêng 1Hosts là MPL-2.0), gộp lại thành một. Đều là dạng hosts. */
     static final String[] UPDATE_URLS = {
             "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
-            "https://raw.githubusercontent.com/bigdargon/hostsVN/master/hosts"};
+            "https://raw.githubusercontent.com/bigdargon/hostsVN/master/hosts",
+            "https://raw.githubusercontent.com/badmojr/1Hosts/master/Lite/hosts.txt",
+            "https://raw.githubusercontent.com/anudeepND/blacklist/master/adservers.txt"};
     private static final String FILE = "adhosts.txt";
     /** Danh sách tải về ít hơn mức này thì coi là hỏng (ví dụ trang báo lỗi) và bỏ qua. */
     static final int MIN_ENTRIES = 10000;
-    private static final long MAX_DOWNLOAD_BYTES = 16L * 1024 * 1024;
+    private static final long MAX_DOWNLOAD_BYTES = 32L * 1024 * 1024;
 
     /** CSS ẩn các khung quảng cáo phổ biến. Không chứa dấu nháy đơn và xuống dòng vì được nhúng vào chuỗi JS. */
     static final String COSMETIC_CSS =
@@ -153,7 +155,11 @@ final class AdBlocker {
         }
         long[] out = Arrays.copyOf(buf, n);
         Arrays.sort(out);
-        return out;
+        int kept = 0; // các nguồn trùng nhau rất nhiều: bỏ mã băm lặp cho đỡ tốn bộ nhớ
+        for (int i = 0; i < out.length; i++) {
+            if (i == 0 || out[i] != out[i - 1]) out[kept++] = out[i];
+        }
+        return kept == out.length ? out : Arrays.copyOf(out, kept);
     }
 
     /** Một dòng là "tenmien" hoặc "0.0.0.0 tenmien" (định dạng hosts). Trả null nếu không dùng được. */

@@ -55,4 +55,11 @@ Tab thứ ba trên Trang chủ, mở web bằng WebView có chặn quảng cáo 
 - **Video trên web**: chạm một lần vào mặt video chỉ hiện nút điều khiển của trang, không làm dừng (muốn dừng thì bấm nút dừng của trình phát); bấm đúp 40% trái/phải để tua 10 giây, chạm tiếp để tua thêm (`moc_player.js`). Script được gài bằng `androidx.webkit` (`addDocumentStartJavaScript`) vào mọi khung của trang nên cả trình phát nhúng từ trang khác cũng dùng được; WebView quá cũ không hỗ trợ thì chỉ áp cho khung chính. Video đã có thanh điều khiển sẵn của trình duyệt và trang YouTube được để nguyên. Menu ⋮ có "Video: chạm không dừng, bấm đúp tua" để tắt nếu trang nào đó cần chạm để dừng.
 - Cookie dùng chung với tab YouTube nên đăng nhập Google ở đây cũng là đăng nhập ở tab YouTube.
 
-Danh sách tên miền lấy từ [StevenBlack/hosts](https://github.com/StevenBlack/hosts) và [bigdargon/hostsVN](https://github.com/bigdargon/hostsVN) (quảng cáo Việt Nam), cùng giấy phép MIT.
+Danh sách tên miền gộp từ bốn nguồn trên GitHub (khoảng 138.000 tên miền sau khi bỏ trùng và bỏ tên miền con khi đã có tên miền mẹ):
+
+- [StevenBlack/hosts](https://github.com/StevenBlack/hosts), giấy phép MIT.
+- [bigdargon/hostsVN](https://github.com/bigdargon/hostsVN) (quảng cáo Việt Nam), giấy phép MIT.
+- [badmojr/1Hosts](https://github.com/badmojr/1Hosts) bản Lite, giấy phép [MPL-2.0](https://www.mozilla.org/en-US/MPL/2.0/): phần dữ liệu của nguồn này giữ nguyên giấy phép MPL-2.0, tên nguồn và giấy phép ghi ở đầu file `adhosts.txt`.
+- [anudeepND/blacklist](https://github.com/anudeepND/blacklist) (`adservers.txt`), giấy phép MIT.
+
+Menu ⋮ → "Cập nhật danh sách chặn quảng cáo" tải lại cả bốn nguồn (khoảng 11 MB, nên dùng Wi-Fi) rồi gộp; chỉ thay danh sách đang dùng khi tải đủ và hợp lệ. Danh sách lớn hơn thì dễ chặn nhầm hơn: gặp trang hỏng thì dùng "Tắt chặn quảng cáo cho trang này" ở menu ⋮.
