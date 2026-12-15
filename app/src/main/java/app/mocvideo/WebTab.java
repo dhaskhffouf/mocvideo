@@ -40,6 +40,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -58,9 +59,11 @@ import java.security.SecureRandom;
 import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -71,7 +74,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class WebTab extends LinearLayout {
     private static final String PREF_FILE = "mocvideo_web";
-    private static final String K_DESKTOP = "desktop", K_ENGINE = "engine", K_ALLOW = "ad_allow", K_ASKED = "lock_asked",
+    private static final String K_DESKTOP = "desktop", K_ENGINE = "engine", K_HOME = "home_url", K_ALLOW = "ad_allow", K_ASKED = "lock_asked",
             K_GUARD = "nav_guard", K_HISTORY = "history", K_HISTORY_ON = "history_on", K_PLAYER_TOUCH = "player_touch",
             HIDE_PREFIX = "hide:";
     private static final String START_PAGE = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -87,13 +90,18 @@ final class WebTab extends LinearLayout {
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private FrameLayout body;
-    private WebView web;
+    private WebView web; // tab đang hiện; các tab còn lại nằm trong views và không gắn vào màn hình
+    private final TabSet tabs = new TabSet();
+    private final Map<Integer, WebView> views = new HashMap<Integer, WebView>();
+    private final Map<WebView, ScriptHandler> playerHandlers = new HashMap<WebView, ScriptHandler>();
     private String defaultUa;
     private EditText address;
     private TextView backButton, forwardButton, statusLine;
     private ProgressBar progress;
 
     private LinearLayout topBar, lockOverlay;
+    private HorizontalScrollView tabScroll; // hàng tab, chỉ hiện khi có từ 2 tab
+    private LinearLayout tabChips;
     private final List<AlertDialog> dialogs = new ArrayList<AlertDialog>();
     private BiometricGate verifyGate;
     private EditText lockPassword;
@@ -123,7 +131,7 @@ final class WebTab extends LinearLayout {
     private long lastTouchAt;
     private int popupsPending;
     private volatile String overlayJs = "", pickJs = "", playerJs = "";
-    private ScriptHandler playerHandler; // lần gài script trình phát; null = chưa gài hoặc máy không hỗ trợ gài trước khi trang chạy
+    // Lần gài script trình phát cho từng tab (playerHandlers); trống = chưa gài hoặc máy không hỗ trợ gài trước khi trang chạy
     private boolean playerAtStart;
     private String hideScript = "";
     private boolean picking;
@@ -190,6 +198,15 @@ final class WebTab extends LinearLayout {
         });
         bar.addView(backButton, size(activity, 34, 40, 0));
         bar.addView(forwardButton, size(activity, 34, 40, 4));
+        TextView homeButton = iconButton("🏠", new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                goHomePage();
+            }
+        });
+        homeButton.setTextSize(16);
+        homeButton.setContentDescription("Trang chủ");
+        bar.addView(homeButton, size(activity, 34, 40, 4));
 
         address = new EditText(activity);
         address.setHint("Địa chỉ hoặc từ khóa");
@@ -229,6 +246,16 @@ final class WebTab extends LinearLayout {
         addView(bar);
         topBar = bar;
 
+        tabScroll = new HorizontalScrollView(activity);
+        tabScroll.setHorizontalScrollBarEnabled(false);
+        tabChips = row(activity);
+        tabChips.setGravity(Gravity.CENTER_VERTICAL);
+        tabScroll.addView(tabChips, new FrameLayout.LayoutParams(-2, -1));
+        tabScroll.setVisibility(View.GONE);
+        LinearLayout.LayoutParams stripParams = new LinearLayout.LayoutParams(-1, dp(activity, 36));
+        stripParams.bottomMargin = dp(activity, 4);
+        addView(tabScroll, stripParams);
+
         statusLine = label(activity, "", 12, 0xff5ec27a);
         statusLine.setPadding(dp(activity, 4), 0, 0, dp(activity, 4));
         statusLine.setVisibility(View.GONE);
@@ -242,7 +269,7 @@ final class WebTab extends LinearLayout {
 
         body = new FrameLayout(activity);
         addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
-        web = createWebView();
+        web = newTabView(tabs.add(TabSet.NO_TAB));
         body.addView(web, new FrameLayout.LayoutParams(-1, -1));
         buildNotice();
         buildLockOverlay();
@@ -391,6 +418,10 @@ final class WebTab extends LinearLayout {
             web.goBack();
             return true;
         }
+        if (tabs.size() > 1) {
+            closeTab(tabs.activeId());
+            return true;
+        }
         return false;
     }
 
@@ -399,7 +430,9 @@ final class WebTab extends LinearLayout {
         cancelBiometric();
         hideCustomView();
         body.removeView(web);
-        web.destroy();
+        for (WebView v : new ArrayList<WebView>(views.values())) v.destroy();
+        views.clear();
+        playerHandlers.clear();
     }
 
     // ---------------------------------------------------------------- WebView
@@ -426,6 +459,12 @@ final class WebTab extends LinearLayout {
         s.setUserAgentString(prefs.getBoolean(K_DESKTOP, false) ? desktopUserAgent() : defaultUa);
         CookieManager.getInstance().setAcceptThirdPartyCookies(v, false);
         v.setBackgroundColor(BG);
+        v.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override
+            public boolean onLongClick(View view) {
+                return onLinkLongPress((WebView) view);
+            }
+        });
         v.setOnTouchListener(new View.OnTouchListener() {
             @Override
             public boolean onTouch(View view, MotionEvent event) {
@@ -455,6 +494,7 @@ final class WebTab extends LinearLayout {
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                if (view != web) return !request.isRedirect(); // tab đang ở nền không tự chuyển trang
                 Uri u = request.getUrl();
                 String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
                 if (scheme.equals("http") || scheme.equals("https")) {
@@ -476,6 +516,8 @@ final class WebTab extends LinearLayout {
 
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                noteTab(view, url, "");
+                if (view != web) return;
                 pageHost = hostOf(url);
                 blocked.set(0);
                 picking = false;
@@ -499,6 +541,8 @@ final class WebTab extends LinearLayout {
             @Override
             public void onPageFinished(WebView view, String url) {
                 recordVisit(url, view.getTitle());
+                noteTab(view, url, view.getTitle());
+                if (view != web) return;
                 progress.setVisibility(View.GONE);
                 showAddress(url);
                 updateNav();
@@ -515,7 +559,8 @@ final class WebTab extends LinearLayout {
 
             @Override
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
-                rebuildWebView();
+                if (!isLiveTabView(view)) return true; // tab này đã đóng hoặc đã dựng lại rồi
+                rebuildWebView(view);
                 toast("Trang bị lỗi bộ nhớ, đã tải lại tab Web");
                 return true;
             }
@@ -524,10 +569,12 @@ final class WebTab extends LinearLayout {
             @Override
             public void onReceivedTitle(WebView view, String title) {
                 if (historyOn()) history.updateTitle(view.getUrl(), title);
+                noteTab(view, null, title);
             }
 
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
+                if (view != web) return;
                 progress.setProgress(Math.max(5, newProgress));
                 // Chèn script vài lần trong lúc trang tải (trang mới có thể chưa nhận lần chèn ở onPageStarted)
                 if (newProgress >= 15 && injectStage < 1) {
@@ -543,7 +590,7 @@ final class WebTab extends LinearLayout {
             @Override
             public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, android.os.Message resultMsg) {
                 // Cửa sổ mới không bao giờ thay trang đang xem. Mượn một WebView tạm chỉ để đọc địa chỉ đích, rồi quyết định.
-                if (locked || popupsPending >= 3 || resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) {
+                if (locked || view != web || popupsPending >= 3 || resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) {
                     return false;
                 }
                 catchPopup(isUserGesture, resultMsg);
@@ -584,17 +631,26 @@ final class WebTab extends LinearLayout {
         return v;
     }
 
-    /** WebView bị hệ thống thu hồi tiến trình hiển thị: dựng lại để app không bị tắt theo. */
-    private void rebuildWebView() {
-        int index = body.indexOfChild(web);
-        body.removeView(web);
-        web.destroy();
-        web = createWebView();
-        playerHandler = null;
-        installPlayerScript();
-        body.addView(web, Math.max(0, index), new FrameLayout.LayoutParams(-1, -1));
-        if (locked) web.setVisibility(View.INVISIBLE);
-        loadStartPage();
+    /** WebView của một tab bị hệ thống thu hồi tiến trình hiển thị: dựng lại đúng tab đó để app không bị tắt theo. */
+    private void rebuildWebView(WebView broken) {
+        int id = idOf(broken);
+        boolean wasActive = broken == web;
+        int index = wasActive ? body.indexOfChild(broken) : -1;
+        if (wasActive) body.removeView(broken);
+        removePlayerScript(broken);
+        broken.destroy();
+        WebView fresh = newTabView(id);
+        addPlayerScript(fresh);
+        if (wasActive) {
+            web = fresh;
+            body.addView(web, Math.max(0, index), new FrameLayout.LayoutParams(-1, -1));
+            if (locked) web.setVisibility(View.INVISIBLE);
+        }
+        fresh.loadDataWithBaseURL(null, START_PAGE, "text/html", "UTF-8", null);
+        tabs.setUrl(id, "");
+        tabs.setTitle(id, "");
+        if (wasActive) syncToActiveTab();
+        else refreshTabStrip();
     }
 
     private void loadStartPage() {
@@ -618,27 +674,264 @@ final class WebTab extends LinearLayout {
      * kể cả khung trình phát nhúng từ trang khác (nơi nhiều trang phim đặt trình phát). Gài lại khi bật/tắt trong menu.
      */
     private void installPlayerScript() {
-        if (playerHandler != null) {
+        for (ScriptHandler h : new ArrayList<ScriptHandler>(playerHandlers.values())) {
             try {
-                playerHandler.remove();
+                h.remove();
             } catch (Exception ignored) {
             }
-            playerHandler = null;
         }
+        playerHandlers.clear();
         playerAtStart = false;
-        if (web == null || playerJs.isEmpty() || !playerTouchOn()) return;
+        if (playerJs.isEmpty() || !playerTouchOn()) return;
+        for (WebView v : new ArrayList<WebView>(views.values())) addPlayerScript(v);
+    }
+
+    private void addPlayerScript(WebView v) {
+        if (playerJs.isEmpty() || !playerTouchOn() || playerHandlers.containsKey(v)) return;
         try {
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                playerHandler = WebViewCompat.addDocumentStartJavaScript(web, playerJs, Collections.singleton("*"));
+                playerHandlers.put(v, WebViewCompat.addDocumentStartJavaScript(v, playerJs, Collections.singleton("*")));
                 playerAtStart = true;
             }
         } catch (Exception ignored) {
-            playerAtStart = false;
+        }
+    }
+
+    private void removePlayerScript(WebView v) {
+        ScriptHandler h = playerHandlers.remove(v);
+        if (h == null) return;
+        try {
+            h.remove();
+        } catch (Exception ignored) {
         }
     }
 
     private void pauseMedia() {
         web.evaluateJavascript("document.querySelectorAll('video,audio').forEach(function(m){try{m.pause()}catch(e){}})", null);
+    }
+
+    // ---------------------------------------------------------------- nhiều tab
+
+    /** Tạo WebView cho tab id và ghi vào danh sách (chưa gắn lên màn hình). */
+    private WebView newTabView(int id) {
+        WebView v = createWebView();
+        v.setTag(Integer.valueOf(id));
+        views.put(id, v);
+        return v;
+    }
+
+    private static int idOf(WebView v) {
+        Object tag = v == null ? null : v.getTag();
+        return tag instanceof Integer ? ((Integer) tag).intValue() : TabSet.NO_TAB;
+    }
+
+    /** WebView này còn là WebView hiện hành của một tab (chưa đóng, chưa bị dựng lại)? */
+    private boolean isLiveTabView(WebView v) {
+        int id = idOf(v);
+        return id != TabSet.NO_TAB && views.get(id) == v;
+    }
+
+    /** Ghi địa chỉ/tiêu đề mới của một tab (để null thì giữ nguyên) và vẽ lại hàng tab. */
+    private void noteTab(WebView view, String url, String title) {
+        int id = idOf(view);
+        if (id == TabSet.NO_TAB || !tabs.contains(id)) return;
+        if (url != null) tabs.setUrl(id, url);
+        if (title != null) tabs.setTitle(id, title);
+        refreshTabStrip();
+    }
+
+    /** Gắn WebView của tab vừa chọn lên màn hình thay cho tab cũ (tabs đã chọn tab mới trước khi gọi). */
+    private void showTabView(WebView next) {
+        WebView old = web;
+        if (next == old) return;
+        hideCustomView(); // video toàn màn hình thuộc về tab cũ
+        if (picking) cancelPick();
+        hideNoticeNow();
+        hideKeyboard();
+        if (old != null) {
+            if (!locked) pauseMedia(); // lúc này web vẫn là tab cũ
+            body.removeView(old);
+            old.onPause();
+        }
+        web = next;
+        body.addView(web, 0, new FrameLayout.LayoutParams(-1, -1));
+        if (locked) {
+            web.setVisibility(View.INVISIBLE);
+        } else {
+            web.setVisibility(View.VISIBLE);
+            if (shown) web.onResume();
+        }
+        syncToActiveTab();
+    }
+
+    /** Cập nhật thanh địa chỉ, nút lùi/tiến, trạng thái và hàng tab theo tab đang hiện. */
+    private void syncToActiveTab() {
+        String url = web.getUrl();
+        pageHost = hostOf(url == null ? "" : url);
+        blocked.set(0);
+        refreshHideScript();
+        address.clearFocus();
+        showAddress(url);
+        int loaded = web.getProgress();
+        if (!locked && loaded < 100) {
+            progress.setProgress(Math.max(5, loaded));
+            progress.setVisibility(View.VISIBLE);
+        } else {
+            progress.setVisibility(View.GONE);
+        }
+        updateNav();
+        updateStatus();
+        refreshTabStrip();
+    }
+
+    private void switchTo(int id) {
+        if (id == tabs.activeId()) return;
+        WebView next = views.get(id);
+        if (next == null || !tabs.select(id)) return;
+        showTabView(next);
+    }
+
+    /** Mở tab mới và chuyển sang đó. url = null là tab trống (gõ địa chỉ ngay). false nếu không mở được. */
+    private boolean openTab(String url) {
+        if (locked) return false;
+        if (tabs.isFull()) {
+            toast("Đã mở " + TabSet.MAX_TABS + " tab, hãy đóng bớt một tab");
+            return false;
+        }
+        int id = tabs.add(tabs.activeId());
+        WebView v = newTabView(id);
+        addPlayerScript(v);
+        showTabView(v);
+        if (url == null) {
+            loadStartPage();
+            address.setText("");
+            address.requestFocus();
+            showKeyboard(address);
+        } else {
+            web.loadUrl(url);
+        }
+        return true;
+    }
+
+    /** Đóng một tab. Tab duy nhất thì giữ lại. Đóng tab đang xem thì về tab đã mở ra nó, không có thì tab kế bên. */
+    private void closeTab(int id) {
+        WebView v = views.get(id);
+        if (v == null) return;
+        boolean wasActive = id == tabs.activeId();
+        int now = tabs.close(id);
+        if (now == TabSet.NO_TAB) return;
+        views.remove(id);
+        removePlayerScript(v);
+        if (wasActive) {
+            WebView next = views.get(now);
+            if (next != null) showTabView(next);
+        } else {
+            refreshTabStrip();
+        }
+        v.stopLoading();
+        v.destroy();
+    }
+
+    private void goHomePage() {
+        boolean google = "google".equals(prefs.getString(K_ENGINE, "ddg"));
+        web.loadUrl(HomePage.urlFor(prefs.getString(K_HOME, null), google));
+        web.requestFocus();
+        hideKeyboard();
+    }
+
+    /** Giữ chạm vào liên kết chữ: hỏi mở trong tab mới. true = đã xử lý (không hiện thao tác mặc định). */
+    private boolean onLinkLongPress(WebView view) {
+        if (locked || view != web) return false;
+        WebView.HitTestResult r = view.getHitTestResult();
+        if (r == null || r.getType() != WebView.HitTestResult.SRC_ANCHOR_TYPE) return false;
+        final String link = r.getExtra();
+        if (link == null) return false;
+        Uri u;
+        try {
+            u = Uri.parse(link);
+        } catch (Exception e) {
+            return false;
+        }
+        String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
+        if ((!scheme.equals("http") && !scheme.equals("https")) || u.getHost() == null) return false;
+        showDialog(new AlertDialog.Builder(activity)
+                .setTitle(u.getHost())
+                .setItems(new String[]{"Mở trong tab mới"}, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        openTab(link);
+                    }
+                })
+                .setNegativeButton("Đóng", null)
+                .create());
+        return true;
+    }
+
+    /** Vẽ lại hàng tab. Chỉ hiện khi có từ 2 tab và tab Web không bị khóa (tiêu đề tab không được lộ ra khi khóa). */
+    private void refreshTabStrip() {
+        tabChips.removeAllViews();
+        if (locked || tabs.size() < 2) {
+            tabScroll.setVisibility(View.GONE);
+            return;
+        }
+        tabScroll.setVisibility(View.VISIBLE);
+        final View[] activeChip = new View[1];
+        for (int i = 0; i < tabs.size(); i++) {
+            final int id = tabs.idAt(i);
+            boolean on = id == tabs.activeId();
+            String name = tabs.label(id);
+            LinearLayout chip = row(activity);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setBackground(round(activity, on ? PANEL_HI : PANEL, 16));
+            chip.setContentDescription("Tab " + name + (on ? ", đang xem" : ""));
+            chip.setOnClickListener(new OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    switchTo(id);
+                }
+            });
+            TextView text = label(activity, name, 13, on ? TEXT : DIM);
+            text.setSingleLine(true);
+            text.setPadding(dp(activity, 12), 0, dp(activity, 2), 0);
+            chip.addView(text, new LinearLayout.LayoutParams(-2, -2));
+            TextView close = label(activity, "✕", 12, DIM);
+            close.setGravity(Gravity.CENTER);
+            close.setContentDescription("Đóng tab " + name);
+            close.setPadding(dp(activity, 8), 0, dp(activity, 12), 0);
+            close.setOnClickListener(new OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    closeTab(id);
+                }
+            });
+            chip.addView(close, new LinearLayout.LayoutParams(-2, -1));
+            LinearLayout.LayoutParams chipParams = new LinearLayout.LayoutParams(-2, dp(activity, 32));
+            chipParams.rightMargin = dp(activity, 6);
+            tabChips.addView(chip, chipParams);
+            if (on) activeChip[0] = chip;
+        }
+        if (!tabs.isFull()) {
+            TextView plus = pill(activity, "+", PANEL, new OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    openTab(null);
+                }
+            });
+            plus.setContentDescription("Tab mới");
+            plus.setTextSize(18);
+            plus.setMinWidth(dp(activity, 32));
+            plus.setPadding(0, 0, 0, 0);
+            tabChips.addView(plus, size(activity, 34, 32, 0));
+        }
+        final View target = activeChip[0];
+        if (target != null) {
+            tabScroll.post(new Runnable() {
+                @Override
+                public void run() {
+                    tabScroll.smoothScrollTo(Math.max(0, target.getLeft() - dp(activity, 40)), 0);
+                }
+            });
+        }
     }
 
     // ---------------------------------------------------------------- lịch sử
@@ -913,6 +1206,7 @@ final class WebTab extends LinearLayout {
         address.clearFocus();
         address.setText("");
         topBar.setVisibility(View.GONE);
+        tabScroll.setVisibility(View.GONE); // tiêu đề các tab cũng không được lộ ra khi khóa
         statusLine.setVisibility(View.GONE);
         progress.setVisibility(View.GONE);
         lockPassword.setText("");
@@ -930,6 +1224,7 @@ final class WebTab extends LinearLayout {
         lockPassword.setText("");
         handler.removeCallbacks(waitTick);
         topBar.setVisibility(View.VISIBLE);
+        refreshTabStrip();
         web.setVisibility(View.VISIBLE);
         web.onResume();
         showAddress(web.getUrl());
@@ -1161,6 +1456,15 @@ final class WebTab extends LinearLayout {
         final List<String> labels = new ArrayList<String>();
         final List<Runnable> actions = new ArrayList<Runnable>();
 
+        if (!tabs.isFull()) {
+            labels.add("Tab mới (đang mở " + tabs.size() + "/" + TabSet.MAX_TABS + ")");
+            actions.add(new Runnable() {
+                @Override
+                public void run() {
+                    openTab(null);
+                }
+            });
+        }
         if (web.canGoForward()) {
             labels.add("Tiến");
             actions.add(new Runnable() {
@@ -1186,7 +1490,9 @@ final class WebTab extends LinearLayout {
             @Override
             public void run() {
                 prefs.edit().putBoolean(K_DESKTOP, !desktop).apply();
-                web.getSettings().setUserAgentString(!desktop ? desktopUserAgent() : defaultUa);
+                for (WebView v : new ArrayList<WebView>(views.values())) {
+                    v.getSettings().setUserAgentString(!desktop ? desktopUserAgent() : defaultUa);
+                }
                 web.reload();
             }
         });
@@ -1199,6 +1505,28 @@ final class WebTab extends LinearLayout {
                 toast("Đã đổi sang " + (google ? "DuckDuckGo" : "Google"));
             }
         });
+        final String homeToSave = HomePage.toStore(web.getUrl());
+        if (homeToSave != null) {
+            labels.add("Đặt trang hiện tại làm trang chủ");
+            actions.add(new Runnable() {
+                @Override
+                public void run() {
+                    prefs.edit().putString(K_HOME, homeToSave).apply();
+                    toast("Đã đặt làm trang chủ: " + hostOf(homeToSave));
+                }
+            });
+        }
+        final String homeNow = prefs.getString(K_HOME, null);
+        if (HomePage.isUsable(homeNow)) {
+            labels.add("Trang chủ đang đặt: " + hostOf(homeNow) + " (bấm để về trang tìm kiếm mặc định)");
+            actions.add(new Runnable() {
+                @Override
+                public void run() {
+                    prefs.edit().remove(K_HOME).apply();
+                    toast("Đã đặt lại trang chủ mặc định");
+                }
+            });
+        }
         if (!pageHost.isEmpty()) {
             labels.add("Ẩn quảng cáo nổi (chạm vào để ẩn)");
             actions.add(new Runnable() {
@@ -1226,7 +1554,7 @@ final class WebTab extends LinearLayout {
             @Override
             public void run() {
                 prefs.edit().putBoolean(K_GUARD, !guard).apply();
-                web.getSettings().setSupportMultipleWindows(!guard);
+                for (WebView v : new ArrayList<WebView>(views.values())) v.getSettings().setSupportMultipleWindows(!guard);
                 toast(guard ? "Đã tắt chặn nhảy trang" : "Đã bật chặn nhảy trang");
             }
         });
@@ -1271,7 +1599,7 @@ final class WebTab extends LinearLayout {
             public void run() {
                 history.clear();
                 web.clearCache(true);
-                web.clearHistory();
+                for (WebView v : new ArrayList<WebView>(views.values())) v.clearHistory();
                 updateNav();
                 toast("Đã xóa lịch sử và bộ nhớ đệm của tab Web");
             }
@@ -1464,7 +1792,8 @@ final class WebTab extends LinearLayout {
         if (!scheme.equals("http") && !scheme.equals("https")) return; // intent://, market://... bỏ hẳn
         if (locked) return;
         if (allowNav(u, true, gesture)) {
-            web.loadUrl(url);
+            if (tabs.isFull()) web.loadUrl(url); // đủ tab thì như cũ: mở ngay trong tab này
+            else openTab(url);
         } else {
             blocked.incrementAndGet();
             showBlocked(u);
@@ -1663,5 +1992,15 @@ final class WebTab extends LinearLayout {
     private void hideKeyboard() {
         InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
         if (imm != null && getWindowToken() != null) imm.hideSoftInputFromWindow(getWindowToken(), 0);
+    }
+
+    private void showKeyboard(final View target) {
+        target.post(new Runnable() {
+            @Override
+            public void run() {
+                InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT);
+            }
+        });
     }
 }
