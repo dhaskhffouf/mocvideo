@@ -4559,8 +4559,11 @@ public class MainActivity extends Activity {
         dataSourceFactory = new DefaultDataSource.Factory(this, httpDataSourceFactory)
                 .setTransferListener(netCounter);
 
+        // Đệm trước nhiều khi mạng còn chạy được, để che những lúc kết nối bị treo (xem PlayBuffer)
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-                .setBufferDurationsMs(15000, 50000, 1500, 3000)
+                .setBufferDurationsMs(PlayBuffer.MIN_MS, PlayBuffer.MAX_MS,
+                        PlayBuffer.FOR_PLAYBACK_MS, PlayBuffer.AFTER_REBUFFER_MS)
+                .setTargetBufferBytes(PlayBuffer.MAX_BYTES)
                 .build();
 
         AudioAttributes audioAttrs = new AudioAttributes.Builder()
