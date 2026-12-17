@@ -249,6 +249,8 @@ public class MainActivity extends Activity {
     private View episodesScrim;
     private boolean episodesOpen;
     private boolean relatedLoading, relatedYoutube; // trạng thái tải danh sách liên quan, dùng cho bảng danh sách tập
+    private final RelatedGate relatedGate = new RelatedGate(); // quét tập kế sau khi video đã chạy
+    private FbExtractor.Video relatedPending; // video đang đợi cổng để quét tập kế
     private FbExtractor.Video relatedSource; // video đã dùng để quét danh sách liên quan, để bấm "Quét lại"
     private String relatedTitle; // tiêu đề dùng để xếp tập và chọn tập kế tiếp
     private TextView rescanButton, episodesRescanButton, relatedHint, episodesHint;
@@ -1635,6 +1637,7 @@ public class MainActivity extends Activity {
                     if (readyState >= 2 || dur > 0) {
                         if (!ready) {
                             ready = true;
+                            onVideoReadyForRelated();
                             applyPlaybackSpeed();
                             if (!"auto".equals(ytSelectedQuality)) {
                                 applyYtQuality(ytSelectedQuality);
@@ -1712,6 +1715,7 @@ public class MainActivity extends Activity {
     }
 
     private void clearRelated() {
+        cancelRelatedWait();
         closeEpisodes(false);
         expandedTitles.clear();
         relatedLoading = false;
@@ -1773,7 +1777,7 @@ public class MainActivity extends Activity {
                         if (inBackgroundMode) {
                             PlaybackService.update(MainActivity.this, titleLabel.getText().toString(), ytWebPlaying);
                         }
-                        loadRelatedVideos(found);
+                        loadRelatedAfterPlay(found);
                     }
                 });
             }
@@ -2744,6 +2748,7 @@ public class MainActivity extends Activity {
     /** Lúc chạy nền không có vòng cập nhật của màn hình, nên video mới tự được đánh dấu sẵn sàng khi đã có thời lượng. */
     private void markYtReadyInBackground() {
         ready = true;
+        onVideoReadyForRelated();
         autoPlay = false;
         showLoading(false);
         applyPlaybackSpeed();
@@ -3787,6 +3792,7 @@ public class MainActivity extends Activity {
         if (fullscreen && !stayFullscreen) setFullscreen(false);
         openSequence++;
         sourceSequence++;
+        cancelRelatedWait();
         resetOpenButton();
         hideKeyboard();
         stopPlayer();
@@ -3844,7 +3850,7 @@ public class MainActivity extends Activity {
 
             FbExtractor.Video known = resolved.get(item.id);
             if (known != null) {
-                loadRelatedVideos(known);
+                loadRelatedAfterPlay(known);
             } else if (pendingYtInfo.contains(item.id)) {
                 clearRelated(); // fetchYtInfo sẽ tải danh sách khi đã có tiêu đề
             } else {
@@ -3853,7 +3859,7 @@ public class MainActivity extends Activity {
                 stub.id = vid;
                 stub.title = item.title;
                 stub.sourceUrl = item.url;
-                loadRelatedVideos(stub);
+                loadRelatedAfterPlay(stub);
             }
             return;
         }
@@ -3882,7 +3888,7 @@ public class MainActivity extends Activity {
         FbExtractor.Video known = resolved.get(item.id);
         if (known != null) {
             playStream(known);
-            loadRelatedVideos(known);
+            loadRelatedAfterPlay(known);
             return;
         }
         updateQualityBadge(null);
@@ -3913,7 +3919,7 @@ public class MainActivity extends Activity {
                             resolved.put(item.id, found);
                             fetchThumbnail(item.id, found.thumbnail);
                             playStream(found);
-                            loadRelatedVideos(found);
+                            loadRelatedAfterPlay(found);
                         }
                     }
                 });
@@ -3928,6 +3934,57 @@ public class MainActivity extends Activity {
     /** Quét danh sách phần tiếp theo và video liên quan. {@code deep}: quét sâu (nút "Quét lại"), giữ danh sách cũ trong lúc quét. */
     private void loadRelatedVideos(final FbExtractor.Video found, final boolean deep) {
         if (relatedBox == null || relatedHeader == null) return;
+        prepareRelated(found, deep);
+        scanRelated(found, deep);
+    }
+
+    /**
+     * Video đang mở qua mạng: chưa quét tập kế ngay mà đợi video chạy được (rồi thêm vài giây) mới quét, để việc quét
+     * không giành băng thông với việc tải video lúc mạng yếu. Xem {@link RelatedGate}.
+     */
+    private void loadRelatedAfterPlay(final FbExtractor.Video found) {
+        if (relatedBox == null || relatedHeader == null) return;
+        relatedPending = found;
+        prepareRelated(found, false);
+        relatedHeader.setText("Đang đợi video chạy rồi mới tìm các phần tiếp theo…");
+        relatedGate.arm(sourceSequence);
+        if (ready) onVideoReadyForRelated(); // video đã chạy trước khi có tên (YouTube lấy tên sau)
+    }
+
+    /** Video vừa chạy được: hẹn giờ rồi mới quét tập kế. */
+    private void onVideoReadyForRelated() {
+        long wait = relatedGate.videoReady(sourceSequence);
+        if (wait < 0) return;
+        handler.removeCallbacks(startRelatedRunnable);
+        handler.postDelayed(startRelatedRunnable, wait);
+    }
+
+    private final Runnable startRelatedRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (relatedGate.due(sourceSequence)) startPendingRelated();
+        }
+    };
+
+    private void startPendingRelated() {
+        handler.removeCallbacks(startRelatedRunnable);
+        FbExtractor.Video found = relatedPending;
+        relatedPending = null;
+        if (found == null || isFinishing()) return;
+        updateRescanButtons();
+        scanRelated(found, false);
+    }
+
+    private void cancelRelatedWait() {
+        boolean wasWaiting = relatedPending != null;
+        relatedGate.cancel();
+        handler.removeCallbacks(startRelatedRunnable);
+        relatedPending = null;
+        if (wasWaiting) updateRescanButtons(); // nút không còn chữ "Quét ngay" của video cũ
+    }
+
+    /** Đặt lại giao diện danh sách tập kế cho video {@code found}, chưa gọi mạng. */
+    private void prepareRelated(final FbExtractor.Video found, final boolean deep) {
         if (!deep) {
             relatedBox.removeAllViews();
             relatedItems = new ArrayList<FbExtractor.RelatedItem>();
@@ -3939,12 +3996,17 @@ public class MainActivity extends Activity {
         relatedLoading = true;
         updateRescanButtons();
         refreshEpisodes();
+    }
+
+    private void scanRelated(final FbExtractor.Video found, final boolean deep) {
+        final boolean isYoutube = "yt".equals(found.platform) || YtExtractor.isYouTubeUrl(found.sourceUrl);
         relatedHeader.setText(deep ? "Đang quét kỹ các phần tiếp theo…"
                 : (isYoutube ? "Đang tìm video YouTube tiếp theo…" : "Đang tìm các phần Facebook tiếp theo…"));
         final int seq = sourceSequence;
         new Thread() {
             @Override
             public void run() {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); // nhường mạng và CPU cho video
                 List<FbExtractor.RelatedItem> raw = isYoutube
                         ? YtExtractor.findRelatedVideos(found, deep)
                         : FbExtractor.findRelatedVideos(found, deep);
@@ -3978,6 +4040,11 @@ public class MainActivity extends Activity {
     /** Nút "Quét lại": quét sâu hơn (nhiều câu tìm hơn) cho video đang xem. */
     private void rescanRelated() {
         if (currentId == null) return;
+        if (relatedPending != null) { // đang đợi video chạy: người dùng muốn quét ngay thì quét ngay
+            relatedGate.cancel();
+            startPendingRelated();
+            return;
+        }
         if (relatedLoading) {
             toast("Đang quét, đợi một chút…");
             return;
@@ -3990,8 +4057,9 @@ public class MainActivity extends Activity {
     }
 
     private void updateRescanButtons() {
-        String text = relatedLoading ? "Đang quét…" : "⟳ Quét lại";
-        float alpha = relatedLoading ? 0.6f : 1f;
+        boolean waiting = relatedPending != null; // đang đợi video chạy: bấm để quét ngay
+        String text = waiting ? "⟳ Quét ngay" : (relatedLoading ? "Đang quét…" : "⟳ Quét lại");
+        float alpha = relatedLoading && !waiting ? 0.6f : 1f;
         if (rescanButton != null) {
             rescanButton.setText(text);
             rescanButton.setAlpha(alpha);
@@ -4467,6 +4535,7 @@ public class MainActivity extends Activity {
                     }
                 } else if (state == Player.STATE_READY) {
                     ready = true;
+                    onVideoReadyForRelated();
                     if (currentId != null && !playingLocal) {
                         String q = selectedQuality != null ? selectedQuality : "HD";
                         sourceLabel.setText("Đang xem trực tiếp (" + q + " gốc)");
@@ -4502,6 +4571,7 @@ public class MainActivity extends Activity {
                 if (usingYtWeb) return;
                 setBuffering(false);
                 ready = false;
+                if (relatedGate.videoFailed(sourceSequence)) startPendingRelated(); // video không phát được thì khỏi nhường mạng
                 if (currentId != null) resolved.remove(currentId);
                 sourceLabel.setTextColor(ERROR);
                 sourceLabel.setText("Không phát được (" + error.getErrorCodeName() + "). "
