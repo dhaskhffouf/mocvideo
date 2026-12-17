@@ -25,6 +25,7 @@ import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.PorterDuff;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioManager;
@@ -1607,6 +1608,7 @@ public class MainActivity extends Activity {
                 + JS_PAGE_VIDEO_ID
                 + "  var dur = (v.duration && isFinite(v.duration)) ? Math.round(v.duration * 1000) : 0;"
                 + "  var cur = (v.currentTime && isFinite(v.currentTime)) ? Math.round(v.currentTime * 1000) : 0;"
+                + "  " + BufferedBar.JS_BUFFERED_END
                 + "  var title = '';"
                 + "  var d = window.ytInitialPlayerResponse && window.ytInitialPlayerResponse.videoDetails;"
                 + "  if (d && d.title && d.videoId === id) {"
@@ -1614,7 +1616,7 @@ public class MainActivity extends Activity {
                 + "  }"
                 + "  var p = document.getElementById('movie_player') || document.querySelector('.html5-video-player');"
                 + "  var qCur = (p && p.getPlaybackQuality) ? p.getPlaybackQuality() : '';"
-                + "  return JSON.stringify({id:id, buf:!v.paused && v.readyState < 3, cur:cur, dur:dur, paused:v.paused, ready:v.readyState, vw:v.videoWidth||0, vh:v.videoHeight||0, title:title, qCur:qCur});"
+                + "  return JSON.stringify({id:id, buf:!v.paused && v.readyState < 3, cur:cur, dur:dur, paused:v.paused, ready:v.readyState, vw:v.videoWidth||0, vh:v.videoHeight||0, title:title, qCur:qCur, be:be});"
                 + "} catch(e) { return ''; }"
                 + "})();";
 
@@ -1639,6 +1641,7 @@ public class MainActivity extends Activity {
                     int vh = obj.optInt("vh", 0);
                     String t = obj.optString("title", "");
                     String qCur = obj.optString("qCur", "");
+                    long bufferedEnd = obj.optLong("be", -1);
 
                     if (vw > 0 && vh > 0 && (vw != videoWidth || vh != videoHeight)) {
                         videoWidth = vw;
@@ -1699,6 +1702,7 @@ public class MainActivity extends Activity {
                         timeNow.setText(time(cur));
                         if (ytWebPlaying && System.currentTimeMillis() - lastSave > 3000) savePosition();
                     }
+                    showBuffered(bufferedEnd, cur, dur > 0);
                     if (ytWebPlaying != showingPause) {
                         syncPlayState(ytWebPlaying, false);
                     }
@@ -1736,6 +1740,7 @@ public class MainActivity extends Activity {
         Store.Item item = store.item(videoId);
         titleLabel.setText(FbExtractor.cleanTitle(item.title));
         seekBar.setProgress(0);
+        seekBar.setSecondaryProgress(0);
         timeNow.setText(time(0));
         refreshMarks();
         clearRelated();
@@ -2389,6 +2394,7 @@ public class MainActivity extends Activity {
         LinearLayout seekRow = row(this);
         timeNow = label(this, "0:00", 12, TEXT);
         seekBar = new SeekBar(this);
+        tintBuffered(false);
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
@@ -3370,6 +3376,22 @@ public class MainActivity extends Activity {
         updateStageTitleBar();
     }
 
+    /** Màu phần đã đệm trên thanh thời lượng: màu của phần đã chạy (colorAccent #a9b8ff) nhưng mờ hơn. */
+    private static final int BUFFERED_TINT = 0x73A9B8FF;
+    /** Khi thanh nổi trên video (toàn màn hình): trắng mờ, nằm giữa nền thanh và phần đã chạy. */
+    private static final int BUFFERED_TINT_OVERLAY = 0x8CFFFFFF;
+
+    private void tintBuffered(boolean overlay) {
+        // Kiểu SRC để màu đặt ra là màu hiện đúng; kiểu mặc định nhân thêm với độ trong sẵn của hình (chỉ 30%) nên quá nhạt
+        seekBar.setSecondaryProgressTintMode(PorterDuff.Mode.SRC);
+        seekBar.setSecondaryProgressTintList(ColorStateList.valueOf(overlay ? BUFFERED_TINT_OVERLAY : BUFFERED_TINT));
+    }
+
+    /** Vẽ phần đã đệm; {@code bufferedMs} âm hoặc chưa biết thời lượng thì không vẽ. Cùng thang với phần đã chạy. */
+    private void showBuffered(long bufferedMs, long positionMs, boolean durationKnown) {
+        seekBar.setSecondaryProgress(BufferedBar.secondary(bufferedMs, positionMs, durationKnown ? seekBar.getMax() : 0));
+    }
+
     /** Kiểu hàng điều khiển: nổi trên video thì nút không nền, chữ trắng có bóng, nền là lớp tối mờ dần; ngược lại như cũ. */
     private void styleControls(boolean overlay) {
         controlsOverlay = overlay;
@@ -3386,6 +3408,7 @@ public class MainActivity extends Activity {
         timeNow.setTextColor(overlay ? Color.WHITE : TEXT);
         timeTotal.setTextColor(overlay ? 0xCCFFFFFF : DIM);
         seekBar.setProgressBackgroundTintList(overlay ? ColorStateList.valueOf(0x66FFFFFF) : null);
+        tintBuffered(overlay);
         controls.setBackground(overlay ? new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{0x00000000, 0xB3000000}) : null);
         updateLoopTint();
@@ -3893,6 +3916,7 @@ public class MainActivity extends Activity {
         sizeStage();
         seekBar.setMax(Math.max(1, item.duration));
         seekBar.setProgress(resumeAt);
+        seekBar.setSecondaryProgress(0);
         timeNow.setText(time(resumeAt));
         timeTotal.setText(time(item.duration));
         refreshMarks();
@@ -4827,6 +4851,10 @@ public class MainActivity extends Activity {
                     seekBar.setProgress(at);
                     timeNow.setText(time(at));
                     if (playing && System.currentTimeMillis() - lastSave > 3000) savePosition();
+                }
+                if (ready && exoPlayer != null) {
+                    // file đã tải về nằm sẵn trong máy nên không vẽ phần đệm (chỉ là vài phút phía trước)
+                    showBuffered(playingLocal ? -1 : exoPlayer.getBufferedPosition(), position(), exoPlayer.getDuration() > 0);
                 }
                 if (playing != showingPause) {
                     syncPlayState(playing, false);
