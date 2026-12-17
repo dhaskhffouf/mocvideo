@@ -81,8 +81,11 @@ import androidx.media3.common.PlaybackException;
 import androidx.media3.common.PlaybackParameters;
 import androidx.media3.common.Player;
 import androidx.media3.common.VideoSize;
+import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.TransferListener;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
@@ -111,6 +114,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** Hai màn hình: Trang chủ (2 Tab Facebook / YouTube + Đăng nhập YT + Chạy nền) và màn xem. */
 public class MainActivity extends Activity {
@@ -243,6 +247,28 @@ public class MainActivity extends Activity {
     // Vòng quay giữa khung video khi mạng chậm phải đợi dữ liệu
     private FrameLayout bufferSpinner;
     private boolean bufferingWanted;
+    // Dòng số liệu dưới vòng quay khi đệm lâu (chỉ để chẩn đoán, không đổi cách phát)
+    private TextView bufferInfo;
+    private long bufferSince, bufferBytesAtStart;
+    private final AtomicLong netBytes = new AtomicLong(); // byte ExoPlayer đã tải từ mạng, đếm ở mọi luồng tải
+    private final TransferListener netCounter = new TransferListener() {
+        @Override
+        public void onTransferInitializing(DataSource source, DataSpec dataSpec, boolean isNetwork) {
+        }
+
+        @Override
+        public void onTransferStart(DataSource source, DataSpec dataSpec, boolean isNetwork) {
+        }
+
+        @Override
+        public void onBytesTransferred(DataSource source, DataSpec dataSpec, boolean isNetwork, int bytesTransferred) {
+            if (isNetwork) netBytes.addAndGet(bytesTransferred);
+        }
+
+        @Override
+        public void onTransferEnd(DataSource source, DataSpec dataSpec, boolean isNetwork) {
+        }
+    };
     // Bảng "Danh sách tập" trượt từ bên phải khi xem toàn màn hình (ngang)
     private FrameLayout episodesLayer;
     private LinearLayout episodesPanel, episodesList;
@@ -555,6 +581,7 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(singleTapRunnable);
         handler.removeCallbacks(seekChainEnd);
         handler.removeCallbacks(showSpinnerRunnable);
+        handler.removeCallbacks(bufferInfoTick);
         handler.removeCallbacks(bgIdleRunnable);
         handler.removeCallbacks(bgKeepAliveRunnable);
         handler.removeCallbacks(sleepTick);
@@ -1251,6 +1278,11 @@ public class MainActivity extends Activity {
         wheel.setIndeterminateTintList(ColorStateList.valueOf(Color.WHITE));
         bufferSpinner.addView(wheel, new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER));
         stage.addView(bufferSpinner, new FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER));
+        bufferInfo = label(this, "", 12, Color.WHITE);
+        bufferInfo.setBackground(round(this, 0x88000000, 10));
+        bufferInfo.setPadding(dp(10), dp(4), dp(10), dp(4));
+        bufferInfo.setVisibility(View.GONE);
+        stage.addView(bufferInfo, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
 
         // Công tắc tự phát video tiếp theo, ở góc trên bên phải như YouTube; hiện cùng các nút điều khiển
         autoNextSwitch = new AutoNextSwitch(this);
@@ -1801,9 +1833,39 @@ public class MainActivity extends Activity {
         if (on == bufferingWanted) return;
         bufferingWanted = on;
         handler.removeCallbacks(showSpinnerRunnable);
-        if (on) handler.postDelayed(showSpinnerRunnable, 500);
-        else applySpinner(false);
+        handler.removeCallbacks(bufferInfoTick);
+        if (on) {
+            bufferSince = SystemClock.elapsedRealtime();
+            bufferBytesAtStart = netBytes.get();
+            handler.postDelayed(showSpinnerRunnable, 500);
+            handler.postDelayed(bufferInfoTick, BufferInfo.SHOW_AFTER_MS);
+        } else {
+            applySpinner(false);
+            if (bufferInfo != null) bufferInfo.setVisibility(View.GONE);
+        }
     }
+
+    /**
+     * Đệm quá 2 giây thì hiện dưới vòng quay: mức đang phát, tốc độ ExoPlayer thật sự tải được trong lúc đợi và số
+     * giây đã đợi. Không áp cho YouTube (WebView) và file đã tải (không đi qua mạng).
+     */
+    private final Runnable bufferInfoTick = new Runnable() {
+        @Override
+        public void run() {
+            handler.removeCallbacks(this);
+            if (bufferInfo == null || !bufferingWanted || usingYtWeb || playingLocal) {
+                if (bufferInfo != null) bufferInfo.setVisibility(View.GONE);
+                return;
+            }
+            long waited = SystemClock.elapsedRealtime() - bufferSince;
+            bufferInfo.setText(BufferInfo.format(selectedQuality, netBytes.get() - bufferBytesAtStart, waited));
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) bufferInfo.getLayoutParams();
+            lp.topMargin = stage.getHeight() / 2 + dp(38); // ngay dưới vòng quay (vòng cao 64dp, nằm giữa khung)
+            bufferInfo.setLayoutParams(lp);
+            bufferInfo.setVisibility(View.VISIBLE);
+            handler.postDelayed(this, 1000);
+        }
+    };
 
     private void applySpinner(boolean show) {
         if (bufferSpinner == null) return;
@@ -4494,7 +4556,8 @@ public class MainActivity extends Activity {
                 .setAllowCrossProtocolRedirects(true)
                 .setConnectTimeoutMs(20000)
                 .setReadTimeoutMs(30000);
-        dataSourceFactory = new DefaultDataSource.Factory(this, httpDataSourceFactory);
+        dataSourceFactory = new DefaultDataSource.Factory(this, httpDataSourceFactory)
+                .setTransferListener(netCounter);
 
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
                 .setBufferDurationsMs(15000, 50000, 1500, 3000)
