@@ -4,6 +4,7 @@ import static app.mocvideo.Ui.*;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -4550,6 +4551,24 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- trình phát ExoPlayer (Facebook)
 
+    /** Thông số bộ đệm hợp với máy này: đọc RAM vật lý, cờ máy RAM thấp và giới hạn bộ nhớ app được cấp. */
+    private PlayBuffer.Config playBufferForDevice() {
+        long totalRam = 0;
+        boolean lowRam = false;
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(info);
+                totalRam = info.totalMem;
+                lowRam = am.isLowRamDevice();
+            }
+        } catch (RuntimeException ignored) {
+            // không đọc được thì coi như máy yếu (totalRam = 0)
+        }
+        return PlayBuffer.forDevice(totalRam, Runtime.getRuntime().maxMemory(), lowRam);
+    }
+
     private void initExoPlayer() {
         httpDataSourceFactory = new DefaultHttpDataSource.Factory()
                 .setUserAgent(STREAM_UA)
@@ -4559,11 +4578,12 @@ public class MainActivity extends Activity {
         dataSourceFactory = new DefaultDataSource.Factory(this, httpDataSourceFactory)
                 .setTransferListener(netCounter);
 
-        // Đệm trước nhiều khi mạng còn chạy được, để che những lúc kết nối bị treo (xem PlayBuffer)
+        // Đệm trước nhiều khi mạng còn chạy được, để che những lúc kết nối bị treo; máy ít RAM thì đệm ít hơn
+        PlayBuffer.Config buffer = playBufferForDevice();
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-                .setBufferDurationsMs(PlayBuffer.MIN_MS, PlayBuffer.MAX_MS,
+                .setBufferDurationsMs(buffer.minMs, buffer.maxMs,
                         PlayBuffer.FOR_PLAYBACK_MS, PlayBuffer.AFTER_REBUFFER_MS)
-                .setTargetBufferBytes(PlayBuffer.MAX_BYTES)
+                .setTargetBufferBytes(buffer.maxBytes)
                 .build();
 
         AudioAttributes audioAttrs = new AudioAttributes.Builder()
