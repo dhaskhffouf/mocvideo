@@ -248,6 +248,12 @@ public class MainActivity extends Activity {
 
     // Cử chỉ & Tai nghe Bluetooth
     private AudioManager audioManager;
+    /** Lúc vừa bấm phát (nút, tai nghe, thông báo, mở video). Tín hiệu "đổi đường ra âm thanh" ngay sau đó là tai nghe/Bluetooth chập chờn, không phải rút tai nghe thật. */
+    private long lastPlayRequestAt;
+    private static final long NOISY_GRACE_MS = 4000;
+    /** Chỉ dùng cho bản thử (DEMO): giúp tìm lý do video tự dừng. */
+    private long lastDiagAt, lastAppPauseAt;
+    private int ytPauseSeen;
     private MediaSession mediaSession;
     private float touchStartX, touchStartY, startBrightness;
     private float touchStartBrightnessRaw = -1f; // giá trị screenBrightness gốc (âm = theo hệ thống)
@@ -257,8 +263,6 @@ public class MainActivity extends Activity {
     private TextView seekHint, episodesButton, episodesTitle;
     private AutoNextSwitch autoNextSwitch;
     private WatchQueue queue; // hàng đợi "Xem sau"
-    private SkipIntro skipIntro; // điểm bắt đầu (bỏ qua mở đầu) theo từng bộ phim
-    private TextView introButton;
     private ImageView loopButton;
     private boolean loopEnabled; // lặp video đang xem; tự tắt khi mở video khác
     private final Set<String> expandedTitles = new HashSet<String>(); // dòng đang mở rộng tên trong danh sách tập
@@ -348,18 +352,32 @@ public class MainActivity extends Activity {
     // ---------------------------------------------------------------- vòng đời
 
     /**
-     * Rút tai nghe (hoặc mất kết nối tai nghe không dây ở máy có báo): trình phát Facebook tự dừng nhờ ExoPlayer,
-     * còn YouTube chạy trong WebView nên app dừng giúp để âm thanh không bật ra loa ngoài.
+     * Rút tai nghe (hoặc mất kết nối tai nghe không dây ở máy có báo): app dừng cả Facebook lẫn YouTube để âm thanh
+     * không bật ra loa ngoài. Tín hiệu đến ngay sau khi vừa bấm phát thì bỏ qua (xem NOISY_GRACE_MS).
      */
     private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (intent != null && AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())
-                    && usingYtWeb && ytWebPlaying) {
-                togglePlay();
+            if (intent == null || !AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction()) || !isPlayingNow()) {
+                return;
             }
+            if (SystemClock.elapsedRealtime() - lastPlayRequestAt < NOISY_GRACE_MS) {
+                diag("Bỏ qua tín hiệu đổi đường âm thanh (tai nghe hoặc Bluetooth chập chờn) ngay sau khi bấm phát");
+                return;
+            }
+            diag("Tự dừng vì đường âm thanh vừa đổi (tai nghe hoặc Bluetooth)");
+            togglePlay();
         }
     };
+
+    /** Chỉ bản thử: báo lý do video tự dừng, tối đa một lần mỗi 3 giây. Bản chính thức không hiện gì. */
+    private void diag(String reason) {
+        if (!Updater.isDemoBuild(this)) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastDiagAt < 3000) return;
+        lastDiagAt = now;
+        toast("[Chẩn đoán] " + reason);
+    }
 
     @Override
     protected void onCreate(Bundle state) {
@@ -389,17 +407,6 @@ public class MainActivity extends Activity {
             @Override
             public void save(String json) {
                 prefs.edit().putString("watch_queue", json).apply();
-            }
-        });
-        skipIntro = new SkipIntro(new SkipIntro.Storage() {
-            @Override
-            public String load() {
-                return prefs.getString("skip_intro", null);
-            }
-
-            @Override
-            public void save(String json) {
-                prefs.edit().putString("skip_intro", json).apply();
             }
         });
         playbackSpeed = prefs.getFloat(KEY_PLAYBACK_SPEED, 1.0f);
@@ -708,6 +715,7 @@ public class MainActivity extends Activity {
                                 nowPlaying = false;
                                 scheduleBgIdle();
                             } else {
+                                lastPlayRequestAt = SystemClock.elapsedRealtime();
                                 ytWebUserPaused = false;
                                 evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
                                 ytWebPlaying = true;
@@ -1366,15 +1374,6 @@ public class MainActivity extends Activity {
         downloadButton.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_download, 0, 0, 0);
         actionRow.addView(downloadButton, size(this, -2, 38, 0));
 
-        introButton = pill(this, "Điểm bắt đầu", PANEL, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                toggleIntro();
-            }
-        });
-        introButton.setPadding(dp(12), 0, dp(12), 0);
-        actionRow.addView(introButton, size(this, -2, 38, 0));
-
         details.addView(actionRow);
 
         sourceLabel = label(this, "", 12, DIM);
@@ -1485,6 +1484,7 @@ public class MainActivity extends Activity {
     }
 
     private void evalYtJs(String js) {
+        if (js.contains("pause()")) lastAppPauseAt = SystemClock.elapsedRealtime(); // để bản thử biết lệnh dừng này do app gửi
         if (ytWebPlayer != null) {
             ytWebPlayer.evaluateJavascript(js, null);
         }
@@ -1545,6 +1545,18 @@ public class MainActivity extends Activity {
         evalYtJs(js);
     }
 
+    /**
+     * Gài một lần trong trang YouTube: đếm số lần video bị dừng và nhớ xem có phải một đoạn JS (của trang hay của app)
+     * gọi pause() ngay trước đó không. Dùng cho thông báo chẩn đoán của bản thử.
+     */
+    private static final String JS_PAUSE_HOOK =
+            "if(!window.__mocPH){window.__mocPH=1;window.__mocPC=0;var op=HTMLMediaElement.prototype.pause;"
+            + "HTMLMediaElement.prototype.pause=function(){try{window.__mocPAt=Date.now();"
+            + "window.__mocPS=String((new Error()).stack||'').split('\\n').slice(2,4).join(' | ').slice(0,140);}catch(e){}"
+            + "return op.apply(this,arguments);};"
+            + "document.addEventListener('pause',function(){window.__mocPC++;"
+            + "window.__mocPJ=(Date.now()-(window.__mocPAt||0)<1500)?(window.__mocPS||'js'):'';},true);}";
+
     /** Đoạn JS đặt biến id = mã video mà trang đang mở. */
     private static final String JS_PAGE_VIDEO_ID =
             "var m=location.href.match(/(?:[?&]v=|\\/shorts\\/|\\/live\\/)([A-Za-z0-9_-]{11})/);var id=m?m[1]:'';";
@@ -1571,6 +1583,7 @@ public class MainActivity extends Activity {
         ytWebPlaying = false;
         ytWebUserPaused = false;
         ytWebSeekApplied = false;
+        ytPauseSeen = 0;
         ytSelectedQuality = "auto";
 
         if (exoPlayer != null) {
@@ -1605,6 +1618,7 @@ public class MainActivity extends Activity {
                 + "  var ad = document.querySelector('.ad-showing');"
                 + "  var v = document.querySelector('video');"
                 + "  if (!v) return '';"
+                + "  " + JS_PAUSE_HOOK
                 + "  " + endGuardJs()
                 + "  if (ad && v.duration && isFinite(v.duration)) { v.currentTime = v.duration; return JSON.stringify({ad:1}); }"
                 + "  var playBtn = document.querySelector('.ytp-large-play-button,button[aria-label*=\"Phát\"],button[aria-label*=\"Play\"]');"
@@ -1623,7 +1637,7 @@ public class MainActivity extends Activity {
                 + "  }"
                 + "  var p = document.getElementById('movie_player') || document.querySelector('.html5-video-player');"
                 + "  var qCur = (p && p.getPlaybackQuality) ? p.getPlaybackQuality() : '';"
-                + "  return JSON.stringify({id:id, buf:!v.paused && v.readyState < 3, cur:cur, dur:dur, paused:v.paused, ready:v.readyState, vw:v.videoWidth||0, vh:v.videoHeight||0, title:title, qCur:qCur, be:be});"
+                + "  return JSON.stringify({id:id, buf:!v.paused && v.readyState < 3, cur:cur, dur:dur, paused:v.paused, ready:v.readyState, vw:v.videoWidth||0, vh:v.videoHeight||0, title:title, qCur:qCur, be:be, pc:window.__mocPC||0, pj:window.__mocPJ||'', hid:document.hidden?1:0, err:v.error?v.error.code:0});"
                 + "} catch(e) { return ''; }"
                 + "})();";
 
@@ -1703,6 +1717,19 @@ public class MainActivity extends Activity {
                     showLoading(!ready || obj.optBoolean("buf", false));
 
                     ytWebPosMs = cur;
+                    int pauseCount = obj.optInt("pc", 0);
+                    if (pauseCount < ytPauseSeen) ytPauseSeen = 0; // trang vừa tải lại
+                    if (pauseCount > ytPauseSeen) {
+                        ytPauseSeen = pauseCount;
+                        if (SystemClock.elapsedRealtime() - lastAppPauseAt > 2500) {
+                            String by = obj.optString("pj", "");
+                            diag("YouTube bị dừng, " + (by.isEmpty()
+                                    ? "không có lệnh pause nào từ JS: hệ thống hoặc trình phát tự dừng (mất âm thanh?)"
+                                    : "có lệnh pause từ trang: " + by)
+                                    + (obj.optInt("err", 0) != 0 ? ", lỗi video " + obj.optInt("err", 0) : "")
+                                    + (obj.optInt("hid", 0) == 1 ? ", trang đang bị ẩn" : ""));
+                        }
+                    }
                     ytWebPlaying = !paused;
                     if (!dragging) {
                         seekBar.setProgress(cur);
@@ -3612,35 +3639,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Bộ phim của video đang xem đã có điểm bắt đầu thì nút hiện mốc và dấu ✕ (bấm để xóa), chưa có thì bấm để đặt. */
-    private void updateIntroButton() {
-        if (introButton == null) return;
-        Store.Item item = currentId == null ? null : store.item(currentId);
-        int start = item == null ? 0 : skipIntro.startFor(item.title);
-        introButton.setText(start > 0 ? "Bắt đầu: " + time(start) + " ✕" : "Điểm bắt đầu");
-    }
-
-    private void toggleIntro() {
-        Store.Item item = currentId == null ? null : store.item(currentId);
-        if (item == null) return;
-        if (skipIntro.startFor(item.title) > 0) {
-            skipIntro.clear(item.title);
-            toast("Đã xóa điểm bắt đầu của bộ phim này");
-        } else {
-            int now = position();
-            int result = skipIntro.set(item.title, now);
-            if (result == SkipIntro.SAVED) {
-                toast("Đã lưu điểm bắt đầu " + time(now) + ". Các tập khác của bộ phim này sẽ tự nhảy tới đây");
-            } else if (result == SkipIntro.TOO_EARLY) {
-                toast("Hãy tua tới hết đoạn mở đầu rồi bấm lại");
-            } else {
-                toast("Tên video quá ngắn nên app không nhận ra các tập khác của bộ phim");
-            }
-        }
-        updateIntroButton();
-        showControlsTemporarily(isPlayingNow());
-    }
-
     /** Mở hộp hướng dẫn cử chỉ (nút ? khi xem toàn màn hình, và tự mở một lần lần đầu xoay ngang); đóng rồi thì ghi nhớ là đã xem. */
     private void showGestureGuide() {
         if (guideShowing || isFinishing() || !fullscreen) return;
@@ -4365,13 +4363,8 @@ public class MainActivity extends Activity {
         }
         if (mediaSession != null) mediaSession.setActive(true);
         resumeAt = item.position;
-        // Tập mới của bộ phim đã có điểm bắt đầu thì bỏ qua đoạn mở đầu; tập xem dở thì tiếp tục chỗ cũ
-        int introStart = SkipIntro.skipTarget(skipIntro.startFor(item.title), resumeAt, item.duration);
-        if (introStart > 0) {
-            resumeAt = introStart;
-            toast("Đã bỏ qua mở đầu (" + time(introStart) + ")");
-        }
         autoPlay = true;
+        lastPlayRequestAt = SystemClock.elapsedRealtime();
         jobWasRunning = false;
         videoWidth = 0;
         videoHeight = 0;
@@ -4380,7 +4373,6 @@ public class MainActivity extends Activity {
         refreshKind();
         if (speedButton != null) speedButton.setText(speedButtonText());
         titleLabel.setText(FbExtractor.cleanTitle(item.title));
-        updateIntroButton();
         hideSettings();
         closeBrowser();
         homeScreen.setVisibility(View.GONE);
@@ -5092,7 +5084,7 @@ public class MainActivity extends Activity {
                 .setMediaSourceFactory(new DefaultMediaSourceFactory(dataSourceFactory))
                 .setLoadControl(loadControl)
                 .setAudioAttributes(audioAttrs, true)
-                .setHandleAudioBecomingNoisy(true) // rút tai nghe thì tự dừng
+                .setHandleAudioBecomingNoisy(false) // do noisyReceiver lo, có bỏ qua tín hiệu chập chờn ngay sau khi bấm phát
                 .setWakeMode(C.WAKE_MODE_NETWORK)
                 .build();
         exoPlayer.setRepeatMode(loopEnabled ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);
@@ -5146,6 +5138,25 @@ public class MainActivity extends Activity {
             public void onIsPlayingChanged(boolean isPlaying) {
                 if (!usingYtWeb && ready) {
                     syncPlayState(isPlaying, false);
+                }
+            }
+
+            @Override
+            public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+                if (usingYtWeb || playWhenReady) return;
+                if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) {
+                    diag("Facebook bị dừng vì app khác chiếm âm thanh (mất quyền âm thanh)");
+                } else if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE) {
+                    diag("Facebook bị dừng do thiết bị ngoài ra lệnh (tai nghe, loa, xe...)");
+                } else if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_SUPPRESSED_TOO_LONG) {
+                    diag("Facebook bị dừng vì bị tạm ngưng âm thanh quá lâu");
+                }
+            }
+
+            @Override
+            public void onPlaybackSuppressionReasonChanged(int reason) {
+                if (!usingYtWeb && reason == Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS) {
+                    diag("Facebook tạm ngưng vì app khác đang chiếm âm thanh");
                 }
             }
 
@@ -5223,6 +5234,7 @@ public class MainActivity extends Activity {
                     PlaybackService.stop(this);
                 }
             } else {
+                lastPlayRequestAt = SystemClock.elapsedRealtime();
                 ytWebUserPaused = false;
                 handler.removeCallbacks(bgIdleRunnable);
                 if (!resumed && !inBackgroundMode && ytBgPlayEnabled && currentIsYoutube) {
@@ -5254,6 +5266,7 @@ public class MainActivity extends Activity {
             syncPlayState(false, true);
             PlaybackService.stop(this);
         } else {
+            lastPlayRequestAt = SystemClock.elapsedRealtime();
             exoPlayer.play();
             applyPlaybackSpeed();
             syncPlayState(true, true);
