@@ -30,6 +30,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
 import android.media.AudioManager;
+import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.net.Uri;
@@ -347,6 +348,12 @@ public class MainActivity extends Activity {
     private boolean jobWasRunning, homeWasBusy, showingPause;
     private int resumeAt, videoWidth, videoHeight;
     private long lastSave;
+    // Thẻ điều khiển phát nhạc của hệ thống (màn hình khóa, thanh thông báo): ảnh bìa đã đọc và lần làm mới gần nhất
+    private Bitmap cardArt;
+    private String cardArtId, cardMetaKey;
+    private long lastCardAt = -1;
+    private final java.util.HashSet<String> cardArtAsked = new java.util.HashSet<String>();
+    private final java.util.Set<String> thumbBusy = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
     private int openSequence, sourceSequence;
 
     // ---------------------------------------------------------------- vòng đời
@@ -526,8 +533,7 @@ public class MainActivity extends Activity {
             } else if (exoPlayer != null) {
                 exoPlayer.clearVideoSurface();
             }
-            String title = titleLabel != null ? titleLabel.getText().toString() : "YouTube";
-            PlaybackService.update(this, title, true);
+            bgNotify(true);
         } else {
             inBackgroundMode = false;
             handler.removeCallbacks(bgKeepAliveRunnable);
@@ -579,7 +585,10 @@ public class MainActivity extends Activity {
                         if (isOtherYtVideo(o.optString("id", ""))) return;
                         ytWebPosMs = o.optInt("cur", ytWebPosMs);
                         int d = o.optInt("dur", 0);
-                        if (d > 0) ytWebDurMs = d;
+                        if (d > 0) {
+                            if (ytWebDurMs <= 0) lastCardAt = -1; // vừa biết thời lượng: làm mới thẻ ngay
+                            ytWebDurMs = d;
+                        }
                         if (!ready && d > 0) markYtReadyInBackground(); // vừa chuyển bài lúc chạy nền
                         if (o.optBoolean("paused", false) && d > 0 && ytWebPosMs >= d - 1500 && onVideoEnded()) {
                             return; // hết video: đã dừng theo hẹn giờ hoặc đã chuyển sang video tiếp theo
@@ -588,7 +597,10 @@ public class MainActivity extends Activity {
                         if (playing != ytWebPlaying) {
                             ytWebPlaying = playing;
                             syncPlayState(playing, false);
-                            PlaybackService.update(MainActivity.this, titleLabel.getText().toString(), playing);
+                            bgNotify(playing);
+                        }
+                        if (MediaCardInfo.refreshDue(SystemClock.elapsedRealtime(), lastCardAt, MediaCardInfo.REFRESH_MS)) {
+                            refreshMediaSession(ytWebPlaying);
                         }
                         if (System.currentTimeMillis() - lastSave > 4000) savePosition();
                     } catch (Exception ignored) {
@@ -640,6 +652,7 @@ public class MainActivity extends Activity {
         if (idleNotified) clearIdleNotification(); // lời nhắc hết nghĩa; thông báo "Đã dừng video" thì để lại cho người dùng thấy
         PlaybackService.setListener(null);
         PlaybackService.setMediaSession(null);
+        PlaybackService.setArtwork(null);
         PlaybackService.stop(this);
         if (webTab != null) {
             webTab.destroy();
@@ -740,8 +753,7 @@ public class MainActivity extends Activity {
                             }
                         }
                         syncPlayState(nowPlaying, false);
-                        String title = titleLabel != null ? titleLabel.getText().toString() : "YouTube";
-                        PlaybackService.update(MainActivity.this, title, nowPlaying);
+                        bgNotify(nowPlaying);
                     }
                 });
             }
@@ -914,6 +926,13 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onSeekTo(long pos) {
+                if (!ready) return;
+                seek((int) MediaCardInfo.clamp(pos, cardDurationMs()));
+                refreshMediaSession(isPlayingNow());
+            }
+
+            @Override
             public void onSkipToNext() {
                 skipNext();
             }
@@ -926,15 +945,108 @@ public class MainActivity extends Activity {
     }
 
     private void updateMediaSessionState(boolean isPlaying) {
+        refreshMediaSession(isPlaying);
+    }
+
+    /** Thời lượng video hiện tại (ms); -1 nếu chưa biết. */
+    private long cardDurationMs() {
+        long live = usingYtWeb ? ytWebDurMs : (exoPlayer != null ? exoPlayer.getDuration() : -1);
+        Store.Item it = currentId != null ? store.item(currentId) : null;
+        return MediaCardInfo.duration(live, it != null ? it.duration : 0);
+    }
+
+    /**
+     * Một nơi duy nhất cập nhật thẻ điều khiển của hệ thống: tên, nguồn, thời lượng, ảnh bìa (khi đổi),
+     * rồi trạng thái đang phát hay dừng, vị trí và tốc độ (mỗi lần). Được gọi lại định kỳ lúc đang phát
+     * nên thẻ lệch sẽ tự sửa.
+     */
+    private void refreshMediaSession(boolean isPlaying) {
         if (mediaSession == null) return;
-        int state = isPlaying ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
-        long pos = ready ? position() : 0;
+        lastCardAt = SystemClock.elapsedRealtime();
+        Store.Item it = currentId != null ? store.item(currentId) : null;
+        long live = usingYtWeb ? ytWebDurMs : (exoPlayer != null ? exoPlayer.getDuration() : -1);
+        MediaCardInfo card = MediaCardInfo.of(isPlaying, ready ? position() : resumeAt, live,
+                it != null ? it.duration : 0, effectiveSpeed(), currentIsYoutube);
+        if (currentId != null) {
+            try {
+                String title = titleLabel != null ? titleLabel.getText().toString() : "";
+                if (title.isEmpty()) title = "Mốc Video";
+                Bitmap art = cardArtFor(currentId);
+                String key = currentId + "|" + title + "|" + card.durationMs + "|" + (art != null);
+                if (!key.equals(cardMetaKey)) {
+                    cardMetaKey = key;
+                    MediaMetadata.Builder mb = new MediaMetadata.Builder()
+                            .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                            .putString(MediaMetadata.METADATA_KEY_ARTIST, card.source);
+                    if (card.durationMs > 0) mb.putLong(MediaMetadata.METADATA_KEY_DURATION, card.durationMs);
+                    if (art != null) {
+                        mb.putBitmap(MediaMetadata.METADATA_KEY_ART, art);
+                        mb.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, art);
+                        mb.putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, art);
+                    }
+                    mediaSession.setMetadata(mb.build());
+                }
+                PlaybackService.setArtwork(art);
+            } catch (Exception ignored) {
+            }
+        }
+        long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE
+                | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS;
+        if (card.durationMs > 0) actions |= PlaybackState.ACTION_SEEK_TO;
         PlaybackState pb = new PlaybackState.Builder()
-                .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE
-                        | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS)
-                .setState(state, pos, effectiveSpeed())
+                .setActions(actions)
+                .setState(card.playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
+                        card.positionMs, card.speed)
                 .build();
         mediaSession.setPlaybackState(pb);
+    }
+
+    /** Ảnh bìa của video đang phát để đưa lên thẻ; chưa có file ảnh thì null (và YouTube sẽ tự tải về). */
+    private Bitmap cardArtFor(String id) {
+        if (id.equals(cardArtId)) return cardArt;
+        File file = thumbFile(id);
+        if (!file.isFile()) {
+            cardArt = null;
+            cardArtId = null;
+            askCardArt(id);
+            return null;
+        }
+        cardArt = decodeCardArt(file);
+        cardArtId = id;
+        return cardArt;
+    }
+
+    private Bitmap decodeCardArt(File file) {
+        try {
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(file.getPath(), options);
+            options.inSampleSize = MediaCardInfo.sampleSize(options.outWidth, options.outHeight, 512);
+            options.inJustDecodeBounds = false;
+            return BitmapFactory.decodeFile(file.getPath(), options);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** Video YouTube mở từ danh sách có thể chưa có file ảnh: tải một lần, xong thì cập nhật thẻ. */
+    private void askCardArt(String id) {
+        if (!currentIsYoutube || !cardArtAsked.add(id)) return;
+        fetchThumbnail(id, "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg");
+    }
+
+    private void onCardArtReady(String id) {
+        if (!id.equals(currentId)) return;
+        cardArtId = null; // đọc lại file ảnh mới tải
+        if (inBackgroundMode) bgNotify(isPlayingNow());
+        else refreshMediaSession(isPlayingNow());
+    }
+
+    /** Cập nhật thẻ rồi thông báo chạy nền (có ảnh bìa); dùng thay cho gọi thẳng PlaybackService.update. */
+    private void bgNotify(boolean playing) {
+        refreshMediaSession(playing);
+        String title = titleLabel != null ? titleLabel.getText().toString() : "";
+        PlaybackService.update(this, title, playing);
     }
 
     // ---------------------------------------------------------------- dựng giao diện
@@ -1674,12 +1786,14 @@ public class MainActivity extends Activity {
                         String clean = FbExtractor.cleanTitle(t);
                         if (!clean.equals(titleLabel.getText().toString())) {
                             titleLabel.setText(clean);
+                            lastCardAt = -1; // tên mới: làm mới thẻ ngay
                             Store.Item it = store.item(currentId);
                             if (it != null) store.setInfo(currentId, t, dur);
                         }
                     }
 
                     if (dur > 0) {
+                        if (ytWebDurMs <= 0) lastCardAt = -1; // vừa biết thời lượng: làm mới thẻ ngay
                         ytWebDurMs = dur;
                         seekBar.setMax(dur);
                         timeTotal.setText(time(dur));
@@ -1773,6 +1887,7 @@ public class MainActivity extends Activity {
         ytWebSeekApplied = true;
         Store.Item item = store.item(videoId);
         titleLabel.setText(FbExtractor.cleanTitle(item.title));
+        refreshMediaSession(false);
         seekBar.setProgress(0);
         seekBar.setSecondaryProgress(0);
         timeNow.setText(time(0));
@@ -1847,7 +1962,7 @@ public class MainActivity extends Activity {
                         refreshKind(); // có danh mục và kênh thật thì đoán lại nhạc hay phim
                         if (named) titleLabel.setText(FbExtractor.cleanTitle(found.title));
                         if (inBackgroundMode) {
-                            PlaybackService.update(MainActivity.this, titleLabel.getText().toString(), ytWebPlaying);
+                            bgNotify(ytWebPlaying);
                         }
                         loadRelatedAfterPlay(found);
                     }
@@ -2844,7 +2959,7 @@ public class MainActivity extends Activity {
         if (!inBackgroundMode || !usingYtWeb) return;
         bgSince = SystemClock.elapsedRealtime();
         bgGraceMs = 15000; // trang mới tải lâu hơn lúc vừa rời app
-        PlaybackService.update(this, titleLabel.getText().toString(), true);
+        bgNotify(true);
         handler.removeCallbacks(bgKeepAliveRunnable);
         handler.post(bgKeepAliveRunnable);
     }
@@ -4373,6 +4488,7 @@ public class MainActivity extends Activity {
         refreshKind();
         if (speedButton != null) speedButton.setText(speedButtonText());
         titleLabel.setText(FbExtractor.cleanTitle(item.title));
+        refreshMediaSession(false);
         hideSettings();
         closeBrowser();
         homeScreen.setVisibility(View.GONE);
@@ -5228,7 +5344,7 @@ public class MainActivity extends Activity {
                 if (inBackgroundMode) {
                     // Giữ thông báo ở trạng thái tạm dừng: nếu bỏ hẳn, Android coi app đã xong việc và có thể
                     // dọn mất, khi đó bấm phát trên tai nghe sẽ không còn ai nhận.
-                    PlaybackService.update(this, titleLabel.getText().toString(), false);
+                    bgNotify(false);
                     scheduleBgIdle();
                 } else {
                     PlaybackService.stop(this);
@@ -5252,7 +5368,7 @@ public class MainActivity extends Activity {
                 applyPlaybackSpeed();
                 syncPlayState(true, true);
                 if (inBackgroundMode) {
-                    PlaybackService.update(this, titleLabel.getText().toString(), true);
+                    bgNotify(true);
                     handler.removeCallbacks(bgKeepAliveRunnable);
                     handler.post(bgKeepAliveRunnable);
                 }
@@ -5347,6 +5463,10 @@ public class MainActivity extends Activity {
                     syncPlayState(playing, false);
                 }
                 showJob();
+            }
+            if (currentId != null && ready
+                    && MediaCardInfo.refreshDue(SystemClock.elapsedRealtime(), lastCardAt, MediaCardInfo.REFRESH_MS)) {
+                refreshMediaSession(playing);
             }
             if (playing || Downloader.anyRunning()) {
                 getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -5801,9 +5921,10 @@ public class MainActivity extends Activity {
         return BitmapFactory.decodeFile(file.getPath(), options);
     }
 
-    private void fetchThumbnail(String id, final String url) {
+    private void fetchThumbnail(final String id, final String url) {
         final File target = thumbFile(id);
-        if (url == null || target.isFile()) return;
+        // thumbBusy: hai nơi cùng xin ảnh một video thì chỉ một luồng tải, khỏi ghi chồng lên cùng file .part
+        if (url == null || target.isFile() || !thumbBusy.add(id)) return;
         new Thread() {
             @Override
             public void run() {
@@ -5816,10 +5937,13 @@ public class MainActivity extends Activity {
                         @Override
                         public void run() {
                             if (!isFinishing() && currentId == null) refreshLibrary();
+                            if (!isFinishing()) onCardArtReady(id);
                         }
                     });
                 } catch (Exception ignored) {
                     part.delete();
+                } finally {
+                    thumbBusy.remove(id);
                 }
             }
         }.start();

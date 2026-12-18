@@ -8,7 +8,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
-import android.media.MediaMetadata;
+import android.graphics.Bitmap;
 import android.media.session.MediaSession;
 import android.os.Build;
 import android.os.IBinder;
@@ -33,6 +33,7 @@ public final class PlaybackService extends Service {
 
     private static ControlListener listener;
     private static MediaSession session;
+    private static Bitmap artwork;
 
     public static void setListener(ControlListener l) {
         listener = l;
@@ -41,6 +42,11 @@ public final class PlaybackService extends Service {
     /** Phiên media của app, để thông báo hiện như trình phát nhạc (có nút trên màn hình khóa). */
     public static void setMediaSession(MediaSession s) {
         session = s;
+    }
+
+    /** Ảnh bìa video đang phát, hiện làm ảnh lớn của thông báo (null thì không có ảnh). */
+    public static void setArtwork(Bitmap b) {
+        artwork = b;
     }
 
     public static void update(Context ctx, String title, boolean playing) {
@@ -104,15 +110,8 @@ public final class PlaybackService extends Service {
         if (title == null || title.isEmpty()) title = "Đang phát YouTube chạy nền";
         boolean playing = intent.getBooleanExtra(EXTRA_PLAYING, true);
 
-        try {
-            if (session != null) {
-                session.setMetadata(new MediaMetadata.Builder()
-                        .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-                        .putString(MediaMetadata.METADATA_KEY_ARTIST, "YouTube")
-                        .build());
-            }
-        } catch (Exception ignored) {
-        }
+        // Tên, ảnh, thời lượng trên thẻ điều khiển do MainActivity đặt (refreshMediaSession), không đặt lại ở đây
+        // để khỏi ghi đè mất ảnh và thời lượng.
         Notification notif = buildNotification(title, playing);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(1001, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
@@ -141,6 +140,9 @@ public final class PlaybackService extends Service {
         // Giống YouTube: Trước, Phát/Dừng, Tiếp hiện ngay ở dạng thu gọn; nút Tắt nằm ở dạng mở rộng.
         Notification.MediaStyle style = new Notification.MediaStyle().setShowActionsInCompactView(0, 1, 2);
         if (session != null) style.setMediaSession(session.getSessionToken());
+
+        Bitmap art = artwork;
+        if (art != null) b.setLargeIcon(art);
 
         return b.setSmallIcon(R.drawable.ic_play)
                 .setContentTitle(title)
