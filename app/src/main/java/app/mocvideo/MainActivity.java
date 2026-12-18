@@ -119,7 +119,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
-/** Hai màn hình: Trang chủ (2 Tab Facebook / YouTube + Đăng nhập YT + Chạy nền) và màn xem. */
+/** Hai màn hình: Trang chủ (các tab Facebook / YouTube / Trình duyệt + ô dán link) và màn xem. */
 public class MainActivity extends Activity {
     private static final String STREAM_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
@@ -154,7 +154,7 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
 
     // Trang chủ & 2 Tab nền tảng
-    private LinearLayout homeScreen, libraryBox, ytBgRow, homeTitleRow, homeInputRow;
+    private LinearLayout homeScreen, libraryBox, homeTitleRow, homeInputRow;
     private ScrollView libraryScroll;
     private EditText linkInput;
     private TextView updateBanner;
@@ -166,7 +166,7 @@ public class MainActivity extends Activity {
             applyUpdateState(newerTag, true);
         }
     };
-    private TextView openButton, libraryHeader, tabFbButton, tabYtButton, tabWebButton, ytBgHomeToggle, ytLoginButton;
+    private TextView openButton, libraryHeader, tabFbButton, tabYtButton, tabWebButton;
     private String activeTab = "fb"; // "fb" hoặc "yt" (trình duyệt là màn hình phủ riêng, không phải một tab của trang chủ)
     private WebTab webTab; // tạo khi mở trình duyệt lần đầu
     private FrameLayout browserScreen; // trình duyệt toàn màn hình, phủ lên trang chủ Mốc Video
@@ -182,7 +182,7 @@ public class MainActivity extends Activity {
     private ProgressBar progressBar;
     private ImageView playButton, centerPlayButton;
     private TextView titleLabel, sourceLabel, statusLabel, marksHeader, relatedHeader, downloadButton, timeNow, timeTotal, hudLabel;
-    private TextView qualityButton, speedButton, bgPlayPlayerButton;
+    private TextView qualityButton, speedButton;
 
     // Trạng thái trình phát YouTube WebView
     private boolean usingYtWeb = false;
@@ -215,7 +215,7 @@ public class MainActivity extends Activity {
     private int idleStopMinutes = IdleStop.DEFAULT_MINUTES;
     private boolean idleNotified;
     private LinearLayout idleBanner, settingsScreen;
-    private TextView idleBannerText, setIdleValue, setUpdateValue;
+    private TextView idleBannerText, setIdleValue, setUpdateValue, setYtAccountValue;
     private View settingsGearDot, setIdleRow, setMinutesRow, setAutoNextRow, setBgRow, setGroupRow;
     private ToggleSwitch setIdleSwitch, setAutoNextSwitch, setBgSwitch, setGroupSwitch;
     private ScrollView settingsScroll;
@@ -800,29 +800,16 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Nút "Nền" không còn ngoài màn hình: bật/tắt chạy nền YouTube nằm trong Cài đặt. Hàm này chỉ còn lo nút tải. */
     private void updateBgPlayVisuals() {
-        if (ytBgHomeToggle != null) {
-            ytBgHomeToggle.setText(ytBgPlayEnabled ? "Nền: BẬT" : "Nền: TẮT");
-            ytBgHomeToggle.setBackground(pressable(this, ytBgPlayEnabled ? 0xFFD93025 : PANEL_HI, 16));
-            ytBgHomeToggle.setTextColor(ytBgPlayEnabled ? Color.WHITE : DIM);
-        }
-        if (bgPlayPlayerButton != null) {
-            bgPlayPlayerButton.setVisibility(currentIsYoutube ? View.VISIBLE : View.GONE);
-            bgPlayPlayerButton.setText(ytBgPlayEnabled ? "Nền: Bật" : "Nền: Tắt");
-            bgPlayPlayerButton.setBackground(pressable(this, ytBgPlayEnabled ? 0xFFD93025 : PANEL, 18));
-            bgPlayPlayerButton.setTextColor(ytBgPlayEnabled ? Color.WHITE : DIM);
-        }
         if (downloadButton != null) {
             downloadButton.setVisibility(currentIsYoutube ? View.GONE : View.VISIBLE);
         }
     }
 
+    /** Trạng thái đăng nhập YouTube hiện ở dòng "Tài khoản YouTube" trong Cài đặt. */
     private void updateLoginVisuals() {
-        if (ytLoginButton == null) return;
-        boolean loggedIn = YtExtractor.isLoggedIn();
-        ytLoginButton.setText(loggedIn ? "Đã đăng nhập" : "Đăng nhập YT");
-        ytLoginButton.setBackground(pressable(this, loggedIn ? 0xFF1E8E3E : PANEL_HI, 16));
-        ytLoginButton.setTextColor(loggedIn ? Color.WHITE : TEXT);
+        refreshSettings();
     }
 
     private void openYtLoginDialog() {
@@ -1050,37 +1037,6 @@ public class MainActivity extends Activity {
         tabRowParams.topMargin = dp(10);
         screen.addView(tabRow, tabRowParams);
 
-        // Hàng 2.5: Thanh công cụ riêng cho Tab YouTube (Đăng nhập YT + Chạy nền)
-        ytBgRow = row(this);
-        ytBgRow.setBackground(round(this, PANEL, 12));
-        ytBgRow.setPadding(dp(10), dp(8), dp(10), dp(8));
-        ytBgRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        ytLoginButton = pill(this, "Đăng nhập YT", PANEL_HI, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                openYtLoginDialog();
-            }
-        });
-        ytLoginButton.setPadding(dp(12), 0, dp(12), 0);
-        ytBgRow.addView(ytLoginButton, size(this, -2, 32, 0));
-
-        ytBgRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
-
-        ytBgHomeToggle = pill(this, "Nền: BẬT", 0xFFD93025, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                toggleYtBackgroundPlay();
-            }
-        });
-        ytBgHomeToggle.setPadding(dp(12), 0, dp(12), 0);
-        ytBgRow.addView(ytBgHomeToggle, size(this, -2, 32, 0));
-
-        LinearLayout.LayoutParams bgRowParams = new LinearLayout.LayoutParams(-1, -2);
-        bgRowParams.topMargin = dp(10);
-        ytBgRow.setVisibility(View.GONE);
-        screen.addView(ytBgRow, bgRowParams);
-
         // Hàng 3: Ô dán link theo từng tab
         LinearLayout inputRow = row(this);
         linkInput = new EditText(this);
@@ -1121,19 +1077,20 @@ public class MainActivity extends Activity {
             }
         });
         inputRow.addView(withClearButton(this, linkInput, false), new LinearLayout.LayoutParams(0, dp(40), 1));
-        inputRow.addView(pill(this, "Dán", PANEL, new View.OnClickListener() {
+        // Một nút kính lúp: ô trống thì dán link đã sao chép rồi mở, có chữ thì mở hoặc tìm
+        openButton = pill(this, "", ACCENT, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                pasteAndOpen();
-            }
-        }), size(this, -2, 40, 8));
-        openButton = pill(this, "Mở", ACCENT, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                submitInput(linkInput.getText().toString());
+                String typed = linkInput.getText().toString();
+                if (typed.trim().isEmpty()) pasteAndOpen();
+                else submitInput(typed);
             }
         });
-        inputRow.addView(openButton, size(this, -2, 40, 8));
+        openButton.setMinWidth(0); // pill mặc định rộng tối thiểu 46dp, ở đây cần tròn 40dp
+        openButton.setPadding(dp(9), 0, dp(9), 0);
+        openButton.setContentDescription("Mở hoặc tìm");
+        setOpenBusy(false);
+        inputRow.addView(openButton, size(this, 40, 40, 8));
         LinearLayout.LayoutParams below = new LinearLayout.LayoutParams(-1, -2);
         below.topMargin = dp(10);
         screen.addView(inputRow, below);
@@ -1211,14 +1168,10 @@ public class MainActivity extends Activity {
             tabYtButton.setBackground(pressable(this, isYt ? 0xFFD93025 : PANEL, 18));
             tabYtButton.setTextColor(isYt ? Color.WHITE : DIM);
         }
-        if (ytBgRow != null) {
-            ytBgRow.setVisibility(isYt ? View.VISIBLE : View.GONE);
-        }
         updateUpdateUi(true);
         if (linkInput != null) {
             linkInput.setHint(isYt ? "Dán link YouTube hoặc gõ từ khóa để tìm" : "Dán link Facebook (watch, reel, video)");
         }
-        if (openButton != null && openButton.isEnabled()) openButton.setText(openButtonLabel());
         if (!isYt) hideSuggestions();
     }
 
@@ -1422,15 +1375,6 @@ public class MainActivity extends Activity {
         introButton.setPadding(dp(12), 0, dp(12), 0);
         actionRow.addView(introButton, size(this, -2, 38, 0));
 
-        bgPlayPlayerButton = pill(this, "Nền: Bật", 0xFFD93025, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                toggleYtBackgroundPlay();
-            }
-        });
-        bgPlayPlayerButton.setPadding(dp(12), 0, dp(12), 0);
-        bgPlayPlayerButton.setVisibility(View.GONE);
-        actionRow.addView(bgPlayPlayerButton, size(this, -2, 38, 0));
         details.addView(actionRow);
 
         sourceLabel = label(this, "", 12, DIM);
@@ -3235,6 +3179,14 @@ public class MainActivity extends Activity {
 
         content.addView(settingsSection("ỨNG DỤNG"));
         LinearLayout appCard = settingsCard();
+        setYtAccountValue = label(this, "", 15, DIM);
+        appCard.addView(settingsRow("Tài khoản YouTube", null, setYtAccountValue, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openYtLoginDialog();
+            }
+        }));
+        appCard.addView(settingsDivider());
         appCard.addView(settingsRow("Sao lưu", null, label(this, "›", 22, DIM), new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -3319,6 +3271,9 @@ public class MainActivity extends Activity {
         describeSwitchRow(setAutoNextRow, "Tự phát video tiếp theo", autoNext);
         describeSwitchRow(setBgRow, "Chạy nền YouTube", ytBgPlayEnabled);
         describeSwitchRow(setGroupRow, "Gộp các tập cùng bộ phim", libraryGroupEnabled);
+        boolean ytLoggedIn = YtExtractor.isLoggedIn();
+        setYtAccountValue.setText((ytLoggedIn ? "Đã đăng nhập" : "Chưa đăng nhập") + "   ›");
+        setYtAccountValue.setTextColor(ytLoggedIn ? 0xFF5CD68A : DIM);
         String ver = Updater.currentVersionName(this);
         String verLabel = ver.startsWith("v") || ver.startsWith("V") ? ver : "v" + ver;
         boolean hasUpdate = updateAvailableTag != null;
@@ -4020,7 +3975,7 @@ public class MainActivity extends Activity {
         ClipboardManager clip = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         ClipData data = clip.getPrimaryClip();
         if (data == null || data.getItemCount() == 0) {
-            toast("Chưa sao chép link nào");
+            toast("Ô đang trống và chưa sao chép link nào");
             return;
         }
         CharSequence text = data.getItemAt(0).coerceToText(this);
@@ -4028,8 +3983,16 @@ public class MainActivity extends Activity {
         submitInput(String.valueOf(text));
     }
 
-    private String openButtonLabel() {
-        return "yt".equals(activeTab) ? "Mở / Tìm" : "Mở";
+    /** Nút kính lúp: bình thường hiện biểu tượng; đang tải thì hiện "…" và tạm khóa. */
+    private void setOpenBusy(boolean busy) {
+        openButton.setEnabled(!busy);
+        if (busy) {
+            openButton.setCompoundDrawablesWithIntrinsicBounds(0, 0, 0, 0);
+            openButton.setText("…");
+        } else {
+            openButton.setText("");
+            openButton.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_search, 0, 0, 0);
+        }
     }
 
     /** Ô nhập: link thì mở video như trước; ở tab YouTube, chữ không phải link thì đem đi tìm kiếm. */
@@ -4333,8 +4296,7 @@ public class MainActivity extends Activity {
             openYouTubeNow(link);
             return;
         }
-        openButton.setEnabled(false);
-        openButton.setText("…");
+        setOpenBusy(true);
         if (currentId != null) toast("Đang mở video mới…");
         final int sequence = ++openSequence;
         new Thread() {
@@ -4372,8 +4334,7 @@ public class MainActivity extends Activity {
     }
 
     private void resetOpenButton() {
-        openButton.setEnabled(true);
-        openButton.setText(openButtonLabel());
+        setOpenBusy(false);
     }
 
     private void openVideo(String id) {
