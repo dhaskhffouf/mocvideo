@@ -134,7 +134,10 @@ final class WebTab extends LinearLayout {
     private ScrollView homePage;
     private LinearLayout homeTopRow, bottomBar, addressRow, tipBox;
     private EditText homeSearch;
+    /** Bầu trời sao của trang chủ: homeSky là nền cả màn hình (hàng trên, thanh dưới), bodySky là nền phần thân, mà WebView nằm dưới tô màu đặc nên nền màn hình không lộ ra ở đó. Cả hai dùng chung một khung nên khớp nhau. */
     private final StarrySky homeSky = new StarrySky();
+    private final StarrySky bodySky = new StarrySky();
+    private final SkyFrame skyFrame = new SkyFrame();
     private final Set<Integer> homeTabs = new HashSet<Integer>(); // tab đang ở trang chủ trình duyệt
     private final AtomicInteger totalBlocked = new AtomicInteger(); // số đã chặn từ lúc mở app
     private ProgressBar progress;
@@ -563,6 +566,7 @@ final class WebTab extends LinearLayout {
         homePage = new ScrollView(activity);
         homePage.setVerticalScrollBarEnabled(false);
         homePage.setFillViewport(true);
+        homePage.setBackground(bodySky);
         LinearLayout col = column(activity);
         col.setPadding(dp(activity, 16), dp(activity, 48), dp(activity, 16), dp(activity, 24));
         homePage.addView(col, new FrameLayout.LayoutParams(-1, -2));
@@ -640,6 +644,21 @@ final class WebTab extends LinearLayout {
             homeTabs.add(Integer.valueOf(tabs.activeId()));
             updateHome();
         }
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        super.onLayout(changed, l, t, r, b);
+        syncSky();
+    }
+
+    /** Cho hai nền sao dùng chung một khung cỡ cả màn hình trình duyệt, để phần thân khớp với hàng trên và thanh dưới. */
+    private void syncSky() {
+        if (body == null) return;
+        skyFrame.update(getWidth(), getHeight());
+        if (skyFrame.width() <= 0) return;
+        homeSky.setFrame(0, 0, skyFrame.width(), skyFrame.height());
+        bodySky.setFrame(-body.getLeft(), -body.getTop(), skyFrame.width(), skyFrame.height());
     }
 
     /** Tab đang hiện có đang ở trang chủ trình duyệt không (và nên hiện trang chủ phủ lên WebView). */
