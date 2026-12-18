@@ -29,6 +29,11 @@ public final class Updater {
     private static final String LATEST_RELEASE_API =
             "https://api.github.com/repos/dhaskhffouf/mocvideo/releases/latest";
 
+    /** Bản build debug (applicationId có đuôi .demo): cài song song với bản chính thức để thử. */
+    public static boolean isDemoBuild(Activity activity) {
+        return activity.getPackageName().endsWith(".demo");
+    }
+
     public static String currentVersionName(Activity activity) {
         try {
             PackageInfo info = activity.getPackageManager()
@@ -51,6 +56,10 @@ public final class Updater {
     /** showDialog = false: chỉ báo qua listener, không bật hộp thoại (dùng khi kiểm tra lại lúc quay về app). */
     public static void check(final Activity activity, final boolean manual, final boolean showDialog,
                              final Listener listener) {
+        if (isDemoBuild(activity)) { // bản thử không tự đòi tải bản chính thức về
+            if (manual) Toast.makeText(activity, "Bản DEMO không có cập nhật tự động", Toast.LENGTH_SHORT).show();
+            return;
+        }
         final Handler handler = new Handler(Looper.getMainLooper());
         if (manual) {
             Toast.makeText(activity, "Đang kiểm tra bản cập nhật…", Toast.LENGTH_SHORT).show();

@@ -78,6 +78,10 @@ def kiemTraKhoa = {
 // và chỉ khi bạn gọi phatHanh (Sync hay build thường không đụng gì).
 if (gradle.startParameter.taskNames.any { it.tokenize(':').last() == 'phatHanh' }) {
     kiemTraKhoa()
+    def nhanh = batBuoc(['git', 'rev-parse', '--abbrev-ref', 'HEAD'])
+    if (nhanh != 'main') {
+        throw new GradleException("Đang ở nhánh '${nhanh}'. Chỉ phát hành từ nhánh main, gõ: git switch main")
+    }
     if (chay([gh, 'auth', 'status']).ma != 0) {
         throw new GradleException('GitHub CLI chưa đăng nhập. Gõ ở Terminal: gh auth login')
     }

@@ -20,6 +20,7 @@ android {
         // .\gradlew phatHanh tự tăng hai số này (muốn nhảy số thì sửa tay trước khi chạy)
         versionCode 46
         versionName '5.5'
+        manifestPlaceholders = [appLabel: 'Mốc Video']
     }
 
     signingConfigs {
@@ -35,6 +36,10 @@ android {
 
     buildTypes {
         debug {
+            // Bản thử (.\gradlew assembleDebug): ứng dụng riêng, cài song song với bản chính thức, không ghi đè
+            applicationIdSuffix '.demo'
+            versionNameSuffix '-demo'
+            manifestPlaceholders = [appLabel: 'Mốc Video DEMO']
             if (keyFile.exists()) signingConfig signingConfigs.mocvideo
         }
         release {

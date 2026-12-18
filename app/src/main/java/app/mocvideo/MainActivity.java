@@ -167,8 +167,9 @@ public class MainActivity extends Activity {
         }
     };
     private TextView openButton, libraryHeader, tabFbButton, tabYtButton, tabWebButton, ytBgHomeToggle, ytLoginButton;
-    private String activeTab = "fb"; // "fb", "yt" hoặc "web"
-    private WebTab webTab; // tạo khi mở tab Web lần đầu
+    private String activeTab = "fb"; // "fb" hoặc "yt" (trình duyệt là màn hình phủ riêng, không phải một tab của trang chủ)
+    private WebTab webTab; // tạo khi mở trình duyệt lần đầu
+    private FrameLayout browserScreen; // trình duyệt toàn màn hình, phủ lên trang chủ Mốc Video
 
     // Màn xem
     private LinearLayout playerScreen, topBar, controls, marksBox, centerOverlay, relatedBox;
@@ -658,15 +659,15 @@ public class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         if (settingsOpen()) hideSettings();
-        else if (episodesOpen) closeEpisodes(true); // Back đóng bảng danh sách tập trước, bấm tiếp mới thoát toàn màn hình
+        else if (browserOpen()) {
+            if (!webTab.handleBack()) closeBrowser(); // lùi một trang/đóng tab; hết đường lùi thì về Mốc Video
+        } else if (episodesOpen) closeEpisodes(true); // Back đóng bảng danh sách tập trước, bấm tiếp mới thoát toàn màn hình
         else if (fullscreen) setFullscreen(false);
         else if (currentId != null) showHome();
-        else if ("web".equals(activeTab) && webTab != null && webTab.handleBack()) {
-            // Tab Web đã xử lý (đóng video toàn màn hình hoặc lùi một trang)
-        } else super.onBackPressed();
+        else super.onBackPressed();
     }
 
-    /** Rời app là khóa tab Web ngay (nếu đã bật khóa). Dùng onStop để hộp thoại sinh trắc không gây khóa nhầm. */
+    /** Rời app là khóa trình duyệt ngay (nếu đã bật khóa). Dùng onStop để hộp thoại sinh trắc không gây khóa nhầm. */
     @Override
     protected void onStop() {
         if (webTab != null) webTab.lockNow();
@@ -952,6 +953,11 @@ public class MainActivity extends Activity {
         playerScreen.setVisibility(View.GONE);
         root.addView(homeScreen, new FrameLayout.LayoutParams(-1, -1));
         root.addView(playerScreen, new FrameLayout.LayoutParams(-1, -1));
+        browserScreen = new FrameLayout(this);
+        browserScreen.setBackground(new GlassBackground());
+        browserScreen.setClickable(true); // nuốt chạm, không cho lọt xuống trang chủ phía sau
+        browserScreen.setVisibility(View.GONE);
+        root.addView(browserScreen, new FrameLayout.LayoutParams(-1, -1));
         settingsScreen = buildSettings();
         settingsScreen.setVisibility(View.GONE);
         root.addView(settingsScreen, new FrameLayout.LayoutParams(-1, -1));
@@ -1028,13 +1034,14 @@ public class MainActivity extends Activity {
         ytParams.leftMargin = dp(8);
         tabRow.addView(tabYtButton, ytParams);
 
-        tabWebButton = pill(this, "Web", PANEL, new View.OnClickListener() {
+        tabWebButton = pill(this, "Trình duyệt", PANEL, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                switchTab("web");
+                openBrowser();
             }
         });
-        tabWebButton.setPadding(dp(16), 0, dp(16), 0);
+        tabWebButton.setTextColor(DIM);
+        tabWebButton.setPadding(dp(6), 0, dp(6), 0);
         LinearLayout.LayoutParams webParams = new LinearLayout.LayoutParams(0, dp(36), 1);
         webParams.leftMargin = dp(8);
         tabRow.addView(tabWebButton, webParams);
@@ -1158,47 +1165,66 @@ public class MainActivity extends Activity {
     private void switchTab(String platform) {
         if (activeTab.equals(platform)) return;
         activeTab = platform;
-        if ("web".equals(platform)) {
-            hideKeyboard();
-            if (webTab == null) {
-                webTab = new WebTab(this);
-                homeScreen.addView(webTab, new LinearLayout.LayoutParams(-1, 0, 1));
-            }
-        }
         updateTabVisuals();
-        if (!"web".equals(platform)) refreshLibrary();
+        refreshLibrary();
+    }
+
+    // ---------------------------------------------------------------- trình duyệt (toàn màn hình, phủ lên trang chủ)
+
+    private boolean browserOpen() {
+        return browserScreen != null && browserScreen.getVisibility() == View.VISIBLE;
+    }
+
+    /** Mở trình duyệt toàn màn hình. Trang chủ Mốc Video (Facebook, YouTube, thư viện) vẫn nguyên phía dưới. */
+    private void openBrowser() {
+        if (browserOpen()) return;
+        hideKeyboard();
+        hideSuggestions();
+        if (webTab == null) {
+            webTab = new WebTab(this, new WebTab.Host() {
+                @Override
+                public void exitBrowser() {
+                    closeBrowser();
+                }
+
+                @Override
+                public void openSettings() {
+                    showSettings();
+                }
+            });
+            browserScreen.addView(webTab, new FrameLayout.LayoutParams(-1, -1));
+        }
+        browserScreen.setVisibility(View.VISIBLE);
+        webTab.onTabVisible(true);
+    }
+
+    /** Về trang chủ Mốc Video như cũ. Tab trình duyệt vẫn giữ trong bộ nhớ; video đang phát được dừng, tab có khóa thì khóa lại. */
+    private void closeBrowser() {
+        if (!browserOpen()) return;
+        if (webTab != null) webTab.onTabVisible(false);
+        browserScreen.setVisibility(View.GONE);
+        hideSettings();
+        hideKeyboard();
     }
 
     private void updateTabVisuals() {
         boolean isYt = "yt".equals(activeTab);
-        boolean isWeb = "web".equals(activeTab);
-        boolean isFb = !isYt && !isWeb;
+        boolean isFb = !isYt;
         if (tabFbButton != null && tabYtButton != null) {
             tabFbButton.setBackground(pressable(this, isFb ? ACCENT : PANEL, 18));
             tabFbButton.setTextColor(isFb ? Color.WHITE : DIM);
             tabYtButton.setBackground(pressable(this, isYt ? 0xFFD93025 : PANEL, 18));
             tabYtButton.setTextColor(isYt ? Color.WHITE : DIM);
         }
-        if (tabWebButton != null) {
-            tabWebButton.setBackground(pressable(this, isWeb ? 0xFF2E9E5B : PANEL, 18));
-            tabWebButton.setTextColor(isWeb ? Color.WHITE : DIM);
-        }
         if (ytBgRow != null) {
             ytBgRow.setVisibility(isYt ? View.VISIBLE : View.GONE);
         }
-        // Tab Web chiếm cả màn hình bên dưới hàng tab, nên ẩn tiêu đề, ô dán link và thư viện
-        int libraryVisibility = isWeb ? View.GONE : View.VISIBLE;
-        if (homeTitleRow != null) homeTitleRow.setVisibility(libraryVisibility);
-        updateUpdateUi(libraryVisibility == View.VISIBLE);
-        if (homeInputRow != null) homeInputRow.setVisibility(libraryVisibility);
-        if (libraryHeader != null) libraryHeader.setVisibility(libraryVisibility);
-        if (libraryScroll != null) libraryScroll.setVisibility(libraryVisibility);
+        updateUpdateUi(true);
         if (linkInput != null) {
             linkInput.setHint(isYt ? "Dán link YouTube hoặc gõ từ khóa để tìm" : "Dán link Facebook (watch, reel, video)");
         }
         if (openButton != null && openButton.isEnabled()) openButton.setText(openButtonLabel());
         if (!isYt) hideSuggestions();
-        if (webTab != null) webTab.onTabVisible(isWeb);
     }
 
     private LinearLayout buildPlayer() {
@@ -2535,7 +2561,7 @@ public class MainActivity extends Activity {
         updateAvailableTag = newerTag;
         if (newerTag == null) prefs.edit().remove(KEY_UPDATE_TAG).apply();
         else prefs.edit().putString(KEY_UPDATE_TAG, newerTag).apply();
-        updateUpdateUi(!"web".equals(activeTab));
+        updateUpdateUi(true);
         if (newerTag == null) {
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
             if (nm != null) nm.cancel(UPDATE_NOTIFICATION_ID);
@@ -2623,6 +2649,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == WebTab.REQ_VOICE) {
+            if (resultCode == RESULT_OK && webTab != null) webTab.onVoiceResult(data);
+            return;
+        }
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
         if (requestCode == REQ_BACKUP_EXPORT) exportBackup(data.getData());
         else if (requestCode == REQ_BACKUP_IMPORT) importBackup(data.getData());
@@ -4394,6 +4424,7 @@ public class MainActivity extends Activity {
         titleLabel.setText(FbExtractor.cleanTitle(item.title));
         updateIntroButton();
         hideSettings();
+        closeBrowser();
         homeScreen.setVisibility(View.GONE);
         playerScreen.setVisibility(View.VISIBLE);
         setControlsVisible(true);
