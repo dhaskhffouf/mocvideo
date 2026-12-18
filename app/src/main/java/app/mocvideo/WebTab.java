@@ -91,7 +91,7 @@ final class WebTab extends LinearLayout {
     private static final String PREF_FILE = "mocvideo_web";
     private static final String K_DESKTOP = "desktop", K_ENGINE = "engine", K_ALLOW = "ad_allow", K_ASKED = "lock_asked",
             K_GUARD = "nav_guard", K_HISTORY = "history", K_HISTORY_ON = "history_on", K_PLAYER_TOUCH = "player_touch",
-            HIDE_PREFIX = "hide:", K_SHORTCUTS = "shortcuts", K_BOOKMARKS = "bookmarks",
+            HIDE_PREFIX = "hide:", K_BOOKMARKS = "bookmarks",
             K_DOH_ON = "doh_on", K_DOH_PROVIDER = "doh_provider", K_DOH_CUSTOM = "doh_custom",
             K_BANNER_ON = "banner_on", K_BANNER_CHECK = "banner_check", K_BANNER_CACHE = "banner_cache",
             K_ENGINE_CUSTOM = "engine_custom", K_TIP_HOME = "tip_home",
@@ -116,7 +116,6 @@ final class WebTab extends LinearLayout {
     private final Host host;
     private final SharedPreferences prefs;
     private final Bookmarks bookmarks;
-    private final Shortcuts shortcuts;
     private final TabLock lock;
     private final WebHistory history;
     private final AdBlocker adBlocker = new AdBlocker();
@@ -129,12 +128,13 @@ final class WebTab extends LinearLayout {
     private final Map<WebView, ScriptHandler> playerHandlers = new HashMap<WebView, ScriptHandler>();
     private String defaultUa;
     private EditText address;
-    private TextView statusLine, homeShield, shieldCount, tabCountText, shortcutsEditToggle, shortcutsReset;
+    private TextView statusLine, homeShield, shieldCount, tabCountText, homeTabCount;
     private ImageView shieldIcon, navStar;
     private View navBack, navForward;
     private ScrollView homePage;
-    private LinearLayout homeTopRow, bottomBar, shortcutsGrid, tipBox;
-    private boolean shortcutsEditing;
+    private LinearLayout homeTopRow, bottomBar, addressRow, tipBox;
+    private EditText homeSearch;
+    private final StarrySky homeSky = new StarrySky();
     private final Set<Integer> homeTabs = new HashSet<Integer>(); // tab đang ở trang chủ trình duyệt
     private final AtomicInteger totalBlocked = new AtomicInteger(); // số đã chặn từ lúc mở app
     private ProgressBar progress;
@@ -216,7 +216,6 @@ final class WebTab extends LinearLayout {
             }
         });
         this.bookmarks = new Bookmarks(storageFor(K_BOOKMARKS));
-        this.shortcuts = new Shortcuts(storageFor(K_SHORTCUTS));
         adAllow = new HashSet<String>(prefs.getStringSet(K_ALLOW, new HashSet<String>()));
         setOrientation(VERTICAL);
         setVisibility(View.GONE);
@@ -316,14 +315,14 @@ final class WebTab extends LinearLayout {
         updateNav();
     }
 
-    /** Hàng trên của trang chủ trình duyệt: số đã chặn và Thư viện. Chỉ hiện khi đang ở trang chủ. Về Mốc Video dùng nút ở thanh dưới. */
+    /** Hàng trên của trang chủ trình duyệt: khiên (mở bảng Khiên), Thư viện và số tab. Chỉ hiện khi đang ở trang chủ. Về Mốc Video dùng nút ở thanh dưới. */
     private void buildHomeTopRow() {
         homeTopRow = row(activity);
         homeTopRow.setPadding(dp(activity, 12), dp(activity, 8), dp(activity, 12), dp(activity, 4));
         homeShield = pill(activity, "0 chặn", PANEL, new OnClickListener() {
             @Override
             public void onClick(View v) {
-                toast("Từ lúc mở app đã chặn " + totalBlocked.get() + " yêu cầu quảng cáo/theo dõi");
+                showShieldPanel();
             }
         });
         homeShield.setTextSize(13);
@@ -338,6 +337,9 @@ final class WebTab extends LinearLayout {
         });
         library.setTextSize(13);
         homeTopRow.addView(library, size(activity, -2, 36, 8));
+        homeTopRow.addView(new View(activity), new LinearLayout.LayoutParams(0, 1, 1));
+        homeTabCount = label(activity, "1", 13, TEXT);
+        homeTopRow.addView(tabButtonFor(homeTabCount), size(activity, 38, 40, 0));
         addView(homeTopRow);
     }
 
@@ -347,6 +349,7 @@ final class WebTab extends LinearLayout {
         bottomBar.setPadding(0, 0, 0, dp(activity, 4));
 
         LinearLayout bar = row(activity);
+        addressRow = bar; // ở trang chủ cả hàng này ẩn đi: chỉ còn hàng điều hướng
         bar.setPadding(dp(activity, 8), dp(activity, 6), dp(activity, 8), dp(activity, 4));
 
         LinearLayout shield = row(activity);
@@ -392,15 +395,12 @@ final class WebTab extends LinearLayout {
         });
         LinearLayout.LayoutParams addressParams = new LinearLayout.LayoutParams(0, dp(activity, 40), 1);
         addressParams.leftMargin = dp(activity, 6);
-        bar.addView(withClearButton(activity, address, true), addressParams);
-
-        ImageView mic = icon(activity, R.drawable.ic_mic, 0, "Tìm bằng giọng nói", new OnClickListener() {
+        bar.addView(withClearAndMic(activity, address, true, new OnClickListener() {
             @Override
             public void onClick(View v) {
                 startVoice();
             }
-        });
-        bar.addView(mic, size(activity, 36, 40, 2));
+        }), addressParams);
 
         TextView reload = iconButton("↻", new OnClickListener() {
             @Override
@@ -413,23 +413,8 @@ final class WebTab extends LinearLayout {
         reload.setContentDescription("Tải lại");
         bar.addView(reload, size(activity, 30, 40, 4));
 
-        FrameLayout tabButton = new FrameLayout(activity);
-        tabButton.setContentDescription("Danh sách tab");
-        tabButton.setOnClickListener(new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showTabs();
-            }
-        });
         tabCountText = label(activity, "1", 13, TEXT);
-        tabCountText.setTypeface(Typeface.DEFAULT_BOLD);
-        tabCountText.setGravity(Gravity.CENTER);
-        GradientDrawable border = new GradientDrawable();
-        border.setCornerRadius(dp(activity, 8));
-        border.setStroke(dp(activity, 2), 0xAAFFFFFF);
-        tabCountText.setBackground(border);
-        tabButton.addView(tabCountText, new FrameLayout.LayoutParams(dp(activity, 28), dp(activity, 28), Gravity.CENTER));
-        bar.addView(tabButton, size(activity, 38, 40, 2));
+        bar.addView(tabButtonFor(tabCountText), size(activity, 38, 40, 2));
 
         // (đã bỏ nút ⋮: mọi mục của menu cũ nằm trong Cài đặt trình duyệt)
         bottomBar.addView(bar);
@@ -520,6 +505,26 @@ final class WebTab extends LinearLayout {
         addView(bottomBar);
     }
 
+    /** Nút số tab (ô vuông bo góc có số): chạm mở danh sách tab. counter là TextView giữ số, sau này cập nhật chữ ở refreshTabUi. */
+    private FrameLayout tabButtonFor(TextView counter) {
+        FrameLayout button = new FrameLayout(activity);
+        button.setContentDescription("Danh sách tab");
+        button.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showTabs();
+            }
+        });
+        counter.setTypeface(Typeface.DEFAULT_BOLD);
+        counter.setGravity(Gravity.CENTER);
+        GradientDrawable border = new GradientDrawable();
+        border.setCornerRadius(dp(activity, 8));
+        border.setStroke(dp(activity, 2), 0xAAFFFFFF);
+        counter.setBackground(border);
+        button.addView(counter, new FrameLayout.LayoutParams(dp(activity, 28), dp(activity, 28), Gravity.CENTER));
+        return button;
+    }
+
     /** Hiện hướng dẫn nếu chưa xem lần nào (và không đang khóa). */
     private void maybeShowTip() {
         if (!locked && !prefs.getBoolean(K_TIP_HOME, false)) tipBox.setVisibility(View.VISIBLE);
@@ -553,213 +558,54 @@ final class WebTab extends LinearLayout {
 
     // ---------------------------------------------------------------- trang chủ trình duyệt
 
-    /** Trang chủ trình duyệt: ô tìm lớn (giọng nói, Dán) và lưới Lối tắt. Phủ lên WebView khi tab đang ở trang chủ. */
+    /** Trang chủ trình duyệt: tên "Mốc Browser" và ô tìm (có micro nằm trong). Phủ lên WebView khi tab đang ở trang chủ; nền bầu trời sao do updateHome gắn vào cả màn hình. */
     private void buildHomePage() {
         homePage = new ScrollView(activity);
         homePage.setVerticalScrollBarEnabled(false);
         homePage.setFillViewport(true);
         LinearLayout col = column(activity);
-        col.setPadding(dp(activity, 16), dp(activity, 32), dp(activity, 16), dp(activity, 24));
+        col.setPadding(dp(activity, 16), dp(activity, 48), dp(activity, 16), dp(activity, 24));
         homePage.addView(col, new FrameLayout.LayoutParams(-1, -2));
 
-        TextView title = label(activity, "Trình duyệt", 34, TEXT);
+        TextView title = label(activity, "Mốc Browser", 34, TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
         col.addView(title, new LinearLayout.LayoutParams(-1, -2));
         TextView sub = label(activity, "Duyệt web nhanh, có chặn quảng cáo", 14, DIM);
         sub.setGravity(Gravity.CENTER);
-        sub.setPadding(0, dp(activity, 6), 0, dp(activity, 26));
+        sub.setPadding(0, dp(activity, 6), 0, dp(activity, 22));
         col.addView(sub, new LinearLayout.LayoutParams(-1, -2));
 
-
-        // Lối tắt
-        LinearLayout head = row(activity);
-        head.setPadding(dp(activity, 4), dp(activity, 6), dp(activity, 4), dp(activity, 10));
-        TextView headTitle = label(activity, "LỐI TẮT", 12, DIM);
-        headTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        head.addView(headTitle, new LinearLayout.LayoutParams(0, -2, 1));
-        shortcutsEditToggle = label(activity, "Sửa", 13, DIM);
-        shortcutsEditToggle.setPadding(dp(activity, 10), dp(activity, 6), dp(activity, 10), dp(activity, 6));
-        shortcutsEditToggle.setOnClickListener(new OnClickListener() {
+        homeSearch = new EditText(activity);
+        homeSearch.setHint("Địa chỉ hoặc từ khóa");
+        homeSearch.setSingleLine(true);
+        homeSearch.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        homeSearch.setTextSize(16);
+        homeSearch.setTextColor(TEXT);
+        homeSearch.setHintTextColor(DIM);
+        homeSearch.setBackground(round(activity, PANEL, 26));
+        homeSearch.setPadding(dp(activity, 18), 0, dp(activity, 6), 0);
+        homeSearch.setImeOptions(EditorInfo.IME_ACTION_GO);
+        homeSearch.setOnEditorActionListener(new TextView.OnEditorActionListener() {
             @Override
-            public void onClick(View v) {
-                shortcutsEditing = !shortcutsEditing;
-                renderShortcuts();
-            }
-        });
-        head.addView(shortcutsEditToggle);
-        TextView add = label(activity, "+ Thêm", 13, ACCENT);
-        add.setTypeface(Typeface.DEFAULT_BOLD);
-        add.setPadding(dp(activity, 10), dp(activity, 6), dp(activity, 4), dp(activity, 6));
-        add.setOnClickListener(new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showShortcutDialog(-1);
-            }
-        });
-        head.addView(add);
-        col.addView(head, new LinearLayout.LayoutParams(-1, -2));
-
-        shortcutsGrid = column(activity);
-        col.addView(shortcutsGrid, new LinearLayout.LayoutParams(-1, -2));
-        shortcutsReset = label(activity, "Đặt lại lối tắt mặc định", 13, ACCENT);
-        shortcutsReset.setGravity(Gravity.CENTER);
-        shortcutsReset.setPadding(0, dp(activity, 18), 0, dp(activity, 6));
-        shortcutsReset.setOnClickListener(new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                shortcuts.reset();
-                renderShortcuts();
-                toast("Đã đặt lại lối tắt mặc định");
-            }
-        });
-        col.addView(shortcutsReset, new LinearLayout.LayoutParams(-1, -2));
-        renderShortcuts();
-    }
-
-    private void renderShortcuts() {
-        shortcutsGrid.removeAllViews();
-        shortcutsEditToggle.setText(shortcutsEditing ? "Xong" : "Sửa");
-        shortcutsEditToggle.setTextColor(shortcutsEditing ? ACCENT : DIM);
-        shortcutsReset.setVisibility(shortcutsEditing ? View.VISIBLE : View.GONE);
-        final List<Shortcuts.Item> list = shortcuts.list();
-        if (list.isEmpty()) {
-            TextView none = label(activity, "Chưa có lối tắt. Bấm + Thêm để thêm trang bạn hay vào.", 14, DIM);
-            none.setGravity(Gravity.CENTER);
-            none.setPadding(0, dp(activity, 12), 0, 0);
-            shortcutsGrid.addView(none, new LinearLayout.LayoutParams(-1, -2));
-            TextView restore = label(activity, "Khôi phục lối tắt mặc định", 14, ACCENT);
-            restore.setGravity(Gravity.CENTER);
-            restore.setTypeface(Typeface.DEFAULT_BOLD);
-            restore.setPadding(0, dp(activity, 18), 0, dp(activity, 6));
-            restore.setOnClickListener(new OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    shortcuts.reset();
-                    renderShortcuts();
-                }
-            });
-            shortcutsGrid.addView(restore, new LinearLayout.LayoutParams(-1, -2));
-            return;
-        }
-        final int columns = 4;
-        for (int start = 0; start < list.size(); start += columns) {
-            LinearLayout line = row(activity);
-            line.setPadding(0, 0, 0, dp(activity, 14));
-            for (int c = 0; c < columns; c++) {
-                final int index = start + c;
-                if (index >= list.size()) {
-                    line.addView(new View(activity), new LinearLayout.LayoutParams(0, 1, 1));
-                    continue;
-                }
-                line.addView(shortcutCell(list.get(index), index), new LinearLayout.LayoutParams(0, -2, 1));
-            }
-            shortcutsGrid.addView(line, new LinearLayout.LayoutParams(-1, -2));
-        }
-    }
-
-    private View shortcutCell(final Shortcuts.Item item, final int index) {
-        LinearLayout cell = column(activity);
-        cell.setGravity(Gravity.CENTER_HORIZONTAL);
-        cell.setPadding(dp(activity, 2), dp(activity, 2), dp(activity, 2), dp(activity, 2));
-        cell.setContentDescription(item.title);
-        FrameLayout ring = new FrameLayout(activity);
-        GradientDrawable circle = new GradientDrawable();
-        circle.setShape(GradientDrawable.OVAL);
-        circle.setColor(0x22ffffff);
-        circle.setStroke(dp(activity, 1), 0x45ffffff);
-        TextView letter = label(activity, Shortcuts.letterOf(item), 24, ACCENT);
-        letter.setTypeface(Typeface.DEFAULT_BOLD);
-        letter.setGravity(Gravity.CENTER);
-        letter.setBackground(circle);
-        ring.addView(letter, new FrameLayout.LayoutParams(dp(activity, 62), dp(activity, 62), Gravity.CENTER));
-        if (shortcutsEditing) {
-            TextView badge = label(activity, "✕", 11, TEXT);
-            badge.setGravity(Gravity.CENTER);
-            GradientDrawable red = new GradientDrawable();
-            red.setShape(GradientDrawable.OVAL);
-            red.setColor(0xFFE5454F);
-            badge.setBackground(red);
-            badge.setContentDescription("Xóa lối tắt " + item.title);
-            badge.setOnClickListener(new OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    shortcuts.remove(index);
-                    renderShortcuts();
-                }
-            });
-            ring.addView(badge, new FrameLayout.LayoutParams(dp(activity, 22), dp(activity, 22), Gravity.TOP | Gravity.END));
-        }
-        cell.addView(ring, new LinearLayout.LayoutParams(dp(activity, 70), dp(activity, 66)));
-        TextView name = label(activity, item.title, 12, TEXT);
-        name.setSingleLine(true);
-        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        name.setGravity(Gravity.CENTER);
-        name.setPadding(0, dp(activity, 6), 0, 0);
-        cell.addView(name, new LinearLayout.LayoutParams(-1, -2));
-        cell.setOnClickListener(new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (shortcutsEditing) showShortcutDialog(index);
-                else openFromUser(item.url);
-            }
-        });
-        cell.setOnLongClickListener(new View.OnLongClickListener() {
-            @Override
-            public boolean onLongClick(View v) {
-                showShortcutDialog(index);
+            public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+                String text = homeSearch.getText().toString();
+                homeSearch.setText("");
+                homeSearch.clearFocus();
+                hideKeyboard();
+                go(text);
                 return true;
             }
         });
-        return cell;
-    }
-
-    /** Thêm (index = -1) hoặc sửa một lối tắt. Khi sửa có nút Xóa. */
-    private void showShortcutDialog(final int index) {
-        if (locked) return;
-        final List<Shortcuts.Item> list = shortcuts.list();
-        final Shortcuts.Item old = index >= 0 && index < list.size() ? list.get(index) : null;
-        if (old == null && shortcuts.isFull()) {
-            toast("Đã đủ " + Shortcuts.MAX + " lối tắt, hãy xóa bớt một ô");
-            return;
-        }
-        LinearLayout box = column(activity);
-        box.setPadding(dp(activity, 20), dp(activity, 8), dp(activity, 20), 0);
-        final EditText nameField = new EditText(activity);
-        nameField.setHint("Tên hiện dưới ô");
-        nameField.setSingleLine(true);
-        nameField.setText(old == null ? "" : old.title);
-        final EditText urlField = new EditText(activity);
-        urlField.setHint("Địa chỉ, ví dụ vnexpress.net");
-        urlField.setSingleLine(true);
-        urlField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        urlField.setText(old == null ? "" : old.url);
-        box.addView(nameField);
-        box.addView(urlField);
-        AlertDialog.Builder builder = new AlertDialog.Builder(activity)
-                .setTitle(old == null ? "Thêm lối tắt" : "Sửa lối tắt")
-                .setView(box)
-                .setNegativeButton("Hủy", null)
-                .setPositiveButton(old == null ? "Thêm" : "Lưu", new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        String title = nameField.getText().toString();
-                        String url = urlField.getText().toString();
-                        boolean ok = old == null ? shortcuts.add(title, url) : shortcuts.update(index, title, url);
-                        if (!ok) toast("Địa chỉ không dùng được hoặc đã có trong lối tắt");
-                        renderShortcuts();
-                    }
-                });
-        if (old != null) {
-            builder.setNeutralButton("Xóa", new DialogInterface.OnClickListener() {
-                @Override
-                public void onClick(DialogInterface dialog, int which) {
-                    shortcuts.remove(index);
-                    renderShortcuts();
-                }
-            });
-        }
-        showDialog(builder.create());
+        LinearLayout.LayoutParams searchParams = new LinearLayout.LayoutParams(-1, dp(activity, 52));
+        searchParams.leftMargin = dp(activity, 8);
+        searchParams.rightMargin = dp(activity, 8);
+        col.addView(withClearAndMic(activity, homeSearch, false, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startVoice();
+            }
+        }), searchParams);
     }
 
     private void startVoice() {
@@ -802,10 +648,12 @@ final class WebTab extends LinearLayout {
     }
 
     private void updateHome() {
-        if (homePage == null) return;
+        if (homePage == null || addressRow == null) return;
         boolean show = atHome();
         homePage.setVisibility(show ? View.VISIBLE : View.GONE);
         homeTopRow.setVisibility(show && !settingsShown ? View.VISIBLE : View.GONE);
+        addressRow.setVisibility(show ? View.GONE : View.VISIBLE); // ô địa chỉ, khiên, tải lại chỉ hiện khi đang xem web
+        setBackground(show && !settingsShown ? homeSky : null); // bầu trời sao phủ cả hàng trên, thân và thanh dưới
         if (show) homeShield.setText(totalBlocked.get() + " chặn");
     }
 
@@ -2078,6 +1926,7 @@ final class WebTab extends LinearLayout {
     /** Cập nhật nút số tab và hiện/ẩn trang chủ theo tab đang xem. */
     private void refreshTabUi() {
         tabCountText.setText(String.valueOf(tabs.size()));
+        homeTabCount.setText(String.valueOf(tabs.size()));
         updateHome();
     }
 
@@ -2236,6 +2085,8 @@ final class WebTab extends LinearLayout {
         bottomBar.setVisibility(View.GONE); // địa chỉ, số tab, tiêu đề tab đều không được lộ ra khi khóa
         homeTopRow.setVisibility(View.GONE);
         homePage.setVisibility(View.GONE);
+        homeSearch.setText("");
+        setBackground(null);
         statusLine.setVisibility(View.GONE);
         progress.setVisibility(View.GONE);
         lockPassword.setText("");

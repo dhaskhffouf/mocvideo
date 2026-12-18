@@ -104,6 +104,27 @@ final class Ui {
      * chừa chỗ cho nút nên không bị che. Trả về khung chứa: thêm khung này vào bố cục thay cho ô nhập.
      */
     static FrameLayout withClearButton(final Context context, final EditText field, final boolean onlyWhenFocused) {
+        return clearBox(context, field, onlyWhenFocused, 0);
+    }
+
+    /**
+     * Như withClearButton nhưng có thêm nút micro cố định ở mép phải, nằm trong ô; nút ✕ nằm ngay bên trái micro.
+     * Chữ trong ô luôn chừa chỗ cho micro (và cho ✕ khi nó hiện). Chạm micro gọi onMic.
+     */
+    static FrameLayout withClearAndMic(final Context context, final EditText field, final boolean onlyWhenFocused,
+                                       View.OnClickListener onMic) {
+        int micWidth = dp(context, 36);
+        field.setPadding(field.getPaddingLeft(), field.getPaddingTop(),
+                field.getPaddingRight() + micWidth, field.getPaddingBottom());
+        FrameLayout box = clearBox(context, field, onlyWhenFocused, micWidth);
+        ImageView mic = icon(context, R.drawable.ic_mic, 0, "Tìm bằng giọng nói", onMic);
+        box.addView(mic, new FrameLayout.LayoutParams(micWidth, -1, Gravity.END | Gravity.CENTER_VERTICAL));
+        return box;
+    }
+
+    /** Phần chung: trailingReserve là bề rộng chừa ở mép phải cho nút khác (micro), nút ✕ nằm sát bên trái phần chừa đó. */
+    private static FrameLayout clearBox(final Context context, final EditText field, final boolean onlyWhenFocused,
+                                        int trailingReserve) {
         final int basePaddingRight = field.getPaddingRight();
         final int buttonWidth = dp(context, 36);
         FrameLayout box = new FrameLayout(context);
@@ -119,7 +140,9 @@ final class Ui {
             }
         });
         clear.setVisibility(View.GONE);
-        box.addView(clear, new FrameLayout.LayoutParams(buttonWidth, -1, Gravity.END | Gravity.CENTER_VERTICAL));
+        FrameLayout.LayoutParams clearParams = new FrameLayout.LayoutParams(buttonWidth, -1, Gravity.END | Gravity.CENTER_VERTICAL);
+        clearParams.rightMargin = trailingReserve;
+        box.addView(clear, clearParams);
 
         final Runnable update = new Runnable() {
             @Override
