@@ -30,6 +30,13 @@ final class AdBlocker {
             "https://raw.githubusercontent.com/badmojr/1Hosts/master/Lite/hosts.txt",
             "https://raw.githubusercontent.com/anudeepND/blacklist/master/adservers.txt"};
     private static final String FILE = "adhosts.txt";
+
+    /** Danh sách ABPVN (quảng cáo web Việt, giấy phép GPLv3): tải khi chạy app, không đóng gói vào app. */
+    static final String ABP_URL = "https://raw.githubusercontent.com/abpvn/abpvn/master/filter/abpvn.txt";
+    private static final String ABP_FILE = "abpvn.txt";
+    private static final long ABP_MAX_BYTES = 2L * 1024 * 1024;
+    /** Tự tải lại danh sách ABPVN khi bản đang có cũ hơn mức này (danh sách tự đặt hạn dùng 1 ngày). */
+    static final long ABP_REFRESH_MS = 24L * 60 * 60 * 1000;
     /** Danh sách tải về ít hơn mức này thì coi là hỏng (ví dụ trang báo lỗi) và bỏ qua. */
     static final int MIN_ENTRIES = 10000;
     private static final long MAX_DOWNLOAD_BYTES = 32L * 1024 * 1024;
@@ -51,6 +58,8 @@ final class AdBlocker {
                     + "(document.head||document.documentElement).appendChild(s);})();";
 
     private volatile long[] hashes = new long[0];
+    private volatile AbpFilter abp = AbpFilter.parse(null);
+    private volatile long abpTime;
 
     int size() {
         return hashes.length;
@@ -120,6 +129,88 @@ final class AdBlocker {
             return list.length;
         } finally {
             if (tmp.exists()) tmp.delete();
+        }
+    }
+
+    // ---------------------------------------------------------------- ABPVN
+
+    /** Bộ lọc ABPVN đang dùng (rỗng nếu chưa tải được lần nào). */
+    AbpFilter abp() {
+        return abp;
+    }
+
+    /** Lần cuối tải ABPVN thành công, tính bằng mili giây (0 nếu chưa có). */
+    long abpTime() {
+        return abpTime;
+    }
+
+    /** Có nên tải lại ABPVN: chưa có bản nào, bản đã cũ từ 1 ngày, hoặc đồng hồ máy bị lùi quá xa so với lần tải. */
+    static boolean abpRefreshDue(long lastTimeMs, long nowMs) {
+        if (lastTimeMs <= 0) return true;
+        long age = nowMs - lastTimeMs;
+        return age >= ABP_REFRESH_MS || age < -ABP_REFRESH_MS;
+    }
+
+    /** Nạp bản ABPVN đã tải từ lần trước (nếu có và hợp lệ). Gọi ở luồng nền. */
+    void loadAbp(Context context) {
+        File f = new File(context.getFilesDir(), ABP_FILE);
+        if (!f.isFile()) return;
+        try {
+            AbpFilter parsed = AbpFilter.parseChecked(readText(new FileInputStream(f), ABP_MAX_BYTES));
+            abp = parsed;
+            abpTime = f.lastModified();
+        } catch (Exception ignored) {
+            // bản lưu hỏng thì thôi, dùng bộ lọc rỗng cho đến lần tải sau
+        }
+    }
+
+    /** Tải bản ABPVN mới từ GitHub, kiểm tra rồi mới thay. Trả về số quy tắc. Gọi ở luồng nền. */
+    int updateAbp(Context context) throws IOException {
+        File tmp = new File(context.getFilesDir(), ABP_FILE + ".tmp");
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(ABP_URL).openConnection();
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(30000);
+            String text;
+            try {
+                int code = c.getResponseCode();
+                if (code != 200) throw new IOException("GitHub trả về mã " + code);
+                text = readText(c.getInputStream(), ABP_MAX_BYTES);
+            } finally {
+                c.disconnect();
+            }
+            AbpFilter parsed = AbpFilter.parseChecked(text);
+            OutputStream out = new FileOutputStream(tmp);
+            try {
+                out.write(text.getBytes("UTF-8"));
+            } finally {
+                out.close();
+            }
+            File dest = new File(context.getFilesDir(), ABP_FILE);
+            if (!tmp.renameTo(dest)) throw new IOException("Không lưu được danh sách mới");
+            abp = parsed;
+            abpTime = dest.lastModified();
+            return parsed.totalRuleCount();
+        } finally {
+            if (tmp.exists()) tmp.delete();
+        }
+    }
+
+    /** Đọc hết luồng thành chuỗi UTF-8, quá giới hạn byte thì báo lỗi. */
+    static String readText(InputStream in, long maxBytes) throws IOException {
+        try {
+            java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream(1 << 16);
+            byte[] chunk = new byte[16384];
+            long total = 0;
+            int n;
+            while ((n = in.read(chunk)) > 0) {
+                total += n;
+                if (total > maxBytes) throw new IOException("File tải về quá lớn");
+                buf.write(chunk, 0, n);
+            }
+            return new String(buf.toByteArray(), "UTF-8");
+        } finally {
+            in.close();
         }
     }
 

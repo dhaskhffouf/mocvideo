@@ -254,7 +254,7 @@ public class MainActivity extends Activity {
     private static final long NOISY_GRACE_MS = 4000;
     /** Chỉ dùng cho bản thử (DEMO): giúp tìm lý do video tự dừng. */
     private long lastDiagAt, lastAppPauseAt;
-    private int ytPauseSeen;
+    private int ytPauseSeen, ytBlockSeen, ytConfirmSeen;
     private MediaSession mediaSession;
     private float touchStartX, touchStartY, startBrightness;
     private float touchStartBrightnessRaw = -1f; // giá trị screenBrightness gốc (âm = theo hệ thống)
@@ -380,9 +380,13 @@ public class MainActivity extends Activity {
         }
     };
 
-    /** Chỉ bản thử: báo lý do video tự dừng, tối đa một lần mỗi 3 giây. Bản chính thức không hiện gì. */
+    /** Nhật ký chẩn đoán của bản thử (xem ở Cài đặt, mục Nhật ký chẩn đoán). */
+    private static final DiagLog DIAG_LOG = new DiagLog(60);
+
+    /** Chỉ bản thử: báo lý do video tự dừng, tối đa một lần mỗi 3 giây (nhật ký thì ghi đủ). Bản chính thức không hiện gì. */
     private void diag(String reason) {
         if (!Updater.isDemoBuild(this)) return;
+        DIAG_LOG.add(System.currentTimeMillis(), reason); // nhật ký ghi hết, thông báo nổi thì giãn cách
         long now = SystemClock.elapsedRealtime();
         if (now - lastDiagAt < 3000) return;
         lastDiagAt = now;
@@ -569,6 +573,9 @@ public class MainActivity extends Activity {
             String js = "(function(){"
                     + "var v=document.querySelector('video');"
                     + "if(!v)return '';"
+                    + JS_PAUSE_HOOK
+                    + "window.__mocBlock=" + (ytWebUserPaused ? 0 : 1) + ";"
+                    + JS_CONFIRM_CONTINUE
                     + endGuardJs()
                     + "if(v.loop!==" + loopEnabled + ")v.loop=" + loopEnabled + ";"
                     + (justLeft ? "if(v.muted)v.muted=false;if(v.paused&&!v.ended){try{v.play();}catch(e){}}" : "")
@@ -1599,7 +1606,10 @@ public class MainActivity extends Activity {
     }
 
     private void evalYtJs(String js) {
-        if (js.contains("pause()")) lastAppPauseAt = SystemClock.elapsedRealtime(); // để bản thử biết lệnh dừng này do app gửi
+        if (js.contains("pause()")) {
+            lastAppPauseAt = SystemClock.elapsedRealtime(); // để bản thử biết lệnh dừng này do app gửi
+            js = "window.__mocAP=Date.now()+2500;" + js; // cho phép lệnh dừng này đi qua móc chặn pause của trang
+        }
         if (ytWebPlayer != null) {
             ytWebPlayer.evaluateJavascript(js, null);
         }
@@ -1661,16 +1671,49 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Gài một lần trong trang YouTube: đếm số lần video bị dừng và nhớ xem có phải một đoạn JS (của trang hay của app)
-     * gọi pause() ngay trước đó không. Dùng cho thông báo chẩn đoán của bản thử.
+     * Gài một lần trong trang YouTube: móc vào pause() của video.
+     * - Đếm số lần video bị dừng và nhớ ba dòng đầu của dấu vết gọi (cho thông báo chẩn đoán của bản thử).
+     * - Khi app đặt window.__mocBlock = 1 (người dùng không chủ động dừng) thì BỎ QUA lệnh pause do chính trang gọi
+     *   (YouTube hay tự dừng, ví dụ hỏi "Tiếp tục xem?"), trừ khi: app vừa ra lệnh dừng (window.__mocAP còn hạn),
+     *   đang chờ dừng cuối video (hẹn giờ), đang quảng cáo, hoặc video đã hết.
+     * Số lệnh bị chặn nằm ở window.__mocBK, dấu vết ở __mocBJ, nội dung hộp thoại đang hiện ở __mocBD.
      */
-    private static final String JS_PAUSE_HOOK =
-            "if(!window.__mocPH){window.__mocPH=1;window.__mocPC=0;var op=HTMLMediaElement.prototype.pause;"
-            + "HTMLMediaElement.prototype.pause=function(){try{window.__mocPAt=Date.now();"
-            + "window.__mocPS=String((new Error()).stack||'').split('\\n').slice(2,4).join(' | ').slice(0,140);}catch(e){}"
+    static final String JS_PAUSE_HOOK =
+            "if(!window.__mocPH){window.__mocPH=1;window.__mocPC=0;window.__mocBK=0;var op=HTMLMediaElement.prototype.pause;"
+            + "var dlg=function(){try{var d=document.querySelector('yt-confirm-dialog-renderer,ytm-confirm-dialog-renderer,"
+            + "tp-yt-paper-dialog,[role=\"dialog\"],[aria-modal=\"true\"]');"
+            + "return d?String(d.innerText||d.textContent||'').replace(/\\s+/g,' ').trim().slice(0,100):'';}catch(e){return '';}};"
+            + "HTMLMediaElement.prototype.pause=function(){try{var now=Date.now();"
+            + "var st=String((new Error()).stack||'').split('\\n').slice(2,5).join(' | ').slice(0,200);"
+            + "var m=this;var ok=!window.__mocBlock||now<(window.__mocAP||0)||window.__mocSleepEnd||m.ended"
+            + "||(m.duration&&isFinite(m.duration)&&m.currentTime>=m.duration-1.5)||document.querySelector('.ad-showing');"
+            + "if(!ok){window.__mocBK++;window.__mocBJ=st;window.__mocBD=dlg();return;}"
+            + "window.__mocPAt=now;window.__mocPS=st;}catch(e){}"
             + "return op.apply(this,arguments);};"
             + "document.addEventListener('pause',function(){window.__mocPC++;"
             + "window.__mocPJ=(Date.now()-(window.__mocPAt||0)<1500)?(window.__mocPS||'js'):'';},true);}";
+
+    /**
+     * Hộp thoại "Video đã tạm dừng. Tiếp tục xem?" của YouTube: nếu thấy thì tự bấm nút đồng ý (tìm theo chữ trong
+     * hộp thoại, vì cấu trúc trang YouTube di động thay đổi). Tối đa một lần mỗi 3 giây; số lần ở window.__mocCF.
+     */
+    static final String JS_CONFIRM_CONTINUE =
+            "try{var __re=/(tiếp tục xem|continue watching|still watching|vẫn đang xem|còn đang xem)/i;"
+            + "if(!window.__mocCF)window.__mocCF=0;"
+            + "if(Date.now()-(window.__mocCFAt||0)>3000){"
+            + "var __ds=document.querySelectorAll('yt-confirm-dialog-renderer,ytm-confirm-dialog-renderer,tp-yt-paper-dialog,"
+            + "[role=\"dialog\"],[aria-modal=\"true\"]');"
+            + "for(var __i=0;__i<__ds.length;__i++){var __d=__ds[__i];var __t=String(__d.innerText||__d.textContent||'');"
+            + "if(!__re.test(__t))continue;"
+            + "var __p=__d.querySelector('#confirm-button button')||__d.querySelector('#confirm-button');var __done=0;"
+            + "var __bs=__p?[__p]:__d.querySelectorAll('button,[role=\"button\"]');"
+            + "for(var __j=0;__j<__bs.length&&!__done;__j++){var __b=__bs[__j];"
+            + "var __x=String(__b.innerText||__b.textContent||__b.getAttribute('aria-label')||'').replace(/\\s+/g,' ').trim();"
+            + "if(__b===__p||/^(có|yes|tiếp tục|continue|ok|đồng ý)$/i.test(__x)){"
+            + "__b.click();window.__mocCF++;window.__mocCFAt=Date.now();window.__mocCT=__t.replace(/\\s+/g,' ').trim().slice(0,80);"
+            + "var __v=document.querySelector('video');if(__v&&__v.paused&&!document.querySelector('.ad-showing')){try{__v.play();}catch(e){}}"
+            + "__done=1;}}"
+            + "if(__done)break;}}}catch(e){}";
 
     /** Đoạn JS đặt biến id = mã video mà trang đang mở. */
     private static final String JS_PAGE_VIDEO_ID =
@@ -1701,6 +1744,8 @@ public class MainActivity extends Activity {
         adLabelShown = false;
         ytWebSeekApplied = false;
         ytPauseSeen = 0;
+        ytBlockSeen = 0;
+        ytConfirmSeen = 0;
         ytSelectedQuality = "auto";
 
         if (exoPlayer != null) {
@@ -1740,6 +1785,8 @@ public class MainActivity extends Activity {
                 + "  var v = document.querySelector('video');"
                 + "  if (!v) return '';"
                 + "  " + JS_PAUSE_HOOK
+                + "  window.__mocBlock = " + (ytWebUserPaused ? 0 : 1) + ";"
+                + "  " + JS_CONFIRM_CONTINUE
                 + "  " + endGuardJs()
                 // Chỉ nhảy tới cuối khi đang là video quảng cáo. Nếu cờ quảng cáo còn sót mà video đã là video chính
                 // (thời lượng khớp với thời lượng đã biết) thì tuyệt đối không nhảy, kẻo đẩy video chính tới cuối.
@@ -1762,7 +1809,7 @@ public class MainActivity extends Activity {
                 + "  }"
                 + "  var p = document.getElementById('movie_player') || document.querySelector('.html5-video-player');"
                 + "  var qCur = (p && p.getPlaybackQuality) ? p.getPlaybackQuality() : '';"
-                + "  return JSON.stringify({id:id, buf:!v.paused && v.readyState < 3, cur:cur, dur:dur, paused:v.paused, ready:v.readyState, vw:v.videoWidth||0, vh:v.videoHeight||0, title:title, qCur:qCur, be:be, pc:window.__mocPC||0, pj:window.__mocPJ||'', hid:document.hidden?1:0, err:v.error?v.error.code:0});"
+                + "  return JSON.stringify({id:id, buf:!v.paused && v.readyState < 3, cur:cur, dur:dur, paused:v.paused, ready:v.readyState, vw:v.videoWidth||0, vh:v.videoHeight||0, title:title, qCur:qCur, be:be, pc:window.__mocPC||0, pj:window.__mocPJ||'', bk:window.__mocBK||0, bj:window.__mocBJ||'', bd:window.__mocBD||'', cf:window.__mocCF||0, ct:window.__mocCT||'', hid:document.hidden?1:0, err:v.error?v.error.code:0});"
                 + "} catch(e) { return ''; }"
                 + "})();";
 
@@ -1856,6 +1903,20 @@ public class MainActivity extends Activity {
                         lastPlayRequestAt = SystemClock.elapsedRealtime();
                         evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
                         diag("Vừa bỏ qua quảng cáo, video đang dừng nên tự phát lại");
+                    }
+                    int blockCount = obj.optInt("bk", 0);
+                    if (blockCount < ytBlockSeen) ytBlockSeen = 0; // trang vừa tải lại
+                    if (blockCount > ytBlockSeen) {
+                        ytBlockSeen = blockCount;
+                        String dialogText = obj.optString("bd", "");
+                        diag("Đã chặn lệnh dừng từ YouTube (lần " + blockCount + "): " + obj.optString("bj", "")
+                                + (dialogText.isEmpty() ? "" : " | hộp thoại: " + dialogText));
+                    }
+                    int confirmCount = obj.optInt("cf", 0);
+                    if (confirmCount < ytConfirmSeen) ytConfirmSeen = 0;
+                    if (confirmCount > ytConfirmSeen) {
+                        ytConfirmSeen = confirmCount;
+                        diag("Đã tự bấm đồng ý hộp thoại YouTube: " + obj.optString("ct", ""));
                     }
                     int pauseCount = obj.optInt("pc", 0);
                     if (pauseCount < ytPauseSeen) ytPauseSeen = 0; // trang vừa tải lại
@@ -3371,12 +3432,51 @@ public class MainActivity extends Activity {
                 Updater.check(MainActivity.this, true);
             }
         }));
+        if (Updater.isDemoBuild(this)) {
+            appCard.addView(settingsDivider());
+            appCard.addView(settingsRow("Nhật ký chẩn đoán", "Chỉ có ở bản thử", label(this, "›", 22, DIM), new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    showDiagLog();
+                }
+            }));
+        }
         content.addView(appCard, settingsCardParams());
 
         TextView note = label(this, "Mặc định: tự dừng BẬT, " + IdleStop.DEFAULT_MINUTES + " phút.", 13, DIM);
         note.setPadding(dp(6), 0, 0, 0);
         content.addView(note);
         return screen;
+    }
+
+    /** Hộp thoại xem, sao chép và xóa nhật ký chẩn đoán (bản thử). */
+    private void showDiagLog() {
+        String text = DIAG_LOG.dump(java.util.TimeZone.getDefault());
+        final String shown = text.isEmpty() ? "Chưa có dòng nào. Khi video bị dừng hoặc app tự xử lý, dòng chẩn đoán sẽ hiện ở đây." : text;
+        TextView body = label(this, shown, 13, TEXT);
+        body.setTextIsSelectable(true);
+        body.setPadding(dp(18), dp(8), dp(18), dp(8));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(body);
+        new AlertDialog.Builder(this)
+                .setTitle("Nhật ký chẩn đoán")
+                .setView(scroll)
+                .setPositiveButton("Sao chép", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        ClipboardManager clip = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                        if (clip != null) clip.setPrimaryClip(ClipData.newPlainText("Nhật ký chẩn đoán", shown));
+                        toast("Đã sao chép nhật ký");
+                    }
+                })
+                .setNeutralButton("Xóa", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        DIAG_LOG.clear();
+                    }
+                })
+                .setNegativeButton("Đóng", null)
+                .show();
     }
 
     private TextView settingsSection(String text) {

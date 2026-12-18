@@ -208,4 +208,46 @@ public class AdBlockerTest {
         assertTrue(Arrays.asList(urls).contains("https://raw.githubusercontent.com/badmojr/1Hosts/master/Lite/hosts.txt"));
         assertTrue(Arrays.asList(urls).contains("https://raw.githubusercontent.com/anudeepND/blacklist/master/adservers.txt"));
     }
+
+    @Test
+    public void abpRefreshDueRules() {
+        long day = AdBlocker.ABP_REFRESH_MS;
+        long now = 1_000_000_000_000L;
+        assertEquals(24L * 60 * 60 * 1000, day);
+        assertTrue("chưa có bản nào", AdBlocker.abpRefreshDue(0, now));
+        assertTrue(AdBlocker.abpRefreshDue(-5, now));
+        assertFalse("vừa tải", AdBlocker.abpRefreshDue(now - 1000, now));
+        assertFalse("gần đủ một ngày", AdBlocker.abpRefreshDue(now - day + 1, now));
+        assertTrue("đủ một ngày", AdBlocker.abpRefreshDue(now - day, now));
+        assertTrue("quá một ngày", AdBlocker.abpRefreshDue(now - 3 * day, now));
+        assertFalse("đồng hồ lệch nhẹ", AdBlocker.abpRefreshDue(now + 1000, now));
+        assertTrue("đồng hồ lùi quá xa", AdBlocker.abpRefreshDue(now + 2 * day, now));
+        assertFalse("đồng hồ lệch đúng một ngày thì chưa tính là lùi quá xa", AdBlocker.abpRefreshDue(now + day, now));
+        assertTrue("chưa có bản nào dù đồng hồ mới chạy được ít", AdBlocker.abpRefreshDue(0, 1000));
+    }
+
+    @Test
+    public void readTextDecodesUtf8AndEnforcesLimit() throws Exception {
+        String vi = "Quảng cáo ví dụ";
+        assertEquals(vi, AdBlocker.readText(new ByteArrayInputStream(vi.getBytes("UTF-8")), 1000));
+        assertEquals("", AdBlocker.readText(new ByteArrayInputStream(new byte[0]), 10));
+        byte[] ten = new byte[10];
+        Arrays.fill(ten, (byte) 'a');
+        assertEquals(10, AdBlocker.readText(new ByteArrayInputStream(ten), 10).length());
+        try {
+            AdBlocker.readText(new ByteArrayInputStream(ten), 9);
+            org.junit.Assert.fail("phải báo quá lớn");
+        } catch (java.io.IOException expected) {
+            assertTrue(expected.getMessage().contains("quá lớn"));
+        }
+    }
+
+    @Test
+    public void abpStartsEmptyAndNeverBlocks() {
+        AdBlocker b = new AdBlocker();
+        assertEquals(0, b.abp().totalRuleCount());
+        assertEquals(0L, b.abpTime());
+        assertFalse(b.abp().blocks("https://ads.example.com/a.js", "ads.example.com", "x.com", AbpFilter.T_SCRIPT));
+        assertEquals("", b.abp().cosmeticCss("x.com"));
+    }
 }

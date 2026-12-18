@@ -20,6 +20,7 @@ import android.content.pm.ActivityInfo;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.net.Uri;
+import android.net.http.SslError;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -38,6 +39,9 @@ import android.webkit.DownloadListener;
 import android.webkit.GeolocationPermissions;
 import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
+import android.webkit.SafeBrowsingResponse;
+import android.webkit.SslErrorHandler;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -55,6 +59,7 @@ import android.widget.Toast;
 import androidx.webkit.ProxyConfig;
 import androidx.webkit.ProxyController;
 import androidx.webkit.ScriptHandler;
+import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
@@ -89,11 +94,13 @@ final class WebTab extends LinearLayout {
             HIDE_PREFIX = "hide:", K_SHORTCUTS = "shortcuts", K_BOOKMARKS = "bookmarks",
             K_DOH_ON = "doh_on", K_DOH_PROVIDER = "doh_provider", K_DOH_CUSTOM = "doh_custom",
             K_BANNER_ON = "banner_on", K_BANNER_CHECK = "banner_check", K_BANNER_CACHE = "banner_cache",
-            K_ENGINE_CUSTOM = "engine_custom", K_TIP_HOME = "tip_home";
+            K_ENGINE_CUSTOM = "engine_custom", K_TIP_HOME = "tip_home",
+            K_ABP_ON = "abp_on", K_YT_ADS_ON = "yt_ads_on", K_CLEAN_URL = "clean_url", K_SAFE_ON = "safe_on";
     /** Danh sách thương hiệu cá độ mới nhất, nằm cùng file với bản đi kèm app. Chưa có trên main thì tải sẽ bị bỏ qua. */
     private static final String BRANDS_URL =
             "https://raw.githubusercontent.com/dhaskhffouf/mocvideo/main/app/src/main/assets/banner_brands.txt";
     private static final int GREEN = 0xff5cd68a;
+    private static final int ORANGE = 0xffffa726, DANGER = 0xffe5484d;
     /** Mã yêu cầu của màn hình nhận dạng giọng nói; MainActivity chuyển kết quả về onVoiceResult. */
     static final int REQ_VOICE = 31;
 
@@ -149,6 +156,19 @@ final class WebTab extends LinearLayout {
     private int dohPort;
     private volatile BannerBrands brands;
     private volatile String bannerJs = "";
+    private volatile String ytAdsJs = "";
+    // Cảnh báo an toàn: màn hình phủ (lỗi chứng chỉ, trang nguy hiểm) và dải nhắc khi nhập mật khẩu trên trang http
+    private ScrollView safetyRoot;
+    private LinearLayout safetyBox, httpBanner;
+    private TextView safetyIcon, safetyTitle, safetyMessage, safetyBoxLabel, safetyBoxValue, safetyDetails, safetyDetailsToggle;
+    private volatile String safetyHost = "";   // tên miền đang bị cảnh báo, rỗng nếu không có màn hình cảnh báo
+    private volatile String lastGoodUrl = "";  // trang an toàn gần nhất, để "Quay lại an toàn" có chỗ về
+    private final Set<String> httpQuiet = new HashSet<String>(); // trang http mà người dùng đã bấm Đóng dải nhắc
+    private boolean cleanedNoted;
+    /** Việc tải ABPVN chỉ chạy khi đã nạp xong bản cũ và trình duyệt đã mở (xem maybeUpdateAbp). */
+    private final Object abpLock = new Object();
+    private boolean abpLoaded, abpOpened;
+    private long abpTryAt;
     private BiometricGate gate;
     private volatile String pageHost = "";
     private volatile Set<String> adAllow = new HashSet<String>();
@@ -208,10 +228,16 @@ final class WebTab extends LinearLayout {
             @Override
             public void run() {
                 adBlocker.load(WebTab.this.activity.getApplicationContext());
+                adBlocker.loadAbp(WebTab.this.activity.getApplicationContext());
+                synchronized (abpLock) {
+                    abpLoaded = true;
+                }
+                maybeUpdateAbp();
                 overlayJs = readAsset("moc_overlay.js");
                 pickJs = readAsset("moc_pick.js");
                 playerJs = readAsset("moc_player.js");
                 bannerJs = readAsset("moc_banner.js");
+                ytAdsJs = readAsset("moc_yt_ads.js");
                 brands = new BannerBrands(readAsset("banner_brands.txt"), storageFor(K_BANNER_CACHE));
                 handler.post(new Runnable() {
                     @Override
@@ -269,6 +295,11 @@ final class WebTab extends LinearLayout {
         body.addView(web, new FrameLayout.LayoutParams(-1, -1));
         buildHomePage();
         body.addView(homePage, new FrameLayout.LayoutParams(-1, -1));
+        // Màn hình cảnh báo và dải nhắc nằm dưới trang Cài đặt để vào Cài đặt vẫn thấy
+        buildSafetyOverlay();
+        body.addView(safetyRoot, new FrameLayout.LayoutParams(-1, -1));
+        safetyRoot.setVisibility(View.GONE);
+        buildHttpBanner();
         buildSettingsPage();
         body.addView(settingsPage, new FrameLayout.LayoutParams(-1, -1));
         buildNotice();
@@ -441,12 +472,17 @@ final class WebTab extends LinearLayout {
         navBack = navItem(R.drawable.ic_back, 0, "Lùi", new OnClickListener() {
             @Override
             public void onClick(View v) {
+                if (safetyShowing()) {
+                    leaveSafety();
+                    return;
+                }
                 if (web.canGoBack()) web.goBack();
             }
         }, null);
         navForward = navItem(R.drawable.ic_back, 180, "Tới", new OnClickListener() {
             @Override
             public void onClick(View v) {
+                hideSafety();
                 if (web.canGoForward()) web.goForward();
             }
         }, null);
@@ -776,6 +812,7 @@ final class WebTab extends LinearLayout {
     /** Mở một địa chỉ do người dùng chủ động chọn (lối tắt, dấu trang, lịch sử): tab rời trang chủ ngay. */
     private void openFromUser(String url) {
         if (locked) return;
+        hideSafety();
         homeTabs.remove(Integer.valueOf(tabs.activeId()));
         updateHome();
         web.loadUrl(url);
@@ -1238,6 +1275,10 @@ final class WebTab extends LinearLayout {
             setVisibility(View.VISIBLE);
             applyDns();
             refreshBrandsIfDue();
+            synchronized (abpLock) {
+                abpOpened = true;
+            }
+            maybeUpdateAbp();
             maybeShowTip();
             if (locked) promptUnlock();
             else web.onResume();
@@ -1299,6 +1340,10 @@ final class WebTab extends LinearLayout {
             hideSettingsPage();
             return true;
         }
+        if (safetyShowing()) {
+            leaveSafety();
+            return true;
+        }
         // Đang ở trang chủ trình duyệt thì Back không lùi về trang cũ: đóng tab thừa, hết tab thì thoát về Mốc Video
         if (!atHome() && web.canGoBack()) {
             web.goBack();
@@ -1346,6 +1391,7 @@ final class WebTab extends LinearLayout {
         if (defaultUa == null) defaultUa = s.getUserAgentString();
         s.setUserAgentString(prefs.getBoolean(K_DESKTOP, false) ? desktopUserAgent() : defaultUa);
         CookieManager.getInstance().setAcceptThirdPartyCookies(v, false);
+        applySafeBrowsing(v);
         v.setBackgroundColor(BG);
         v.setOnLongClickListener(new View.OnLongClickListener() {
             @Override
@@ -1377,6 +1423,10 @@ final class WebTab extends LinearLayout {
                     countBlocked();
                     return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
                 }
+                if (host != null && abpBlocks(request, host)) {
+                    countBlocked();
+                    return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
+                }
                 return null;
             }
 
@@ -1387,7 +1437,17 @@ final class WebTab extends LinearLayout {
                 String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
                 if (scheme.equals("http") || scheme.equals("https")) {
                     if (!request.isForMainFrame()) return false; // khung con: đã có lớp chặn theo tên miền ở shouldInterceptRequest
-                    if (allowNav(u, false, request.hasGesture())) return false;
+                    if (allowNav(u, false, request.hasGesture())) {
+                        if (cleanUrlOn() && !request.isRedirect() && "GET".equalsIgnoreCase(request.getMethod())) {
+                            String cleaned = UrlCleaner.clean(u.toString());
+                            if (cleaned != null) {
+                                noteCleaned();
+                                view.loadUrl(cleaned);
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
                     countBlocked();
                     showBlocked(u);
                     restoreHomeIfBlank();
@@ -1416,6 +1476,7 @@ final class WebTab extends LinearLayout {
                 picking = false;
                 injectStage = 0;
                 hideNoticeNow();
+                hideHttpBanner();
                 refreshHideScript();
                 showAddress(url);
                 progress.setProgress(5);
@@ -1442,6 +1503,7 @@ final class WebTab extends LinearLayout {
                 updateNav();
                 updateStatus();
                 injectCosmetic(view);
+                noteSafePage(view, url);
             }
 
             @Override
@@ -1452,6 +1514,37 @@ final class WebTab extends LinearLayout {
                 if (request.isForMainFrame() && dohApplied && String.valueOf(error.getDescription()).contains("PROXY")) {
                     dnsFailedHard(view); // máy chủ trung gian trong app hỏng: bỏ DNS bảo mật để vẫn duyệt web được
                 }
+            }
+
+            @Override
+            public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                handler.cancel(); // luôn từ chối, không có cách cho qua
+                if (view != web || locked) return;
+                String host = hostOf(error.getUrl());
+                if (host.isEmpty() || !host.equals(pageHost)) return; // lỗi của tài nguyên phụ: chỉ từ chối, không hiện cảnh báo
+                final SafetyNotice notice = SafetyNotice.ssl(host, error.getPrimaryError());
+                final String failingUrl = error.getUrl();
+                WebTab.this.handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!destroyed) showSafety(notice, failingUrl);
+                    }
+                });
+            }
+
+            @Override
+            @android.annotation.TargetApi(27)
+            public void onSafeBrowsingHit(WebView view, WebResourceRequest request, int threatType, SafeBrowsingResponse callback) {
+                callback.backToSafety(true); // không bao giờ cho đi tiếp
+                if (view != web || locked || !request.isForMainFrame()) return;
+                final String threatUrl = request.getUrl().toString();
+                final SafetyNotice notice = SafetyNotice.threat(hostOf(threatUrl), threatType);
+                WebTab.this.handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!destroyed) showSafety(notice, threatUrl);
+                    }
+                });
             }
 
             @Override
@@ -1555,9 +1648,214 @@ final class WebTab extends LinearLayout {
         web.loadDataWithBaseURL(null, START_PAGE, "text/html", "UTF-8", null);
     }
 
+    // ---------------------------------------------------------------- cảnh báo an toàn
+
+    private boolean safetyShowing() {
+        return safetyRoot != null && safetyRoot.getVisibility() == View.VISIBLE;
+    }
+
+    private void buildSafetyOverlay() {
+        safetyRoot = new ScrollView(activity);
+        safetyRoot.setFillViewport(true);
+        safetyRoot.setClickable(true); // nuốt thao tác chạm, không để lọt xuống trang phía dưới
+        LinearLayout col = column(activity);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+        col.setPadding(dp(activity, 22), dp(activity, 36), dp(activity, 22), dp(activity, 24));
+        safetyRoot.addView(col, new FrameLayout.LayoutParams(-1, -2));
+
+        safetyIcon = label(activity, "\u26A0", 72, ORANGE);
+        safetyIcon.setGravity(Gravity.CENTER);
+        col.addView(safetyIcon);
+        safetyTitle = label(activity, "", 24, TEXT);
+        safetyTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        safetyTitle.setGravity(Gravity.CENTER);
+        safetyTitle.setPadding(0, dp(activity, 6), 0, dp(activity, 14));
+        col.addView(safetyTitle);
+        safetyMessage = label(activity, "", 15, TEXT);
+        safetyMessage.setLineSpacing(0, 1.2f);
+        col.addView(safetyMessage, new LinearLayout.LayoutParams(-1, -2));
+
+        safetyBox = column(activity);
+        safetyBox.setBackground(round(activity, PANEL, 12));
+        safetyBox.setPadding(dp(activity, 14), dp(activity, 10), dp(activity, 14), dp(activity, 10));
+        safetyBoxLabel = label(activity, "", 12, DIM);
+        safetyBox.addView(safetyBoxLabel);
+        safetyBoxValue = label(activity, "", 16, ORANGE);
+        safetyBoxValue.setTypeface(Typeface.DEFAULT_BOLD);
+        safetyBox.addView(safetyBoxValue);
+        LinearLayout.LayoutParams boxParams = new LinearLayout.LayoutParams(-1, -2);
+        boxParams.topMargin = dp(activity, 16);
+        col.addView(safetyBox, boxParams);
+
+        TextView back = pill(activity, SafetyNotice.BACK_LABEL, ACCENT, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                leaveSafety();
+            }
+        });
+        back.setTextSize(16);
+        LinearLayout.LayoutParams backParams = new LinearLayout.LayoutParams(-1, dp(activity, 50));
+        backParams.topMargin = dp(activity, 18);
+        col.addView(back, backParams);
+
+        safetyDetailsToggle = label(activity, "Chi tiết kỹ thuật \u25BE", 14, DIM);
+        safetyDetailsToggle.setGravity(Gravity.CENTER);
+        safetyDetailsToggle.setPadding(0, dp(activity, 16), 0, dp(activity, 8));
+        safetyDetailsToggle.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                boolean open = safetyDetails.getVisibility() != View.VISIBLE;
+                safetyDetails.setVisibility(open ? View.VISIBLE : View.GONE);
+                safetyDetailsToggle.setText("Chi tiết kỹ thuật " + (open ? "\u25B4" : "\u25BE"));
+            }
+        });
+        col.addView(safetyDetailsToggle, new LinearLayout.LayoutParams(-1, -2));
+        safetyDetails = label(activity, "", 13, DIM);
+        safetyDetails.setGravity(Gravity.CENTER);
+        safetyDetails.setPadding(dp(activity, 8), dp(activity, 8), dp(activity, 8), 0);
+        col.addView(safetyDetails, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    /** Hiện màn hình cảnh báo phủ lên trang (lỗi chứng chỉ, trang nguy hiểm). Chỉ có nút quay lại. */
+    private void showSafety(SafetyNotice n, String url) {
+        if (locked || safetyRoot == null) return;
+        safetyHost = n.host.toLowerCase(Locale.ROOT);
+        int accent = n.danger ? DANGER : ORANGE;
+        safetyRoot.setBackgroundColor(n.danger ? 0xff2b0f1a : BG);
+        safetyIcon.setTextColor(accent);
+        safetyTitle.setText(n.title);
+        safetyMessage.setText(n.message);
+        safetyBoxLabel.setText(n.boxLabel);
+        safetyBoxValue.setText(n.boxValue);
+        safetyBoxValue.setTextColor(accent);
+        safetyDetails.setText(n.details);
+        safetyDetails.setVisibility(n.detailsCollapsible ? View.GONE : View.VISIBLE);
+        safetyDetailsToggle.setText("Chi tiết kỹ thuật \u25BE");
+        safetyDetailsToggle.setVisibility(n.detailsCollapsible ? View.VISIBLE : View.GONE);
+        safetyRoot.scrollTo(0, 0);
+        safetyRoot.setVisibility(View.VISIBLE);
+        hideHttpBanner();
+        hideNoticeNow();
+        hideKeyboard();
+        address.clearFocus();
+        progress.setVisibility(View.GONE);
+        showAddress(url);
+        updateStatus();
+    }
+
+    private void hideSafety() {
+        if (safetyRoot == null || safetyRoot.getVisibility() != View.VISIBLE && safetyHost.isEmpty()) return;
+        safetyHost = "";
+        safetyRoot.setVisibility(View.GONE);
+        if (web != null) {
+            showAddress(web.getUrl());
+            updateStatus();
+        }
+    }
+
+    /** Nút "Quay lại an toàn": tắt cảnh báo, nếu trang đang hiện vẫn là trang bị cảnh báo thì về trang an toàn gần nhất hoặc trang chủ. */
+    private void leaveSafety() {
+        String bad = safetyHost;
+        hideSafety();
+        String current = web.getUrl();
+        boolean onBad = !bad.isEmpty() && current != null && hostOf(current).equals(bad);
+        if (!onBad && !isBlank(current)) return;
+        String good = lastGoodUrl;
+        if (!good.isEmpty() && !hostOf(good).equals(bad)) {
+            web.loadUrl(good);
+        } else if (web.canGoBack()) {
+            web.goBack();
+        } else {
+            goHomePage();
+        }
+    }
+
+    /** Dải cam ở đầu trang: trang http có ô nhập mật khẩu. */
+    private void buildHttpBanner() {
+        httpBanner = column(activity);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xee3a2a1c);
+        bg.setStroke(dp(activity, 1), ORANGE);
+        bg.setCornerRadius(dp(activity, 12));
+        httpBanner.setBackground(bg);
+        httpBanner.setPadding(dp(activity, 12), dp(activity, 8), dp(activity, 12), dp(activity, 8));
+        TextView title = label(activity, "\u26A0  " + SafetyNotice.HTTP_TITLE, 14, TEXT);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        httpBanner.addView(title);
+        TextView msg = label(activity, SafetyNotice.HTTP_MESSAGE, 12, DIM);
+        msg.setPadding(0, dp(activity, 3), 0, dp(activity, 4));
+        httpBanner.addView(msg);
+        TextView close = pill(activity, "Đóng", PANEL, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String h = hostOf(web.getUrl());
+                if (!h.isEmpty()) httpQuiet.add(h);
+                hideHttpBanner();
+            }
+        });
+        close.setTextSize(12);
+        LinearLayout.LayoutParams closeParams = size(activity, -2, 28, 0);
+        closeParams.gravity = Gravity.END;
+        httpBanner.addView(close, closeParams);
+        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
+        p.setMargins(dp(activity, 10), dp(activity, 8), dp(activity, 10), 0);
+        httpBanner.setVisibility(View.GONE);
+        body.addView(httpBanner, p);
+    }
+
+    private void hideHttpBanner() {
+        if (httpBanner != null) httpBanner.setVisibility(View.GONE);
+    }
+
+    /**
+     * Trang vừa tải xong: nhớ làm trang an toàn gần nhất, và nếu là trang http có ô mật khẩu thì hiện dải nhắc.
+     */
+    private void noteSafePage(final WebView view, final String url) {
+        if (url == null || !safetyHost.isEmpty()) return;
+        String lower = url.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("http://") || lower.startsWith("https://")) lastGoodUrl = url;
+        if (!SafetyNotice.httpWarns(url) || httpQuiet.contains(hostOf(url))) return;
+        view.evaluateJavascript(SafetyNotice.PASSWORD_FIELD_JS, new ValueCallback<String>() {
+            @Override
+            public void onReceiveValue(String value) {
+                if (destroyed || view != web || !safetyHost.isEmpty() || !SafetyNotice.hasPasswordField(value)) return;
+                if (!url.equals(web.getUrl()) || httpQuiet.contains(hostOf(url))) return; // trang đã đổi trong lúc chờ
+                httpBanner.setVisibility(View.VISIBLE);
+            }
+        });
+    }
+
+    private boolean safeBrowsingOn() {
+        return prefs.getBoolean(K_SAFE_ON, true);
+    }
+
+    private static boolean safeBrowsingSupported() {
+        return WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE);
+    }
+
+    private void applySafeBrowsing(WebView v) {
+        try {
+            if (safeBrowsingSupported()) WebSettingsCompat.setSafeBrowsingEnabled(v.getSettings(), safeBrowsingOn());
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean cleanUrlOn() {
+        return prefs.getBoolean(K_CLEAN_URL, true);
+    }
+
+    /** Lần đầu bỏ mã theo dõi khỏi một link thì báo một câu cho người dùng biết (các lần sau im lặng). */
+    private void noteCleaned() {
+        if (cleanedNoted) return;
+        cleanedNoted = true;
+        toast("Đã bỏ mã theo dõi khỏi link (tắt ở Cài đặt trình duyệt)");
+    }
+
     private void injectCosmetic(WebView view) {
         String js = hideScript; // phần tử người dùng đã chọn ẩn thì luôn áp dụng
         if (!adsOffHere()) js = AdBlocker.COSMETIC_JS + "\n" + overlayJs + "\n" + js;
+        if (!adsOffHere() && abpOn()) js = adBlocker.abp().cosmeticJs(pageHost) + "\n" + js; // ẩn khung quảng cáo của web Việt theo từng trang
+        if (!adsOffHere() && ytAdsOn() && YtAds.appliesTo(pageHost) && !ytAdsJs.isEmpty()) js = ytAdsJs + "\n" + js; // bỏ qua quảng cáo trong video YouTube
         BannerBrands list = brands;
         if (!adsOffHere() && bannerOn() && list != null && !bannerJs.isEmpty()) {
             js = "(" + bannerJs + "\n)(" + list.json() + ");\n" + js; // ẩn banner cá độ theo đích đến
@@ -1649,6 +1947,8 @@ final class WebTab extends LinearLayout {
         hideCustomView(); // video toàn màn hình thuộc về tab cũ
         if (picking) cancelPick();
         hideNoticeNow();
+        hideHttpBanner();
+        hideSafety();
         hideKeyboard();
         if (old != null) {
             if (!locked) pauseMedia(); // lúc này web vẫn là tab cũ
@@ -1738,6 +2038,7 @@ final class WebTab extends LinearLayout {
     /** Nút Trang chủ: về trang chủ trình duyệt (ô tìm lớn và lối tắt), tab vẫn giữ lịch sử để bấm Lùi quay lại trang cũ. */
     private void goHomePage() {
         if (locked) return;
+        hideSafety();
         homeTabs.add(Integer.valueOf(tabs.activeId()));
         loadStartPage();
         address.clearFocus();
@@ -1804,6 +2105,13 @@ final class WebTab extends LinearLayout {
         } else {
             url = searchUrl(t);
         }
+        if (cleanUrlOn()) {
+            String cleaned = UrlCleaner.clean(url);
+            if (cleaned != null) {
+                noteCleaned();
+                url = cleaned;
+            }
+        }
         openFromUser(url);
     }
 
@@ -1816,7 +2124,11 @@ final class WebTab extends LinearLayout {
         if (isBlank(url)) url = "";
         if (!address.hasFocus()) address.setText(url);
         boolean https = url.toLowerCase(Locale.ROOT).startsWith("https://");
-        address.setCompoundDrawablesWithIntrinsicBounds(https ? tinted(R.drawable.ic_lock, GREEN) : null, null, null, null);
+        Drawable icon = null;
+        if (!safetyHost.isEmpty() && safetyHost.equals(hostOf(url))) icon = tinted(R.drawable.ic_warning, DANGER); // đang hiện cảnh báo cho trang này
+        else if (https) icon = tinted(R.drawable.ic_lock, GREEN);
+        else if (SafetyNotice.httpWarns(url)) icon = tinted(R.drawable.ic_warning, ORANGE);
+        address.setCompoundDrawablesWithIntrinsicBounds(icon, null, null, null);
     }
 
     private void updateNav() {
@@ -1831,7 +2143,10 @@ final class WebTab extends LinearLayout {
         String text = null;
         boolean off = !locked && !pageHost.isEmpty() && adsOffHere();
         if (off) text = "Chặn quảng cáo đang TẮT cho trang này";
+        boolean insecure = !locked && safetyHost.isEmpty() && SafetyNotice.httpWarns(web.getUrl());
+        if (insecure) text = (text == null ? "" : text + " · ") + SafetyNotice.LABEL_HTTP + ": trang này không mã hóa (http)";
         statusLine.setVisibility(text == null || settingsShown ? View.GONE : View.VISIBLE);
+        statusLine.setTextColor(insecure ? ORANGE : 0xff5ec27a);
         if (text != null) statusLine.setText(text);
         // Khiên ở thanh địa chỉ: số đã chặn ở trang này, xám khi đã tắt chặn
         shieldCount.setText(off ? "tắt" : String.valueOf(blocked.get()));
@@ -2336,7 +2651,7 @@ final class WebTab extends LinearLayout {
             }
         });
 
-        addSection("CHẶN QUẢNG CÁO");
+        addSection("CHẶN QUẢNG CÁO VÀ AN TOÀN");
         final boolean bannerOn = bannerOn();
         addSwitchRow("Ẩn banner cá độ", "Ẩn banner, ảnh, khung nổi dẫn tới trang cá độ, cờ bạc (áp dụng từ lần tải trang sau)", bannerOn, new Runnable() {
             @Override
@@ -2344,7 +2659,47 @@ final class WebTab extends LinearLayout {
                 prefs.edit().putBoolean(K_BANNER_ON, !bannerOn).apply();
             }
         });
-        addCardRow("Cập nhật danh sách chặn", "Tải lại danh sách tên miền quảng cáo", adBlocker.size() + " tên miền", new Runnable() {
+        final boolean abpSwitch = abpOn();
+        addSwitchRow("Bộ lọc ABPVN (web Việt)", abpSummary(), abpSwitch, new Runnable() {
+            @Override
+            public void run() {
+                prefs.edit().putBoolean(K_ABP_ON, !abpSwitch).apply();
+                if (!abpSwitch) maybeUpdateAbp();
+                web.reload();
+            }
+        });
+        final boolean ytAdsSwitch = ytAdsOn();
+        addSwitchRow("Chặn quảng cáo YouTube", "Khi xem YouTube trong trình duyệt: tự bỏ qua quảng cáo trong video và ẩn khung quảng cáo. YouTube hay đổi giao diện nên có lúc chưa chặn được hết", ytAdsSwitch, new Runnable() {
+            @Override
+            public void run() {
+                prefs.edit().putBoolean(K_YT_ADS_ON, !ytAdsSwitch).apply();
+                web.reload();
+            }
+        });
+        final boolean cleanSwitch = cleanUrlOn();
+        addSwitchRow("Làm sạch link", "Bỏ utm_, fbclid, gclid... khỏi địa chỉ trước khi mở. Trang vẫn mở bình thường", cleanSwitch, new Runnable() {
+            @Override
+            public void run() {
+                prefs.edit().putBoolean(K_CLEAN_URL, !cleanSwitch).apply();
+            }
+        });
+        final boolean safeSupported = safeBrowsingSupported();
+        final boolean safeSwitch = safeBrowsingOn();
+        addSwitchRow("Cảnh báo web lừa đảo",
+                safeSupported ? "Dùng Google Safe Browsing để chặn trang lừa đảo, mã độc. Cần Google Play Services"
+                        : "Máy chưa hỗ trợ (cần cập nhật Android System WebView)",
+                safeSwitch && safeSupported, new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!safeSupported) {
+                            toast("Máy chưa hỗ trợ Safe Browsing cho trình duyệt");
+                            return;
+                        }
+                        prefs.edit().putBoolean(K_SAFE_ON, !safeSwitch).apply();
+                        for (WebView v : new ArrayList<WebView>(views.values())) applySafeBrowsing(v);
+                    }
+                });
+        addCardRow("Cập nhật danh sách chặn", "Tải lại danh sách tên miền quảng cáo và ABPVN", adBlocker.size() + " tên miền", new Runnable() {
             @Override
             public void run() {
                 updateAdList();
@@ -2752,6 +3107,50 @@ final class WebTab extends LinearLayout {
         return prefs.getBoolean(K_BANNER_ON, true);
     }
 
+    private boolean ytAdsOn() {
+        return prefs.getBoolean(K_YT_ADS_ON, true);
+    }
+
+    private boolean abpOn() {
+        return prefs.getBoolean(K_ABP_ON, true);
+    }
+
+    /** Yêu cầu tài nguyên phụ này có bị ABPVN chặn không (chạy ở luồng của WebView, không đụng giao diện). */
+    private boolean abpBlocks(WebResourceRequest request, String host) {
+        if (!abpOn()) return false;
+        AbpFilter abp = adBlocker.abp();
+        if (abp.networkRuleCount() == 0) return false;
+        String url = request.getUrl().toString();
+        java.util.Map<String, String> headers = request.getRequestHeaders();
+        String accept = headers == null ? null : headers.get("Accept");
+        return abp.blocks(url, host, pageHost, AbpFilter.guessType(url, accept, false));
+    }
+
+    /**
+     * Mỗi ngày một lần (khi đã mở trình duyệt) tải lại danh sách ABPVN từ GitHub. Lỗi thì giữ bản đang dùng và thử lại sau nửa giờ.
+     * Gọi được từ mọi luồng.
+     */
+    private void maybeUpdateAbp() {
+        long now = System.currentTimeMillis();
+        long mono = SystemClock.elapsedRealtime();
+        synchronized (abpLock) {
+            if (!abpLoaded || !abpOpened || !abpOn()) return;
+            if (abpTryAt != 0 && mono - abpTryAt < 30L * 60 * 1000) return;
+            if (!AdBlocker.abpRefreshDue(adBlocker.abpTime(), now)) return;
+            abpTryAt = mono;
+        }
+        new Thread() {
+            @Override
+            public void run() {
+                try {
+                    adBlocker.updateAbp(activity.getApplicationContext());
+                } catch (Exception ignored) {
+                    // không có mạng hoặc GitHub lỗi: dùng bản đang có
+                }
+            }
+        }.start();
+    }
+
     /** Mỗi ngày một lần (khi mở trình duyệt) thử tải danh sách thương hiệu mới nhất từ GitHub. Lỗi thì bỏ qua, dùng bản đang có. */
     private void refreshBrandsIfDue() {
         long now = System.currentTimeMillis();
@@ -2806,25 +3205,48 @@ final class WebTab extends LinearLayout {
         web.reload();
     }
 
+    /** Dòng mô tả dưới công tắc ABPVN: số quy tắc đang dùng hoặc lý do chưa dùng được. */
+    private String abpSummary() {
+        AbpFilter abp = adBlocker.abp();
+        String base = "Chặn quảng cáo và ẩn khung quảng cáo trên báo, web phim Việt. Danh sách tự cập nhật mỗi ngày";
+        if (abp.totalRuleCount() == 0) return base + ". Chưa tải được lần nào (cần có mạng)";
+        return base + ". Đang dùng " + abp.totalRuleCount() + " quy tắc";
+    }
+
     private void updateAdList() {
         toast("Đang tải danh sách mới...");
         new Thread() {
             @Override
             public void run() {
-                String error = null;
-                int count = 0;
+                Context app = activity.getApplicationContext();
+                String hostsError = null, abpError = null;
+                int count = 0, abpCount = -1;
                 try {
-                    count = adBlocker.update(activity.getApplicationContext());
+                    count = adBlocker.update(app);
                 } catch (Exception e) {
-                    error = String.valueOf(e.getMessage());
+                    hostsError = String.valueOf(e.getMessage());
                 }
-                final String problem = error;
-                final int n = count;
+                if (abpOn()) {
+                    try {
+                        abpCount = adBlocker.updateAbp(app);
+                    } catch (Exception e) {
+                        abpError = String.valueOf(e.getMessage());
+                    }
+                }
+                final String message;
+                if (hostsError == null && abpError == null) {
+                    message = "Đã cập nhật: " + count + " tên miền" + (abpCount >= 0 ? ", " + abpCount + " quy tắc ABPVN" : "");
+                } else {
+                    message = "Không cập nhật được: "
+                            + (hostsError != null ? "danh sách tên miền (" + hostsError + ")" : "")
+                            + (hostsError != null && abpError != null ? "; " : "")
+                            + (abpError != null ? "ABPVN (" + abpError + ")" : "");
+                }
                 handler.post(new Runnable() {
                     @Override
                     public void run() {
                         if (activity.isFinishing()) return;
-                        toast(problem != null ? "Không cập nhật được: " + problem : "Đã cập nhật: " + n + " tên miền");
+                        toast(message);
                     }
                 });
             }
