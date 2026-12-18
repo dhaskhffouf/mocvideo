@@ -28,6 +28,7 @@ import android.graphics.Color;
 import android.graphics.PorterDuff;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.Icon;
 import android.media.AudioManager;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
@@ -127,6 +128,13 @@ public class MainActivity extends Activity {
     private static final String KEY_YT_BG_PLAY = "yt_background_play";
     private static final String KEY_AUTO_NEXT = "auto_next";
     private static final String KEY_LIBRARY_GROUP = "library_group";
+    private static final String KEY_IDLE_STOP_ON = "idle_stop_on";
+    private static final String KEY_IDLE_STOP_MINUTES = "idle_stop_minutes";
+    private static final String IDLE_CHANNEL_ID = "idle_stop";
+    private static final int IDLE_NOTIFICATION_ID = 7002;
+    private static final String ACTION_IDLE_CONTINUE = "app.mocvideo.IDLE_CONTINUE";
+    /** Context.RECEIVER_NOT_EXPORTED (Android 13+), viết số để máy cũ không cần biết hằng số này. */
+    private static final int RECEIVER_NOT_EXPORTED_FLAG = 0x4;
     private static final String KEY_UPDATE_LAST_CHECK = "update_last_check";
     private static final String KEY_UPDATE_TAG = "update_available_tag";
     private static final String KEY_UPDATE_NOTIFIED = "update_notified_tag";
@@ -158,7 +166,7 @@ public class MainActivity extends Activity {
             applyUpdateState(newerTag, true);
         }
     };
-    private TextView openButton, libraryHeader, tabFbButton, tabYtButton, tabWebButton, updateButton, ytBgHomeToggle, ytLoginButton;
+    private TextView openButton, libraryHeader, tabFbButton, tabYtButton, tabWebButton, ytBgHomeToggle, ytLoginButton;
     private String activeTab = "fb"; // "fb", "yt" hoặc "web"
     private WebTab webTab; // tạo khi mở tab Web lần đầu
 
@@ -199,6 +207,17 @@ public class MainActivity extends Activity {
     private long sleepDeadline; // SystemClock.elapsedRealtime() lúc dừng, khi sleepMode = SLEEP_MINUTES
     private boolean sleepShownOn, resumed;
     private TextView sleepButton;
+
+    // Tự dừng khi ngủ quên (xem IdleStop) và màn hình Cài đặt
+    private IdleStop idleStop;
+    private boolean idleStopOn = true;
+    private int idleStopMinutes = IdleStop.DEFAULT_MINUTES;
+    private boolean idleNotified;
+    private LinearLayout idleBanner, settingsScreen;
+    private TextView idleBannerText, setIdleValue, setUpdateValue;
+    private View settingsGearDot, setIdleRow, setMinutesRow, setAutoNextRow, setBgRow, setGroupRow;
+    private ToggleSwitch setIdleSwitch, setAutoNextSwitch, setBgSwitch, setGroupSwitch;
+    private ScrollView settingsScroll;
     private static final long SLEEP_FADE_MS = 30000; // âm lượng nhỏ dần trong 30 giây cuối
     private boolean sleepFading;
 
@@ -386,6 +405,9 @@ public class MainActivity extends Activity {
         ytBgPlayEnabled = prefs.getBoolean(KEY_YT_BG_PLAY, true);
         autoNext = prefs.getBoolean(KEY_AUTO_NEXT, true);
         libraryGroupEnabled = prefs.getBoolean(KEY_LIBRARY_GROUP, true);
+        idleStopOn = prefs.getBoolean(KEY_IDLE_STOP_ON, true);
+        idleStopMinutes = IdleStop.clampMinutes(prefs.getInt(KEY_IDLE_STOP_MINUTES, IdleStop.DEFAULT_MINUTES));
+        idleStop = new IdleStop(idleStopOn ? idleStopMinutes : 0);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
         initExoPlayer();
@@ -394,6 +416,14 @@ public class MainActivity extends Activity {
             registerReceiver(noisyReceiver, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
         } catch (RuntimeException ignored) {
         }
+        try {
+            IntentFilter idleFilter = new IntentFilter(ACTION_IDLE_CONTINUE);
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(idleReceiver, idleFilter, RECEIVER_NOT_EXPORTED_FLAG);
+            else registerReceiver(idleReceiver, idleFilter);
+        } catch (RuntimeException ignored) {
+        }
+        handler.removeCallbacks(idleTick);
+        handler.postDelayed(idleTick, 5000);
         setupMediaSession();
         setupBackgroundServiceListener();
         if (!Downloader.anyRunning()) Downloader.delete(new File(getFilesDir(), "tmp"));
@@ -438,6 +468,7 @@ public class MainActivity extends Activity {
             handler.removeCallbacks(sleepTick);
             handler.post(sleepTick); // đồng hồ trên nút chạy từng giây khi đang mở app
         }
+        clearIdleNotification(); // quay lại app là đã thấy thông báo; đang nhắc thì thẻ trên video thay thế
         inBackgroundMode = false;
         handler.removeCallbacks(bgKeepAliveRunnable);
         handler.removeCallbacks(bgIdleRunnable);
@@ -587,12 +618,18 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(bgIdleRunnable);
         handler.removeCallbacks(bgKeepAliveRunnable);
         handler.removeCallbacks(sleepTick);
+        handler.removeCallbacks(idleTick);
         handler.removeCallbacks(suggestRunnable);
         if (thumbs != null) thumbs.shutdown();
         try {
             unregisterReceiver(noisyReceiver);
         } catch (RuntimeException ignored) {
         }
+        try {
+            unregisterReceiver(idleReceiver);
+        } catch (RuntimeException ignored) {
+        }
+        if (idleNotified) clearIdleNotification(); // lời nhắc hết nghĩa; thông báo "Đã dừng video" thì để lại cho người dùng thấy
         PlaybackService.setListener(null);
         PlaybackService.setMediaSession(null);
         PlaybackService.stop(this);
@@ -620,7 +657,8 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (episodesOpen) closeEpisodes(true); // Back đóng bảng danh sách tập trước, bấm tiếp mới thoát toàn màn hình
+        if (settingsOpen()) hideSettings();
+        else if (episodesOpen) closeEpisodes(true); // Back đóng bảng danh sách tập trước, bấm tiếp mới thoát toàn màn hình
         else if (fullscreen) setFullscreen(false);
         else if (currentId != null) showHome();
         else if ("web".equals(activeTab) && webTab != null && webTab.handleBack()) {
@@ -657,6 +695,7 @@ public class MainActivity extends Activity {
                 handler.post(new Runnable() {
                     @Override
                     public void run() {
+                        idleTouch();
                         if (!ready) return;
                         boolean nowPlaying;
                         if (usingYtWeb) {
@@ -913,6 +952,9 @@ public class MainActivity extends Activity {
         playerScreen.setVisibility(View.GONE);
         root.addView(homeScreen, new FrameLayout.LayoutParams(-1, -1));
         root.addView(playerScreen, new FrameLayout.LayoutParams(-1, -1));
+        settingsScreen = buildSettings();
+        settingsScreen.setVisibility(View.GONE);
+        root.addView(settingsScreen, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
     }
 
@@ -920,32 +962,29 @@ public class MainActivity extends Activity {
         LinearLayout screen = column(this);
         screen.setPadding(dp(14), dp(14), dp(14), 0);
 
-        // Hàng 1: Tiêu đề Mốc Video + Nút kiểm tra cập nhật
+        // Hàng 1: Tiêu đề Mốc Video + nút bánh răng (Cài đặt, trong đó có Sao lưu và Cập nhật)
         LinearLayout titleRow = row(this);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView name = label(this, "Mốc Video", 22, TEXT);
         name.setTypeface(Typeface.DEFAULT_BOLD);
         titleRow.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
 
-        TextView backupButton = pill(this, "Sao lưu", PANEL, new View.OnClickListener() {
+        FrameLayout gearBox = new FrameLayout(this);
+        gearBox.addView(icon(this, R.drawable.ic_settings, PANEL, "Cài đặt", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                askBackup();
+                showSettings();
             }
-        });
-        backupButton.setPadding(dp(12), 0, dp(12), 0);
-        titleRow.addView(backupButton, size(this, -2, 32, 0));
-
-        String ver = Updater.currentVersionName(this);
-        String verLabel = ver.startsWith("v") || ver.startsWith("V") ? ver : "v" + ver;
-        updateButton = pill(this, "Cập nhật (" + verLabel + ")", PANEL, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                Updater.check(MainActivity.this, true);
-            }
-        });
-        updateButton.setPadding(dp(12), 0, dp(12), 0);
-        titleRow.addView(updateButton, size(this, -2, 32, 8));
+        }), new FrameLayout.LayoutParams(dp(40), dp(40)));
+        settingsGearDot = new View(this);
+        GradientDrawable dot = new GradientDrawable();
+        dot.setShape(GradientDrawable.OVAL);
+        dot.setColor(ACCENT);
+        dot.setStroke(dp(2), BG);
+        settingsGearDot.setBackground(dot);
+        settingsGearDot.setVisibility(View.GONE); // chấm tím: có bản mới
+        gearBox.addView(settingsGearDot, new FrameLayout.LayoutParams(dp(13), dp(13), Gravity.TOP | Gravity.END));
+        titleRow.addView(gearBox, new LinearLayout.LayoutParams(dp(40), dp(40)));
         screen.addView(titleRow);
         homeTitleRow = titleRow;
 
@@ -1316,6 +1355,7 @@ public class MainActivity extends Activity {
         episodesButtonParams.bottomMargin = dp(8);
         episodesButtonParams.rightMargin = dp(8);
         stage.addView(episodesButton, episodesButtonParams);
+        buildIdleBanner();
 
         buildEpisodesPanel();
 
@@ -2511,13 +2551,8 @@ public class MainActivity extends Activity {
             updateBanner.setBackground(pressable(this, ACCENT, 14));
             updateBanner.setVisibility(has && homeVisible ? View.VISIBLE : View.GONE);
         }
-        if (updateButton != null) {
-            String ver = Updater.currentVersionName(this);
-            String verLabel = ver.startsWith("v") || ver.startsWith("V") ? ver : "v" + ver;
-            updateButton.setText(has ? "Có bản mới " + updateAvailableTag : "Cập nhật (" + verLabel + ")");
-            updateButton.setBackground(pressable(this, has ? ACCENT : PANEL, 20));
-            updateButton.setTextColor(has ? Color.WHITE : TEXT);
-        }
+        if (settingsGearDot != null) settingsGearDot.setVisibility(has ? View.VISIBLE : View.GONE);
+        if (settingsOpen()) refreshSettings();
     }
 
     /** Báo bản mới lên thanh trạng thái, mỗi phiên bản một lần. Android 13 trở lên hỏi quyền thông báo đúng một lần. */
@@ -2704,7 +2739,7 @@ public class MainActivity extends Activity {
         autoNext = !autoNext;
         prefs.edit().putBoolean(KEY_AUTO_NEXT, autoNext).apply();
         updateAutoNextButton();
-        showControlsTemporarily(isPlayingNow());
+        if (currentId != null) showControlsTemporarily(isPlayingNow());
         toast(autoNext ? "Tự phát video tiếp theo: BẬT (ưu tiên phần tiếp của phim)"
                 : "Tự phát video tiếp theo: TẮT (hết video thì dừng)");
     }
@@ -2762,6 +2797,7 @@ public class MainActivity extends Activity {
 
     /** {@code auto}: do tự phát khi hết video (thông báo đã được báo rồi, không báo lại). */
     private void skipNext(boolean auto) {
+        if (!auto) idleTouch(); // tự chuyển tập không tính là chạm
         if (currentId == null) return;
         SeriesMemory.NextPlan plan = nextPlan();
         FbExtractor.RelatedItem next = plan.item;
@@ -2784,6 +2820,7 @@ public class MainActivity extends Activity {
 
     /** Như nút Trước của YouTube: đã xem quá 3 giây thì phát lại từ đầu, không thì về video trước đó. */
     private void skipPrevious() {
+        idleTouch();
         if (currentId == null) return;
         if (playHistory.isEmpty() || (ready && position() > 3000)) {
             if (ready) seek(0);
@@ -2829,6 +2866,447 @@ public class MainActivity extends Activity {
                 ytWebPosMs = resumeAt;
             }
         }
+    }
+
+    // ---------------------------------------------------------------- tự dừng khi ngủ quên
+
+    /** Bấm "Tiếp tục xem" trên thông báo hệ thống (app không nằm trước mặt). */
+    private final BroadcastReceiver idleReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent != null && ACTION_IDLE_CONTINUE.equals(intent.getAction())) idleTouch();
+        }
+    };
+
+    /** Vòng kiểm tra: cộng giờ video đang phát, tới hạn thì báo rồi dừng (xem IdleStop). */
+    private final Runnable idleTick = new Runnable() {
+        @Override
+        public void run() {
+            boolean playing = currentId != null && isPlayingNow();
+            int event = idleStop.tick(SystemClock.elapsedRealtime(), playing);
+            if (event == IdleStop.STOP) stopForIdle();
+            else if (event == IdleStop.CANCEL) hideIdleWarning(true);
+            else if (idleStop.warning()) syncIdleWarning();
+            handler.postDelayed(this, idleStop.delayMs());
+        }
+    };
+
+    /** Mọi lần chạm màn hình hoặc bấm phím trong app đều tính là còn người xem. */
+    @Override
+    public void onUserInteraction() {
+        super.onUserInteraction();
+        idleTouch();
+    }
+
+    /** Có người dùng tương tác: đếm lại từ 0, và bỏ lời nhắc nếu đang nhắc. */
+    private void idleTouch() {
+        if (idleStop != null && idleStop.touch()) hideIdleWarning(true);
+    }
+
+    /** Đang nhắc: trong app thì hiện thẻ trên video, ở app khác hoặc tắt màn hình thì hiện thông báo hệ thống. */
+    private void syncIdleWarning() {
+        if (!idleStop.warning()) return;
+        boolean inApp = resumed && currentId != null && playerScreen.getVisibility() == View.VISIBLE;
+        if (inApp) {
+            if (idleNotified) clearIdleNotification();
+            showIdleBanner();
+        } else {
+            hideIdleBanner();
+            if (!idleNotified) postIdleNotification(false);
+        }
+        float factor = idleStop.volumeFactor();
+        if (factor < 1f) applySleepFade(factor);
+    }
+
+    /** Thôi nhắc (có người chạm, hoặc video đã dừng): tắt thẻ, thông báo, trả âm lượng. */
+    private void hideIdleWarning(boolean restoreVolume) {
+        hideIdleBanner();
+        clearIdleNotification();
+        // Hẹn giờ ngủ thủ công cũng đang nhỏ dần thì để nó tự trả
+        if (restoreVolume && !(sleepMode == SLEEP_MINUTES && sleepLeftMs() <= SLEEP_FADE_MS)) restoreSleepVolume();
+    }
+
+    private void stopForIdle() {
+        hideIdleBanner();
+        stopPlaybackForSleep(false, "Đã dừng video vì phát " + sleepMinutesLabel(idleStopMinutes)
+                + " liên tục không chạm màn hình");
+        postIdleNotification(true);
+    }
+
+    private void buildIdleBanner() {
+        idleBanner = row(this);
+        idleBanner.setBackground(round(this, 0xE60B0F20, 16));
+        idleBanner.setPadding(dp(16), dp(10), dp(10), dp(10));
+        idleBanner.setMinimumWidth(dp(300));
+        idleBanner.setClickable(true); // nuốt chạm, không để lọt xuống lớp cử chỉ của video
+        LinearLayout texts = column(this);
+        TextView title = label(this, "Bạn còn xem không?", 16, TEXT);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        idleBannerText = label(this, "", 13, DIM);
+        texts.addView(title);
+        texts.addView(idleBannerText);
+        idleBanner.addView(texts, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView keep = pill(this, "Tiếp tục xem", ACCENT, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                idleTouch();
+            }
+        });
+        keep.setPadding(dp(16), 0, dp(16), 0);
+        LinearLayout.LayoutParams keepParams = new LinearLayout.LayoutParams(-2, dp(40));
+        keepParams.leftMargin = dp(12);
+        idleBanner.addView(keep, keepParams);
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        params.bottomMargin = dp(12);
+        idleBanner.setVisibility(View.GONE);
+        stage.addView(idleBanner, params);
+    }
+
+    private void showIdleBanner() {
+        if (idleBanner == null) return;
+        idleBannerText.setText("Video sẽ dừng sau " + time(idleStop.secondsLeft() * 1000));
+        // Xem dọc: sát đáy video. Toàn màn hình: trên giữa, để không đè hàng điều khiển nổi ở đáy
+        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) idleBanner.getLayoutParams();
+        int gravity = (fullscreen ? Gravity.TOP : Gravity.BOTTOM) | Gravity.CENTER_HORIZONTAL;
+        if (params.gravity != gravity) {
+            params.gravity = gravity;
+            params.topMargin = fullscreen ? dp(56) : 0;
+            params.bottomMargin = fullscreen ? 0 : dp(12);
+            idleBanner.setLayoutParams(params);
+        }
+        idleBanner.setVisibility(View.VISIBLE);
+    }
+
+    private void hideIdleBanner() {
+        if (idleBanner != null) idleBanner.setVisibility(View.GONE);
+    }
+
+    private void clearIdleNotification() {
+        idleNotified = false;
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null) nm.cancel(IDLE_NOTIFICATION_ID);
+    }
+
+    /** Thông báo hệ thống: {@code stopped} false là lời nhắc có nút Tiếp tục xem, true là "Đã dừng video". */
+    private void postIdleNotification(boolean stopped) {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            return; // chưa cho phép thông báo: video vẫn dừng đúng giờ
+        }
+        try {
+            nm.createNotificationChannel(new NotificationChannel(IDLE_CHANNEL_ID, "Nhắc dừng video khi ngủ quên",
+                    NotificationManager.IMPORTANCE_DEFAULT));
+            Intent open = new Intent(this, MainActivity.class);
+            open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            PendingIntent openPending = PendingIntent.getActivity(this, IDLE_NOTIFICATION_ID, open,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            String played = sleepMinutesLabel(idleStopMinutes);
+            Notification.Builder builder = new Notification.Builder(this, IDLE_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_play)
+                    .setContentIntent(openPending)
+                    .setAutoCancel(true)
+                    .setOnlyAlertOnce(true);
+            if (stopped) {
+                builder.setContentTitle("Đã dừng video")
+                        .setContentText("Phát " + played + " liên tục không chạm màn hình. Đã lưu vị trí xem.");
+            } else {
+                Intent keepIntent = new Intent(ACTION_IDLE_CONTINUE).setPackage(getPackageName());
+                PendingIntent keepPending = PendingIntent.getBroadcast(this, IDLE_NOTIFICATION_ID, keepIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                builder.setContentTitle("Bạn còn xem không?")
+                        .setContentText("Đã phát " + played + " liên tục mà không chạm màn hình. Video sẽ dừng sau 1 phút.")
+                        .addAction(new Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_play),
+                                "Tiếp tục xem", keepPending).build());
+            }
+            nm.notify(IDLE_NOTIFICATION_ID, builder.build());
+            idleNotified = !stopped;
+        } catch (RuntimeException ignored) {
+            // thông báo chỉ là phần thêm: lỗi hệ thống thì video vẫn dừng đúng giờ
+        }
+    }
+
+    /** Áp lại cài đặt tự dừng (đổi số phút, bật tắt): đếm lại từ đầu. */
+    private void applyIdleSettings() {
+        idleStop.setMinutes(idleStopOn ? idleStopMinutes : 0);
+        hideIdleWarning(true);
+    }
+
+    private void setIdleOn(boolean on) {
+        idleStopOn = on;
+        prefs.edit().putBoolean(KEY_IDLE_STOP_ON, on).apply();
+        applyIdleSettings();
+        refreshSettings();
+        toast(on ? "Tự dừng khi ngủ quên: BẬT (" + sleepMinutesLabel(idleStopMinutes) + ")"
+                : "Tự dừng khi ngủ quên: TẮT");
+    }
+
+    private void setIdleMinutes(int minutes) {
+        idleStopMinutes = IdleStop.clampMinutes(minutes);
+        idleStopOn = true;
+        prefs.edit().putBoolean(KEY_IDLE_STOP_ON, true).putInt(KEY_IDLE_STOP_MINUTES, idleStopMinutes).apply();
+        applyIdleSettings();
+        refreshSettings();
+        toast("Sẽ tự dừng khi phát " + sleepMinutesLabel(idleStopMinutes) + " liên tục mà không chạm màn hình");
+    }
+
+    private void askIdleMinutes() {
+        final List<String> labels = new ArrayList<String>();
+        final List<Integer> values = new ArrayList<Integer>(); // 0 là tắt, -2 là tự nhập, còn lại là số phút
+        labels.add("Tắt");
+        values.add(0);
+        int checked = idleStopOn ? -1 : 0;
+        for (int m : IdleStop.CHOICES) {
+            labels.add(sleepMinutesLabel(m) + (m == IdleStop.DEFAULT_MINUTES ? " (mặc định)" : ""));
+            values.add(m);
+            if (idleStopOn && m == idleStopMinutes) checked = values.size() - 1;
+        }
+        labels.add("Nhập số phút…");
+        values.add(-2);
+        new AlertDialog.Builder(this)
+                .setTitle("Tự dừng sau bao lâu?")
+                .setSingleChoiceItems(labels.toArray(new String[0]), checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        dialog.dismiss();
+                        int v = values.get(which);
+                        if (v == 0) setIdleOn(false);
+                        else if (v == -2) askIdleCustom();
+                        else setIdleMinutes(v);
+                    }
+                })
+                .setNegativeButton("Đóng", null)
+                .show();
+    }
+
+    private void askIdleCustom() {
+        final EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        input.setHint("Số phút (" + IdleStop.MIN_MINUTES + " đến " + IdleStop.MAX_MINUTES + ")");
+        input.setSingleLine(true);
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setPadding(dp(20), dp(8), dp(20), 0);
+        wrap.addView(input);
+        new AlertDialog.Builder(this)
+                .setTitle("Tự dừng sau bao nhiêu phút?")
+                .setView(wrap)
+                .setPositiveButton("Đặt", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        int minutes = IdleStop.parseMinutes(input.getText().toString());
+                        if (minutes < 0) {
+                            toast("Hãy nhập số phút từ " + IdleStop.MIN_MINUTES + " đến " + IdleStop.MAX_MINUTES);
+                            return;
+                        }
+                        setIdleMinutes(minutes);
+                    }
+                })
+                .setNegativeButton("Hủy", null)
+                .show();
+    }
+
+    // ---------------------------------------------------------------- màn hình Cài đặt (nút bánh răng)
+
+    private boolean settingsOpen() {
+        return settingsScreen != null && settingsScreen.getVisibility() == View.VISIBLE;
+    }
+
+    private void showSettings() {
+        refreshSettings();
+        settingsScroll.scrollTo(0, 0);
+        settingsScreen.setVisibility(View.VISIBLE);
+    }
+
+    private void hideSettings() {
+        if (settingsScreen != null) settingsScreen.setVisibility(View.GONE);
+    }
+
+    private LinearLayout buildSettings() {
+        LinearLayout screen = column(this);
+        screen.setBackground(new GlassBackground());
+        screen.setClickable(true); // nuốt chạm, không cho lọt xuống trang chủ phía sau
+
+        LinearLayout top = row(this);
+        top.setPadding(dp(14), dp(14), dp(14), dp(6));
+        top.addView(icon(this, R.drawable.ic_back, PANEL, "Quay lại", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hideSettings();
+            }
+        }), size(this, 40, 40, 0));
+        TextView title = label(this, "Cài đặt", 22, TEXT);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        top.addView(title, size(this, -2, -2, 12));
+        screen.addView(top);
+
+        settingsScroll = new ScrollView(this);
+        settingsScroll.setVerticalScrollBarEnabled(false);
+        LinearLayout content = column(this);
+        content.setPadding(dp(14), dp(6), dp(14), dp(24));
+        settingsScroll.addView(content, new FrameLayout.LayoutParams(-1, -2));
+        screen.addView(settingsScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        content.addView(settingsSection("NGỦ QUÊN"));
+        LinearLayout sleepCard = settingsCard();
+        setIdleSwitch = new ToggleSwitch(this);
+        setIdleRow = settingsRow("Tự dừng khi ngủ quên",
+                "Video phát liên tục mà không chạm màn hình thì báo rồi dừng. Chỉ đếm giờ video đang phát.",
+                setIdleSwitch, new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        setIdleOn(!idleStopOn);
+                    }
+                });
+        sleepCard.addView(setIdleRow);
+        sleepCard.addView(settingsDivider());
+        setIdleValue = label(this, "", 15, DIM);
+        setMinutesRow = settingsRow("Dừng sau", null, setIdleValue, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                askIdleMinutes();
+            }
+        });
+        sleepCard.addView(setMinutesRow);
+        content.addView(sleepCard, settingsCardParams());
+
+        content.addView(settingsSection("PHÁT VIDEO"));
+        LinearLayout playCard = settingsCard();
+        setAutoNextSwitch = new ToggleSwitch(this);
+        setAutoNextRow = settingsRow("Tự phát video tiếp theo", null, setAutoNextSwitch, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleAutoNext();
+                refreshSettings();
+            }
+        });
+        playCard.addView(setAutoNextRow);
+        playCard.addView(settingsDivider());
+        setBgSwitch = new ToggleSwitch(this);
+        setBgRow = settingsRow("Chạy nền YouTube", null, setBgSwitch, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleYtBackgroundPlay();
+                refreshSettings();
+            }
+        });
+        playCard.addView(setBgRow);
+        content.addView(playCard, settingsCardParams());
+
+        content.addView(settingsSection("THƯ VIỆN"));
+        LinearLayout libraryCard = settingsCard();
+        setGroupSwitch = new ToggleSwitch(this);
+        setGroupRow = settingsRow("Gộp các tập cùng bộ phim", null, setGroupSwitch, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleLibraryGroup();
+                refreshSettings();
+            }
+        });
+        libraryCard.addView(setGroupRow);
+        content.addView(libraryCard, settingsCardParams());
+
+        content.addView(settingsSection("ỨNG DỤNG"));
+        LinearLayout appCard = settingsCard();
+        appCard.addView(settingsRow("Sao lưu", null, label(this, "›", 22, DIM), new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                askBackup();
+            }
+        }));
+        appCard.addView(settingsDivider());
+        setUpdateValue = label(this, "", 15, DIM);
+        appCard.addView(settingsRow("Cập nhật", null, setUpdateValue, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Updater.check(MainActivity.this, true);
+            }
+        }));
+        content.addView(appCard, settingsCardParams());
+
+        TextView note = label(this, "Mặc định: tự dừng BẬT, " + IdleStop.DEFAULT_MINUTES + " phút.", 13, DIM);
+        note.setPadding(dp(6), 0, 0, 0);
+        content.addView(note);
+        return screen;
+    }
+
+    private TextView settingsSection(String text) {
+        TextView view = label(this, text, 12, DIM);
+        view.setTypeface(Typeface.DEFAULT_BOLD);
+        view.setLetterSpacing(0.08f);
+        view.setPadding(dp(6), dp(12), 0, dp(6));
+        return view;
+    }
+
+    private LinearLayout settingsCard() {
+        LinearLayout card = column(this);
+        card.setBackground(round(this, PANEL, 16));
+        return card;
+    }
+
+    private LinearLayout.LayoutParams settingsCardParams() {
+        return new LinearLayout.LayoutParams(-1, -2);
+    }
+
+    private View settingsDivider() {
+        View line = new View(this);
+        line.setBackgroundColor(0x30FFFFFF);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, 1);
+        params.leftMargin = dp(16);
+        params.rightMargin = dp(16);
+        line.setLayoutParams(params);
+        return line;
+    }
+
+    /** Một hàng cài đặt: tên (và dòng giải thích) bên trái, công tắc hoặc giá trị bên phải; cả hàng là vùng bấm. */
+    private LinearLayout settingsRow(String title, String description, View right, View.OnClickListener click) {
+        LinearLayout line = row(this);
+        line.setPadding(dp(16), dp(12), dp(16), dp(12));
+        line.setMinimumHeight(dp(56));
+        line.setBackground(pressable(this, Color.TRANSPARENT, 16));
+        LinearLayout texts = column(this);
+        texts.addView(label(this, title, 17, TEXT));
+        if (description != null) {
+            TextView detail = label(this, description, 13, DIM);
+            detail.setPadding(0, dp(3), 0, 0);
+            texts.addView(detail);
+        }
+        line.addView(texts, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams rightParams = new LinearLayout.LayoutParams(-2, -2);
+        rightParams.leftMargin = dp(12);
+        line.addView(right, rightParams);
+        line.setOnClickListener(click);
+        return line;
+    }
+
+    /** Đọc lại trạng thái hiện tại vào màn hình Cài đặt (gọi lúc mở và sau mỗi lần đổi). */
+    private void refreshSettings() {
+        if (settingsScreen == null) return;
+        setIdleSwitch.setChecked(idleStopOn);
+        setIdleValue.setText(sleepMinutesLabel(idleStopMinutes) + "   ›");
+        setMinutesRow.setAlpha(idleStopOn ? 1f : 0.5f);
+        setAutoNextSwitch.setChecked(autoNext);
+        setBgSwitch.setChecked(ytBgPlayEnabled);
+        setGroupSwitch.setChecked(libraryGroupEnabled);
+        describeSwitchRow(setIdleRow, "Tự dừng khi ngủ quên", idleStopOn);
+        describeSwitchRow(setAutoNextRow, "Tự phát video tiếp theo", autoNext);
+        describeSwitchRow(setBgRow, "Chạy nền YouTube", ytBgPlayEnabled);
+        describeSwitchRow(setGroupRow, "Gộp các tập cùng bộ phim", libraryGroupEnabled);
+        String ver = Updater.currentVersionName(this);
+        String verLabel = ver.startsWith("v") || ver.startsWith("V") ? ver : "v" + ver;
+        boolean hasUpdate = updateAvailableTag != null;
+        setUpdateValue.setText((hasUpdate ? "Có bản mới " + updateAvailableTag : verLabel) + "   ›");
+        setUpdateValue.setTextColor(hasUpdate ? 0xFFB9A6FF : DIM);
+    }
+
+    private static void describeSwitchRow(View row, String title, boolean on) {
+        row.setContentDescription(title + (on ? ", đang bật" : ", đang tắt"));
+    }
+
+    private void toggleLibraryGroup() {
+        libraryGroupEnabled = !libraryGroupEnabled;
+        prefs.edit().putBoolean(KEY_LIBRARY_GROUP, libraryGroupEnabled).apply();
+        refreshLibrary();
     }
 
     // ---------------------------------------------------------------- hẹn giờ ngủ
@@ -2971,6 +3449,11 @@ public class MainActivity extends Activity {
 
     /** Hết giờ hoặc hết video: dừng phát, lưu mốc, tắt thông báo nền để máy được ngủ. */
     private void fireSleep(boolean atEnd) {
+        stopPlaybackForSleep(atEnd, atEnd ? "Video đã hết, đã dừng theo hẹn giờ" : "Hết giờ hẹn, đã dừng video");
+    }
+
+    /** Phần dừng chung của hẹn giờ ngủ và tự dừng khi ngủ quên. */
+    private void stopPlaybackForSleep(boolean atEnd, String message) {
         if (usingYtWeb) {
             ytWebUserPaused = true;
             evalYtJs("var v=document.querySelector('video');if(v)v.pause();");
@@ -2990,7 +3473,7 @@ public class MainActivity extends Activity {
             handler.removeCallbacks(bgKeepAliveRunnable);
             if (usingYtWeb && ytWebPlayer != null) ytWebPlayer.onPause();
         }
-        toast(atEnd ? "Video đã hết, đã dừng theo hẹn giờ" : "Hết giờ hẹn, đã dừng video");
+        toast(message);
     }
 
     private final Runnable sleepTick = new Runnable() {
@@ -3910,6 +4393,7 @@ public class MainActivity extends Activity {
         if (speedButton != null) speedButton.setText(speedButtonText());
         titleLabel.setText(FbExtractor.cleanTitle(item.title));
         updateIntroButton();
+        hideSettings();
         homeScreen.setVisibility(View.GONE);
         playerScreen.setVisibility(View.VISIBLE);
         setControlsVisible(true);
@@ -4732,6 +5216,7 @@ public class MainActivity extends Activity {
     }
 
     private void togglePlay() {
+        idleTouch();
         if (!ready) return;
         if (usingYtWeb) {
             if (ytWebPlaying) {
@@ -5046,7 +5531,7 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** Hàng chọn Chưa xong, Đã xong, Gộp bộ phim, và nút dọn các video đã xem xong; chỉ hiện khi mũi tên ▼ đã mở. */
+    /** Hàng chọn Chưa xong, Đã xong, và nút dọn các video đã xem xong; chỉ hiện khi mũi tên ▼ đã mở. */
     private void addLibraryFilterBar(final List<Store.Item> filtered, String platformName) {
         if (!libraryFiltersOpen) return;
         int unfinished = 0;
@@ -5058,16 +5543,6 @@ public class MainActivity extends Activity {
         LinearLayout chips = row(this);
         chips.addView(filterChip("Chưa xong (" + unfinished + ")", LibraryFilter.UNFINISHED), size(this, -2, 34, 0));
         chips.addView(filterChip("Đã xong (" + finished.size() + ")", LibraryFilter.FINISHED), size(this, -2, 34, 6));
-        TextView groupChip = pill(this, "Gộp bộ phim: " + (libraryGroupEnabled ? "Bật" : "Tắt"),
-                libraryGroupEnabled ? PANEL_HI : PANEL, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                libraryGroupEnabled = !libraryGroupEnabled;
-                prefs.edit().putBoolean(KEY_LIBRARY_GROUP, libraryGroupEnabled).apply();
-                refreshLibrary();
-            }
-        });
-        chips.addView(groupChip, size(this, -2, 34, 14));
         HorizontalScrollView scroller = new HorizontalScrollView(this);
         scroller.setHorizontalScrollBarEnabled(false);
         scroller.addView(chips);
