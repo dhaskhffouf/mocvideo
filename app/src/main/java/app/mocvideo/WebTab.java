@@ -64,7 +64,6 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.security.SecureRandom;
-import java.net.URLEncoder;
 import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -89,7 +88,8 @@ final class WebTab extends LinearLayout {
             K_GUARD = "nav_guard", K_HISTORY = "history", K_HISTORY_ON = "history_on", K_PLAYER_TOUCH = "player_touch",
             HIDE_PREFIX = "hide:", K_SHORTCUTS = "shortcuts", K_BOOKMARKS = "bookmarks",
             K_DOH_ON = "doh_on", K_DOH_PROVIDER = "doh_provider", K_DOH_CUSTOM = "doh_custom",
-            K_BANNER_ON = "banner_on", K_BANNER_CHECK = "banner_check", K_BANNER_CACHE = "banner_cache";
+            K_BANNER_ON = "banner_on", K_BANNER_CHECK = "banner_check", K_BANNER_CACHE = "banner_cache",
+            K_ENGINE_CUSTOM = "engine_custom", K_TIP_HOME = "tip_home";
     /** Danh sách thương hiệu cá độ mới nhất, nằm cùng file với bản đi kèm app. Chưa có trên main thì tải sẽ bị bỏ qua. */
     private static final String BRANDS_URL =
             "https://raw.githubusercontent.com/dhaskhffouf/mocvideo/main/app/src/main/assets/banner_brands.txt";
@@ -126,7 +126,7 @@ final class WebTab extends LinearLayout {
     private ImageView shieldIcon, navStar;
     private View navBack, navForward;
     private ScrollView homePage;
-    private LinearLayout homeTopRow, bottomBar, shortcutsGrid;
+    private LinearLayout homeTopRow, bottomBar, shortcutsGrid, tipBox;
     private boolean shortcutsEditing;
     private final Set<Integer> homeTabs = new HashSet<Integer>(); // tab đang ở trang chủ trình duyệt
     private final AtomicInteger totalBlocked = new AtomicInteger(); // số đã chặn từ lúc mở app
@@ -285,7 +285,7 @@ final class WebTab extends LinearLayout {
         updateNav();
     }
 
-    /** Hàng trên của trang chủ trình duyệt: số đã chặn, Thư viện, về Mốc Video. Chỉ hiện khi đang ở trang chủ. */
+    /** Hàng trên của trang chủ trình duyệt: số đã chặn và Thư viện. Chỉ hiện khi đang ở trang chủ. Về Mốc Video dùng nút ở thanh dưới. */
     private void buildHomeTopRow() {
         homeTopRow = row(activity);
         homeTopRow.setPadding(dp(activity, 12), dp(activity, 8), dp(activity, 12), dp(activity, 4));
@@ -307,16 +307,6 @@ final class WebTab extends LinearLayout {
         });
         library.setTextSize(13);
         homeTopRow.addView(library, size(activity, -2, 36, 8));
-        homeTopRow.addView(new View(activity), new LinearLayout.LayoutParams(0, 1, 1));
-        TextView exit = pill(activity, "Mốc Video", ACCENT, new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                host.exitBrowser();
-            }
-        });
-        exit.setTextSize(13);
-        exit.setTypeface(Typeface.DEFAULT_BOLD);
-        homeTopRow.addView(exit, size(activity, -2, 36, 0));
         addView(homeTopRow);
     }
 
@@ -413,6 +403,38 @@ final class WebTab extends LinearLayout {
         // (đã bỏ nút ⋮: mọi mục của menu cũ nằm trong Cài đặt trình duyệt)
         bottomBar.addView(bar);
 
+        // Hướng dẫn lần đầu: bong bóng nằm ngay trên hàng điều hướng, mũi tên chỉ xuống nút Mốc Video
+        tipBox = column(activity);
+        tipBox.setVisibility(View.GONE);
+        LinearLayout bubble = column(activity);
+        bubble.setBackground(round(activity, ACCENT, 16));
+        bubble.setPadding(dp(activity, 14), dp(activity, 10), dp(activity, 10), dp(activity, 10));
+        bubble.addView(label(activity, "Muốn về Facebook hoặc YouTube thì bấm vào nút Mốc Video ở dưới.", 14, TEXT),
+                new LinearLayout.LayoutParams(-1, -2));
+        TextView gotIt = pill(activity, "Đã hiểu", 0x33ffffff, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dismissTip();
+            }
+        });
+        gotIt.setTextSize(13);
+        LinearLayout.LayoutParams gotParams = size(activity, -2, 34, 0);
+        gotParams.gravity = Gravity.END;
+        gotParams.topMargin = dp(activity, 8);
+        bubble.addView(gotIt, gotParams);
+        tipBox.addView(bubble, new LinearLayout.LayoutParams(-1, -2));
+        // nút Mốc Video là ô thứ 5 trong 6 ô bằng nhau, nên mũi tên nằm ở ô thứ 5: tỉ lệ 4 : 1 : 1
+        LinearLayout arrowRow = row(activity);
+        arrowRow.addView(new View(activity), new LinearLayout.LayoutParams(0, 1, 4));
+        TextView arrow = label(activity, "▼", 16, ACCENT);
+        arrow.setGravity(Gravity.CENTER);
+        arrowRow.addView(arrow, new LinearLayout.LayoutParams(0, -2, 1));
+        arrowRow.addView(new View(activity), new LinearLayout.LayoutParams(0, 1, 1));
+        tipBox.addView(arrowRow, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams tipParams = new LinearLayout.LayoutParams(-1, -2);
+        tipParams.setMargins(dp(activity, 8), dp(activity, 4), dp(activity, 8), 0);
+        bottomBar.addView(tipBox, tipParams);
+
         LinearLayout nav = row(activity);
         nav.setBackground(round(activity, PANEL, 24));
         final ImageView[] starHolder = new ImageView[1];
@@ -443,6 +465,13 @@ final class WebTab extends LinearLayout {
             }
         }, starHolder), new LinearLayout.LayoutParams(0, -1, 1));
         navStar = starHolder[0];
+        nav.addView(navItem(R.drawable.ic_play, 0, "Mốc Video", new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dismissTip();
+                host.exitBrowser();
+            }
+        }, null), new LinearLayout.LayoutParams(0, -1, 1));
         nav.addView(navItem(R.drawable.ic_settings, 0, "Cài đặt", new OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -453,6 +482,17 @@ final class WebTab extends LinearLayout {
         navParams.setMargins(dp(activity, 8), dp(activity, 2), dp(activity, 8), dp(activity, 4));
         bottomBar.addView(nav, navParams);
         addView(bottomBar);
+    }
+
+    /** Hiện hướng dẫn nếu chưa xem lần nào (và không đang khóa). */
+    private void maybeShowTip() {
+        if (!locked && !prefs.getBoolean(K_TIP_HOME, false)) tipBox.setVisibility(View.VISIBLE);
+    }
+
+    /** Tắt bong bóng và nhớ là đã xem. */
+    private void dismissTip() {
+        tipBox.setVisibility(View.GONE);
+        prefs.edit().putBoolean(K_TIP_HOME, true).apply();
     }
 
     /** Một nút của thanh điều hướng dưới: biểu tượng và tên. iconOut (nếu có) nhận ImageView để đổi biểu tượng sau. */
@@ -1198,6 +1238,7 @@ final class WebTab extends LinearLayout {
             setVisibility(View.VISIBLE);
             applyDns();
             refreshBrandsIfDue();
+            maybeShowTip();
             if (locked) promptUnlock();
             else web.onResume();
             if (!lock.isEnabled() && !prefs.getBoolean(K_ASKED, false)) {
@@ -1767,15 +1808,8 @@ final class WebTab extends LinearLayout {
     }
 
     private String searchUrl(String query) {
-        String q;
-        try {
-            q = URLEncoder.encode(query, "UTF-8");
-        } catch (Exception e) {
-            q = query;
-        }
-        return "google".equals(prefs.getString(K_ENGINE, "ddg"))
-                ? "https://www.google.com/search?q=" + q
-                : "https://duckduckgo.com/?q=" + q;
+        return SearchEngines.searchUrl(prefs.getString(K_ENGINE, SearchEngines.DEFAULT_ID),
+                prefs.getString(K_ENGINE_CUSTOM, ""), query);
     }
 
     private void showAddress(String url) {
@@ -1911,6 +1945,7 @@ final class WebTab extends LinearLayout {
         updateNav();
         updateStatus();
         hideKeyboard();
+        if (shown) maybeShowTip();
     }
 
     /** Hiện hộp thoại và nhớ lại để lockNow() đóng được. */
@@ -2275,15 +2310,14 @@ final class WebTab extends LinearLayout {
                 web.reload();
             }
         });
-        final boolean google = "google".equals(prefs.getString(K_ENGINE, "ddg"));
-        addCardRow("Công cụ tìm kiếm", "Dùng khi gõ từ khóa ở thanh địa chỉ", google ? "Google" : "DuckDuckGo", new Runnable() {
-            @Override
-            public void run() {
-                prefs.edit().putString(K_ENGINE, google ? "ddg" : "google").apply();
-                toast("Đã đổi sang " + (google ? "DuckDuckGo" : "Google"));
-                settingsChanged();
-            }
-        });
+        addCardRow("Công cụ tìm kiếm", "Dùng khi gõ từ khóa ở thanh địa chỉ",
+                SearchEngines.labelFor(prefs.getString(K_ENGINE, SearchEngines.DEFAULT_ID), prefs.getString(K_ENGINE_CUSTOM, "")),
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        showSearchEngines();
+                    }
+                });
         final boolean guard = guardOn();
         addSwitchRow("Chặn nhảy trang", "Không cho trang tự mở cửa sổ lạ", guard, new Runnable() {
             @Override
@@ -2410,6 +2444,16 @@ final class WebTab extends LinearLayout {
             });
         }
 
+        addSection("KHÁC");
+        addCardRow("Xem lại hướng dẫn", "Cách quay về Facebook, YouTube", "Xem", new Runnable() {
+            @Override
+            public void run() {
+                prefs.edit().putBoolean(K_TIP_HOME, false).apply();
+                hideSettingsPage();
+                maybeShowTip();
+            }
+        });
+
         TextView footer = label(activity, "Cài đặt chung của app (tự dừng khi ngủ quên...) nằm ở nút bánh răng trên trang chủ Mốc Video.", 12, DIM);
         footer.setGravity(Gravity.CENTER);
         footer.setPadding(dp(activity, 8), dp(activity, 24), dp(activity, 8), 0);
@@ -2526,6 +2570,77 @@ final class WebTab extends LinearLayout {
                 if (!destroyed) web.reload();
             }
         }, 400);
+    }
+
+    private void showSearchEngines() {
+        final String custom = prefs.getString(K_ENGINE_CUSTOM, "");
+        String use = SearchEngines.effectiveId(prefs.getString(K_ENGINE, SearchEngines.DEFAULT_ID), custom);
+        String[] names = {
+                "DuckDuckGo",
+                "Google",
+                SearchEngines.isValidTemplate(custom) ? "Tự nhập: " + SearchEngines.hostOf(custom) : "Tự nhập..."
+        };
+        int checked = SearchEngines.GOOGLE.equals(use) ? 1 : SearchEngines.CUSTOM.equals(use) ? 2 : 0;
+        showDialog(new AlertDialog.Builder(activity)
+                .setTitle("Công cụ tìm kiếm")
+                .setSingleChoiceItems(names, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        dialog.dismiss();
+                        if (which == 2) {
+                            showCustomEngineDialog();
+                            return;
+                        }
+                        String id = which == 1 ? SearchEngines.GOOGLE : SearchEngines.DUCK;
+                        prefs.edit().putString(K_ENGINE, id).apply();
+                        toast("Đã đổi sang " + SearchEngines.labelFor(id, ""));
+                        settingsChanged();
+                    }
+                })
+                .setNegativeButton("Đóng", null)
+                .create());
+    }
+
+    private void showCustomEngineDialog() {
+        LinearLayout box = column(activity);
+        box.setPadding(dp(activity, 20), dp(activity, 8), dp(activity, 20), 0);
+        final EditText field = new EditText(activity);
+        field.setHint("https://www.bing.com/search?q=%s");
+        field.setSingleLine(true);
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        field.setText(prefs.getString(K_ENGINE_CUSTOM, ""));
+        box.addView(field);
+        TextView hint = label(activity, "Dán link trang kết quả tìm kiếm của trang bạn muốn dùng, đổi từ khóa trong link thành %s. "
+                + "Phải bắt đầu bằng https://. Ví dụ: https://www.bing.com/search?q=%s", 12, DIM);
+        hint.setPadding(0, dp(activity, 6), 0, 0);
+        box.addView(hint);
+        final AlertDialog dialog = new AlertDialog.Builder(activity)
+                .setTitle("Công cụ tìm kiếm tự nhập")
+                .setView(box)
+                .setNegativeButton("Hủy", null)
+                .setPositiveButton("Lưu", null)
+                .create();
+        dialog.setOnShowListener(new DialogInterface.OnShowListener() {
+            @Override
+            public void onShow(DialogInterface d) {
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(new OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        String template = field.getText().toString().trim();
+                        if (!SearchEngines.isValidTemplate(template)) {
+                            toast("Link chưa đúng: cần bắt đầu bằng https://, có tên miền và có chữ %s thay cho từ khóa (tối đa "
+                                    + SearchEngines.MAX_LENGTH + " ký tự)");
+                            return;
+                        }
+                        prefs.edit().putString(K_ENGINE, SearchEngines.CUSTOM).putString(K_ENGINE_CUSTOM, template).apply();
+                        toast("Đã đổi sang " + SearchEngines.hostOf(template));
+                        dialog.dismiss();
+                        settingsChanged();
+                    }
+                });
+            }
+        });
+        showDialog(dialog);
     }
 
     private void showDnsProviders() {

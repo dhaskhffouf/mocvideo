@@ -1251,6 +1251,8 @@ public class MainActivity extends Activity {
         sleepButton.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_moon, 0, 0, 0);
         sleepButton.setPadding(dp(10), 0, dp(12), 0);
         topBar.addView(sleepButton, size(this, -2, 36, 8));
+        // Đã có "tự dừng khi ngủ quên" nên ẩn nút hẹn giờ thủ công. Phần code hẹn giờ vẫn giữ nguyên bên dưới.
+        sleepButton.setVisibility(View.GONE);
         screen.addView(topBar);
 
         stage = new FrameLayout(this);
