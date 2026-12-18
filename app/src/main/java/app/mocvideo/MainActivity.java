@@ -352,6 +352,9 @@ public class MainActivity extends Activity {
     private Bitmap cardArt;
     private String cardArtId, cardMetaKey;
     private long lastCardAt = -1;
+    // Sau khi bỏ qua quảng cáo YouTube: tự phát lại nếu trang để video dừng; adLabelShown = dòng chữ "đang bỏ qua" còn trên màn hình
+    private final AdResume adResume = new AdResume();
+    private boolean adLabelShown;
     private final java.util.HashSet<String> cardArtAsked = new java.util.HashSet<String>();
     private final java.util.Set<String> thumbBusy = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
     private int openSequence, sourceSequence;
@@ -1694,6 +1697,8 @@ public class MainActivity extends Activity {
         ytWebDurMs = 0;
         ytWebPlaying = false;
         ytWebUserPaused = false;
+        adResume.reset();
+        adLabelShown = false;
         ytWebSeekApplied = false;
         ytPauseSeen = 0;
         ytSelectedQuality = "auto";
@@ -1718,6 +1723,10 @@ public class MainActivity extends Activity {
         showLoading(true);
     }
 
+    private String ytPlayingLabel() {
+        return "Đang phát YouTube (" + (YtExtractor.isLoggedIn() ? "đã đăng nhập" : "chế độ chuẩn") + ")";
+    }
+
     private void pollYtWebState() {
         if (!usingYtWeb || ytWebPlayer == null) return;
         injectYtBgSpoofJs();
@@ -1732,7 +1741,11 @@ public class MainActivity extends Activity {
                 + "  if (!v) return '';"
                 + "  " + JS_PAUSE_HOOK
                 + "  " + endGuardJs()
-                + "  if (ad && v.duration && isFinite(v.duration)) { v.currentTime = v.duration; return JSON.stringify({ad:1}); }"
+                // Chỉ nhảy tới cuối khi đang là video quảng cáo. Nếu cờ quảng cáo còn sót mà video đã là video chính
+                // (thời lượng khớp với thời lượng đã biết) thì tuyệt đối không nhảy, kẻo đẩy video chính tới cuối.
+                + "  var mainDur = " + Math.max(0, ytWebDurMs) + ";"
+                + "  var isMain = mainDur > 0 && v.duration && isFinite(v.duration) && Math.abs(v.duration * 1000 - mainDur) < 1500;"
+                + "  if (ad && !isMain && v.duration && isFinite(v.duration)) { v.currentTime = v.duration; return JSON.stringify({ad:1}); }"
                 + "  var playBtn = document.querySelector('.ytp-large-play-button,button[aria-label*=\"Phát\"],button[aria-label*=\"Play\"]');"
                 + "  if (v.paused && playBtn && v.currentTime === 0) { try { playBtn.click(); } catch(e){} }"
                 + "  if (v.muted) v.muted = false;"
@@ -1762,6 +1775,8 @@ public class MainActivity extends Activity {
                     if (raw.isEmpty()) return;
                     JSONObject obj = new JSONObject(raw);
                     if (obj.optInt("ad", 0) == 1) {
+                        adResume.adSeen(SystemClock.elapsedRealtime());
+                        adLabelShown = true;
                         sourceLabel.setText("Đang bỏ qua quảng cáo…");
                         return;
                     }
@@ -1813,7 +1828,8 @@ public class MainActivity extends Activity {
                             if (!"auto".equals(ytSelectedQuality)) {
                                 applyYtQuality(ytSelectedQuality);
                             }
-                            sourceLabel.setText("Đang phát YouTube (" + (YtExtractor.isLoggedIn() ? "đã đăng nhập" : "chế độ chuẩn") + ")");
+                            sourceLabel.setText(ytPlayingLabel());
+                            adLabelShown = false;
                             if (autoPlay && !ytWebUserPaused) {
                                 evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
                                 autoPlay = false;
@@ -1831,6 +1847,16 @@ public class MainActivity extends Activity {
                     showLoading(!ready || obj.optBoolean("buf", false));
 
                     ytWebPosMs = cur;
+                    if (ready && adLabelShown) {
+                        adLabelShown = false; // quảng cáo đã qua: bỏ dòng chữ "đang bỏ qua"
+                        sourceLabel.setText(ytPlayingLabel());
+                    }
+                    if (ready && adResume.shouldResume(SystemClock.elapsedRealtime(), paused, ytWebUserPaused)) {
+                        // Trang để video chính dừng sau quảng cáo: bấm phát lại giúp người dùng
+                        lastPlayRequestAt = SystemClock.elapsedRealtime();
+                        evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
+                        diag("Vừa bỏ qua quảng cáo, video đang dừng nên tự phát lại");
+                    }
                     int pauseCount = obj.optInt("pc", 0);
                     if (pauseCount < ytPauseSeen) ytPauseSeen = 0; // trang vừa tải lại
                     if (pauseCount > ytPauseSeen) {
@@ -1884,6 +1910,8 @@ public class MainActivity extends Activity {
         resumeAt = 0;
         ytWebPosMs = 0;
         ytWebDurMs = 0;
+        adResume.reset();
+        adLabelShown = false;
         ytWebSeekApplied = true;
         Store.Item item = store.item(videoId);
         titleLabel.setText(FbExtractor.cleanTitle(item.title));
