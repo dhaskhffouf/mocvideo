@@ -129,6 +129,7 @@ public class MainActivity extends Activity {
     private static final String KEY_YT_BG_PLAY = "yt_background_play";
     private static final String KEY_AUTO_NEXT = "auto_next";
     private static final String KEY_LIBRARY_GROUP = "library_group";
+    private static final String KEY_YT_WARM = "yt_warm";
     private static final String KEY_IDLE_STOP_ON = "idle_stop_on";
     private static final String KEY_IDLE_STOP_MINUTES = "idle_stop_minutes";
     private static final String IDLE_CHANNEL_ID = "idle_stop";
@@ -218,7 +219,7 @@ public class MainActivity extends Activity {
     private LinearLayout idleBanner, settingsScreen;
     private TextView idleBannerText, setIdleValue, setUpdateValue, setYtAccountValue;
     private View settingsGearDot, setIdleRow, setMinutesRow, setAutoNextRow, setBgRow, setGroupRow;
-    private ToggleSwitch setIdleSwitch, setAutoNextSwitch, setBgSwitch, setGroupSwitch;
+    private ToggleSwitch setIdleSwitch, setAutoNextSwitch, setBgSwitch, setGroupSwitch, setWarmSwitch;
     private ScrollView settingsScroll;
     private static final long SLEEP_FADE_MS = 30000; // âm lượng nhỏ dần trong 30 giây cuối
     private boolean sleepFading;
@@ -383,6 +384,55 @@ public class MainActivity extends Activity {
     /** Nhật ký chẩn đoán của bản thử (xem ở Cài đặt, mục Nhật ký chẩn đoán). */
     private static final DiagLog DIAG_LOG = new DiagLog(60);
 
+    /** Thời gian mở video YouTube (bản thử): ghi riêng vì nhật ký chung bị dòng "chặn lệnh dừng" tràn rất nhanh. */
+    private static final DiagLog OPEN_LOG = new DiagLog(30);
+    private final OpenTimer openTimer = new OpenTimer();
+    /** Đã mở video YouTube nào kể từ lúc mở app chưa (để biết video đang đo có phải lần đầu không). */
+    private boolean ytOpenedSinceLaunch;
+    /** Khởi động sẵn WebView YouTube lúc mở app: bật hay tắt (bản chính thức luôn bật), và lúc đã chạy (0 = chưa). */
+    private boolean ytWarmEnabled = true;
+    private long ytWarmAt;
+    private static final String WARM_HTML = "<!doctype html><meta charset=\"utf-8\">"
+            + "<link rel=\"preconnect\" href=\"https://m.youtube.com\">"
+            + "<link rel=\"preconnect\" href=\"https://i.ytimg.com\">";
+
+    /**
+     * Sau khi app dựng xong thì cho WebView YouTube khởi động sẵn tiến trình trang và nối sẵn tới m.youtube.com,
+     * i.ytimg.com, để video YouTube đầu tiên không phải chờ phần này. Bỏ qua nếu người dùng đã mở video YouTube.
+     */
+    private final Runnable warmUpYt = new Runnable() {
+        @Override
+        public void run() {
+            if (!ytWarmEnabled || isFinishing() || ytWebPlayer == null || usingYtWeb || ytWarmAt != 0) return;
+            ytWarmAt = SystemClock.elapsedRealtime();
+            ytWebPlayer.loadDataWithBaseURL("https://m.youtube.com/", WARM_HTML, "text/html", "UTF-8", null);
+            openLog("Đã khởi động sẵn WebView YouTube");
+        }
+    };
+
+    /** Chỉ bản thử: ghi một dòng vào nhật ký thời gian mở video, không hiện thông báo nổi. */
+    private void openLog(String line) {
+        if (line == null || !Updater.isDemoBuild(this)) return;
+        OPEN_LOG.add(System.currentTimeMillis(), line);
+    }
+
+    private String warmNote(long now) {
+        if (!ytWarmEnabled) return "khởi động sẵn: tắt";
+        if (ytWarmAt == 0) return "khởi động sẵn: bật nhưng chưa kịp chạy";
+        return "khởi động sẵn: đã chạy " + OpenTimer.seconds(now - ytWarmAt) + " trước lúc bấm";
+    }
+
+    /** Đang đo thời gian mở video mà không còn mở nữa (đóng trình phát, chuyển sang video khác loại): ghi dòng bỏ dở. */
+    private void abandonOpenTimer() {
+        openLog(openTimer.abandon(SystemClock.elapsedRealtime()));
+    }
+
+    private void toggleYtWarm() {
+        ytWarmEnabled = !ytWarmEnabled;
+        prefs.edit().putBoolean(KEY_YT_WARM, ytWarmEnabled).apply();
+        toast(ytWarmEnabled ? "Bật khởi động sẵn, áp dụng từ lần mở app sau" : "Tắt khởi động sẵn, áp dụng từ lần mở app sau");
+    }
+
     /** Chỉ bản thử: báo lý do video tự dừng, tối đa một lần mỗi 3 giây (nhật ký thì ghi đủ). Bản chính thức không hiện gì. */
     private void diag(String reason) {
         if (!Updater.isDemoBuild(this)) return;
@@ -427,6 +477,7 @@ public class MainActivity extends Activity {
         ytBgPlayEnabled = prefs.getBoolean(KEY_YT_BG_PLAY, true);
         autoNext = prefs.getBoolean(KEY_AUTO_NEXT, true);
         libraryGroupEnabled = prefs.getBoolean(KEY_LIBRARY_GROUP, true);
+        ytWarmEnabled = prefs.getBoolean(KEY_YT_WARM, true);
         idleStopOn = prefs.getBoolean(KEY_IDLE_STOP_ON, true);
         idleStopMinutes = IdleStop.clampMinutes(prefs.getInt(KEY_IDLE_STOP_MINUTES, IdleStop.DEFAULT_MINUTES));
         idleStop = new IdleStop(idleStopOn ? idleStopMinutes : 0);
@@ -451,6 +502,7 @@ public class MainActivity extends Activity {
         if (!Downloader.anyRunning()) Downloader.delete(new File(getFilesDir(), "tmp"));
         showLastCrash();
         restoreUpdateState();
+        handler.postDelayed(warmUpYt, 1500); // đợi giao diện vẽ xong rồi mới khởi động sẵn, để không làm chậm lúc mở app
         if (state == null) {
             handleShare(getIntent());
             checkUpdateNow(true);
@@ -1589,6 +1641,7 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 if (usingYtWeb) {
+                    if (url != null && url.contains("/watch")) openTimer.mark(OpenTimer.PAGE_START, SystemClock.elapsedRealtime());
                     injectYtBgSpoofJs();
                     injectYtCleanPlayerJs();
                 }
@@ -1596,6 +1649,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                if (usingYtWeb && url != null && url.contains("/watch")) openTimer.mark(OpenTimer.PAGE_DONE, SystemClock.elapsedRealtime());
                 if (usingYtWeb && url != null && url.contains("youtube.com")) {
                     injectYtBgSpoofJs();
                     injectYtCleanPlayerJs();
@@ -1778,6 +1832,10 @@ public class MainActivity extends Activity {
             + "{window.__mocGP=Date.now()+300;e.target.pause();}},true);}";
 
     private void startYtWebPlayback(String videoId) {
+        long openNow = SystemClock.elapsedRealtime();
+        abandonOpenTimer(); // lần mở trước chưa kịp phát thì ghi là bỏ dở
+        openTimer.begin(openNow, !ytOpenedSinceLaunch, warmNote(openNow));
+        ytOpenedSinceLaunch = true;
         usingYtWeb = true;
         // Lần trước đã xem gần hết thì xem lại từ đầu
         Store.Item saved = store.item(currentId);
@@ -1820,6 +1878,7 @@ public class MainActivity extends Activity {
 
     private void pollYtWebState() {
         if (!usingYtWeb || ytWebPlayer == null) return;
+        openLog(openTimer.timeoutReport(SystemClock.elapsedRealtime(), 20000));
         injectYtBgSpoofJs();
         injectYtCleanPlayerJs();
 
@@ -1868,12 +1927,15 @@ public class MainActivity extends Activity {
                     if (raw.isEmpty()) return;
                     JSONObject obj = new JSONObject(raw);
                     if (obj.optInt("ad", 0) == 1) {
+                        openTimer.mark(OpenTimer.VIDEO_TAG, SystemClock.elapsedRealtime());
+                        openTimer.adSeen(SystemClock.elapsedRealtime());
                         adResume.adSeen(SystemClock.elapsedRealtime());
                         adLabelShown = true;
                         sourceLabel.setText("Đang bỏ qua quảng cáo…");
                         return;
                     }
                     if (isOtherYtVideo(obj.optString("id", ""))) return;
+                    openTimer.mark(OpenTimer.VIDEO_TAG, SystemClock.elapsedRealtime());
                     int cur = obj.optInt("cur", 0);
                     int dur = obj.optInt("dur", 0);
                     boolean paused = obj.optBoolean("paused", true);
@@ -1916,6 +1978,7 @@ public class MainActivity extends Activity {
                     if (readyState >= 2 || dur > 0) {
                         if (!ready) {
                             ready = true;
+                            openTimer.mark(OpenTimer.READY, SystemClock.elapsedRealtime());
                             onVideoReadyForRelated();
                             applyPlaybackSpeed();
                             if (!"auto".equals(ytSelectedQuality)) {
@@ -1979,6 +2042,7 @@ public class MainActivity extends Activity {
                         }
                     }
                     ytWebPlaying = !paused;
+                    if (ready && !paused && readyState >= 3) openLog(openTimer.finish(SystemClock.elapsedRealtime()));
                     if (!dragging) {
                         seekBar.setProgress(cur);
                         timeNow.setText(time(cur));
@@ -3102,6 +3166,7 @@ public class MainActivity extends Activity {
 
     /** Lúc chạy nền không có vòng cập nhật của màn hình, nên video mới tự được đánh dấu sẵn sàng khi đã có thời lượng. */
     private void markYtReadyInBackground() {
+        openTimer.cancel(); // chạy nền không còn thăm dò theo vòng như lúc đang xem, nên thôi đo
         ready = true;
         onVideoReadyForRelated();
         autoPlay = false;
@@ -3481,6 +3546,15 @@ public class MainActivity extends Activity {
         }));
         if (Updater.isDemoBuild(this)) {
             appCard.addView(settingsDivider());
+            setWarmSwitch = new ToggleSwitch(this);
+            appCard.addView(settingsRow("Khởi động sẵn YouTube", "Chỉ có ở bản thử, áp dụng từ lần mở app sau", setWarmSwitch, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    toggleYtWarm();
+                    refreshSettings();
+                }
+            }));
+            appCard.addView(settingsDivider());
             appCard.addView(settingsRow("Nhật ký chẩn đoán", "Chỉ có ở bản thử", label(this, "›", 22, DIM), new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -3499,6 +3573,8 @@ public class MainActivity extends Activity {
     /** Hộp thoại xem, sao chép và xóa nhật ký chẩn đoán (bản thử). */
     private void showDiagLog() {
         String text = DIAG_LOG.dump(java.util.TimeZone.getDefault());
+        String open = OPEN_LOG.dump(java.util.TimeZone.getDefault());
+        if (!open.isEmpty()) text = "THỜI GIAN MỞ YOUTUBE (mới nhất ở trên)\n" + open + (text.isEmpty() ? "" : "\n\nNHẬT KÝ KHÁC\n" + text);
         final String shown = text.isEmpty() ? "Chưa có dòng nào. Khi video bị dừng hoặc app tự xử lý, dòng chẩn đoán sẽ hiện ở đây." : text;
         TextView body = label(this, shown, 13, TEXT);
         body.setTextIsSelectable(true);
@@ -3520,6 +3596,7 @@ public class MainActivity extends Activity {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
                         DIAG_LOG.clear();
+                        OPEN_LOG.clear();
                     }
                 })
                 .setNegativeButton("Đóng", null)
@@ -3584,6 +3661,7 @@ public class MainActivity extends Activity {
         setAutoNextSwitch.setChecked(autoNext);
         setBgSwitch.setChecked(ytBgPlayEnabled);
         setGroupSwitch.setChecked(libraryGroupEnabled);
+        if (setWarmSwitch != null) setWarmSwitch.setChecked(ytWarmEnabled);
         describeSwitchRow(setIdleRow, "Tự dừng khi ngủ quên", idleStopOn);
         describeSwitchRow(setAutoNextRow, "Tự phát video tiếp theo", autoNext);
         describeSwitchRow(setBgRow, "Chạy nền YouTube", ytBgPlayEnabled);
@@ -4707,6 +4785,7 @@ public class MainActivity extends Activity {
             return;
         }
 
+        abandonOpenTimer();
         usingYtWeb = false;
         if (ytWebPlayer != null) ytWebPlayer.setVisibility(View.GONE);
         playingLocal = fileExists(item.file);
@@ -5480,6 +5559,7 @@ public class MainActivity extends Activity {
         holdBoost = false;
         showLoading(false);
 
+        abandonOpenTimer();
         usingYtWeb = false;
         ytWebPlaying = false;
         ytWebUserPaused = false;
