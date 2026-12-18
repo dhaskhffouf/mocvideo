@@ -1622,11 +1622,24 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 
+    /**
+     * Cờ chặn lệnh dừng của trang YouTube (xem {@link #JS_PAUSE_HOOK}): người dùng đang dừng thì 0, đang phát thì 1.
+     * Mọi lệnh app gửi vào trang đều mang cờ này đi cùng để cờ đổi cùng lúc với lệnh phát hoặc dừng. Nếu chờ
+     * vòng thăm dò (0,5 giây) mới cập nhật, lần bấm phát đầu sẽ bị lệnh dừng kế tiếp của YouTube lọt qua.
+     * Khi đang phát còn xóa hạn "app vừa ra lệnh dừng" (window.__mocAP, 2,5 giây) của lần bấm dừng liền trước,
+     * kẻo bấm dừng rồi phát nhanh thì lệnh dừng của YouTube vẫn lọt qua trong khoảng hạn đó. Lệnh dừng của app
+     * (đặt lại hạn ngay sau cờ này) vẫn đi qua bình thường.
+     */
+    static String blockFlagJs(boolean userPaused) {
+        return userPaused ? "window.__mocBlock=0;" : "window.__mocBlock=1;window.__mocAP=0;";
+    }
+
     private void evalYtJs(String js) {
         if (js.contains("pause()")) {
             lastAppPauseAt = SystemClock.elapsedRealtime(); // để bản thử biết lệnh dừng này do app gửi
             js = "window.__mocAP=Date.now()+2500;" + js; // cho phép lệnh dừng này đi qua móc chặn pause của trang
         }
+        js = blockFlagJs(ytWebUserPaused) + js;
         if (ytWebPlayer != null) {
             ytWebPlayer.evaluateJavascript(js, null);
         }
