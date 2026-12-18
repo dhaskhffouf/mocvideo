@@ -1,0 +1,15 @@
+{
+  "tokens": ["ok9", "fly88", "sc88", "w88", "bet365", "kubet"],
+  "host": [
+    ["ok9.com", true], ["www.ok9.com", true], ["ok9vn.net", true], ["ok99.vip", true], ["link-ok9.com", true],
+    ["sub.fly88.vip", true], ["FLY88.COM", true], ["sc88.xyz", true], ["dang-ky-w88.net", true], ["bet365.com", true],
+    ["book9.com", false], ["joke9.com", false], ["ok9x.com", false], ["notok9.com", false], ["okk9.com", false],
+    ["vnexpress.net", false], ["flyer88.com", false], ["w8.com", false], ["", false], ["phimflex.com", false],
+    ["kubet88.com", true], ["ok9vnn.com", false], ["ok9.", true]
+  ],
+  "text": [
+    ["/go/ok9", true], ["/img/sc88-banner.gif", true], ["?ref=fly88&x=1", true], ["OK9_Promo.PNG", true],
+    ["/tin-tuc/book9", false], ["photo9.jpg", false], ["banner.gif", false], ["", false], ["w88", true], ["w888", true],
+    ["/w8", false], ["bet365vn", true], ["a.b.c", false], ["ok9 vn", true], ["ok 9", false]
+  ]
+}

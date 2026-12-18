@@ -1,0 +1,45 @@
+# Danh sách thương hiệu cá độ / cờ bạc hay chạy banner quảng cáo trên web.
+# Trình duyệt Mốc Video ẩn banner, ảnh, khung quảng cáo nổi mà đích đến (link, ảnh, khung nhúng) chứa tên ở dưới.
+# Mỗi dòng một tên, viết thường, chỉ gồm chữ a-z và số, dài 3 đến 20 ký tự. Dòng bắt đầu bằng # là ghi chú.
+# Khớp theo "từ": ok9 khớp ok9.com, ok9vn.net, ok99.vip, link-ok9.com nhưng KHÔNG khớp book9.com hay joke9.com.
+# Muốn thêm tên mới: thêm một dòng ở đây. App tự tải bản mới nhất từ nhánh main trên GitHub mỗi ngày.
+ok9
+fly88
+sc88
+188bet
+12bet
+w88
+fb88
+m88
+789bet
+jun88
+new88
+hello88
+33win
+kubet
+77bet
+mb66
+go88
+sunwin
+hitclub
+8xbet
+v9bet
+i9bet
+f8bet
+11bet
+789club
+bk8
+vn88
+shbet
+king88
+one88
+qh88
+sin88
+lucky88
+rikvip
+18win
+bet365
+1xbet
+fun88
+sbobet
+dafabet

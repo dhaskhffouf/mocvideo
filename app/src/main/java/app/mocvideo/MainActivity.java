@@ -1186,11 +1186,6 @@ public class MainActivity extends Activity {
                 public void exitBrowser() {
                     closeBrowser();
                 }
-
-                @Override
-                public void openSettings() {
-                    showSettings();
-                }
             });
             browserScreen.addView(webTab, new FrameLayout.LayoutParams(-1, -1));
         }
