@@ -1605,6 +1605,23 @@ public class MainActivity extends Activity {
         return wv;
     }
 
+    /**
+     * Phần đuôi của dòng nhật ký chẩn đoán: trạng thái trang YouTube (do JS báo) cộng trạng thái phía app,
+     * để biết lúc bị dừng thì app ở trước hay nền, khung YouTube hiện hay ẩn, và chốt cuối video đang bật hay tắt.
+     */
+    private String diagState(String pageState) {
+        StringBuilder sb = new StringBuilder();
+        if (!pageState.isEmpty()) sb.append(" | trang: ").append(pageState);
+        sb.append(" | app: ").append(resumed ? "ở trước" : "ở nền");
+        if (ytWebPlayer != null) {
+            sb.append(", khung YT ").append(ytWebPlayer.getVisibility() == View.VISIBLE ? "hiện " : "ẩn ")
+                    .append(ytWebPlayer.getWidth()).append("x").append(ytWebPlayer.getHeight());
+        }
+        sb.append(", chốt cuối video ").append(wantEndGuard() ? "bật" : "tắt");
+        sb.append(", người dùng dừng ").append(ytWebUserPaused ? "có" : "không");
+        return sb.toString();
+    }
+
     private void evalYtJs(String js) {
         if (js.contains("pause()")) {
             lastAppPauseAt = SystemClock.elapsedRealtime(); // để bản thử biết lệnh dừng này do app gửi
@@ -1672,23 +1689,38 @@ public class MainActivity extends Activity {
 
     /**
      * Gài một lần trong trang YouTube: móc vào pause() của video.
-     * - Đếm số lần video bị dừng và nhớ ba dòng đầu của dấu vết gọi (cho thông báo chẩn đoán của bản thử).
+     * - Đếm số lần video bị dừng và nhớ sáu dòng đầu của dấu vết gọi (cho thông báo chẩn đoán của bản thử).
      * - Khi app đặt window.__mocBlock = 1 (người dùng không chủ động dừng) thì BỎ QUA lệnh pause do chính trang gọi
-     *   (YouTube hay tự dừng, ví dụ hỏi "Tiếp tục xem?"), trừ khi: app vừa ra lệnh dừng (window.__mocAP còn hạn),
-     *   đang chờ dừng cuối video (hẹn giờ), đang quảng cáo, hoặc video đã hết.
-     * Số lệnh bị chặn nằm ở window.__mocBK, dấu vết ở __mocBJ, nội dung hộp thoại đang hiện ở __mocBD.
+     *   (YouTube hay tự dừng), trừ khi: app vừa ra lệnh dừng (window.__mocAP còn hạn), chính chốt dừng cuối video
+     *   vừa ra lệnh (window.__mocGP còn hạn; chỉ cờ __mocSleepEnd bật thì KHÔNG đủ), đang quảng cáo, hoặc video
+     *   đã hết hay còn dưới 1,5 giây.
+     * Số lệnh bị chặn nằm ở window.__mocBK, dấu vết (6 dòng, đã rút gọn đường dẫn) ở __mocBJ, nội dung hộp thoại
+     * đang hiện ở __mocBD, trạng thái trang lúc đó ở __mocBS. Lệnh dừng được cho qua ghi "lý do: dấu vết" ở __mocPS.
      */
     static final String JS_PAUSE_HOOK =
             "if(!window.__mocPH){window.__mocPH=1;window.__mocPC=0;window.__mocBK=0;var op=HTMLMediaElement.prototype.pause;"
             + "var dlg=function(){try{var d=document.querySelector('yt-confirm-dialog-renderer,ytm-confirm-dialog-renderer,"
             + "tp-yt-paper-dialog,[role=\"dialog\"],[aria-modal=\"true\"]');"
             + "return d?String(d.innerText||d.textContent||'').replace(/\\s+/g,' ').trim().slice(0,100):'';}catch(e){return '';}};"
+            // Rút một dòng dấu vết: bỏ chữ "at" và đường dẫn dài, chỉ giữ tên hàm và tên tệp:dòng:cột
+            + "var sf=function(l){return String(l).replace(/^\\s*at\\s+/,'')"
+            + ".replace(/https?:\\/\\/[^\\/\\s)]+[^\\s)]*\\/([^\\/\\s)]*)/g,'$1').slice(0,80);};"
+            // Trạng thái trang lúc bị dừng: giá trị gốc của hidden/visibilityState (app đã giả lập nên phải lấy từ nguyên mẫu)
+            + "var ns=function(){try{var g=function(k){var d=Object.getOwnPropertyDescriptor(Document.prototype,k);"
+            + "return d&&d.get?d.get.call(document):'?';};"
+            + "var p=document.getElementById('movie_player');var v=document.querySelector('video');"
+            + "var r=v?v.getBoundingClientRect():{width:0,height:0};"
+            + "return 'vs='+g('visibilityState')+' focus='+(document.hasFocus()?1:0)+' win='+innerWidth+'x'+innerHeight"
+            + "+' vid='+Math.round(r.width)+'x'+Math.round(r.height)+' yt='+((p&&p.getPlayerState)?p.getPlayerState():'?');"
+            + "}catch(e){return '';}};"
             + "HTMLMediaElement.prototype.pause=function(){try{var now=Date.now();"
-            + "var st=String((new Error()).stack||'').split('\\n').slice(2,5).join(' | ').slice(0,200);"
-            + "var m=this;var ok=!window.__mocBlock||now<(window.__mocAP||0)||window.__mocSleepEnd||m.ended"
-            + "||(m.duration&&isFinite(m.duration)&&m.currentTime>=m.duration-1.5)||document.querySelector('.ad-showing');"
-            + "if(!ok){window.__mocBK++;window.__mocBJ=st;window.__mocBD=dlg();return;}"
-            + "window.__mocPAt=now;window.__mocPS=st;}catch(e){}"
+            + "var st=String((new Error()).stack||'').split('\\n').slice(2,8).map(sf).join(' < ').slice(0,500);"
+            + "var m=this;var why=!window.__mocBlock?'cờ chặn tắt':now<(window.__mocAP||0)?'app ra lệnh'"
+            + ":now<(window.__mocGP||0)?'chốt cuối video'"
+            + ":(m.ended||(m.duration&&isFinite(m.duration)&&m.currentTime>=m.duration-1.5))?'hết video'"
+            + ":document.querySelector('.ad-showing')?'quảng cáo':'';"
+            + "if(!why){window.__mocBK++;window.__mocBJ=st;window.__mocBD=dlg();window.__mocBS=ns();return;}"
+            + "window.__mocPAt=now;window.__mocPS=why+': '+st;window.__mocBS=ns();}catch(e){}"
             + "return op.apply(this,arguments);};"
             + "document.addEventListener('pause',function(){window.__mocPC++;"
             + "window.__mocPJ=(Date.now()-(window.__mocPAt||0)<1500)?(window.__mocPS||'js'):'';},true);}";
@@ -1727,9 +1759,10 @@ public class MainActivity extends Activity {
             "window.__mocSleepEnd=1;if(!window.__mocSleepHook){window.__mocSleepHook=1;"
             + "document.addEventListener('timeupdate',function(e){var t=e.target;"
             + "if(window.__mocSleepEnd&&t&&!t.paused&&t.duration&&isFinite(t.duration)&&t.duration-t.currentTime<0.4+0.5*(t.playbackRate||1)"
-            + "&&!document.querySelector('.ad-showing'))t.pause();},true);"
+            + "&&!document.querySelector('.ad-showing')){window.__mocGP=Date.now()+300;t.pause();}},true);"
             + "document.addEventListener('ended',function(e){"
-            + "if(window.__mocSleepEnd&&e.target.pause&&!document.querySelector('.ad-showing'))e.target.pause();},true);}";
+            + "if(window.__mocSleepEnd&&e.target.pause&&!document.querySelector('.ad-showing'))"
+            + "{window.__mocGP=Date.now()+300;e.target.pause();}},true);}";
 
     private void startYtWebPlayback(String videoId) {
         usingYtWeb = true;
@@ -1809,7 +1842,7 @@ public class MainActivity extends Activity {
                 + "  }"
                 + "  var p = document.getElementById('movie_player') || document.querySelector('.html5-video-player');"
                 + "  var qCur = (p && p.getPlaybackQuality) ? p.getPlaybackQuality() : '';"
-                + "  return JSON.stringify({id:id, buf:!v.paused && v.readyState < 3, cur:cur, dur:dur, paused:v.paused, ready:v.readyState, vw:v.videoWidth||0, vh:v.videoHeight||0, title:title, qCur:qCur, be:be, pc:window.__mocPC||0, pj:window.__mocPJ||'', bk:window.__mocBK||0, bj:window.__mocBJ||'', bd:window.__mocBD||'', cf:window.__mocCF||0, ct:window.__mocCT||'', hid:document.hidden?1:0, err:v.error?v.error.code:0});"
+                + "  return JSON.stringify({id:id, buf:!v.paused && v.readyState < 3, cur:cur, dur:dur, paused:v.paused, ready:v.readyState, vw:v.videoWidth||0, vh:v.videoHeight||0, title:title, qCur:qCur, be:be, pc:window.__mocPC||0, pj:window.__mocPJ||'', bk:window.__mocBK||0, bj:window.__mocBJ||'', bd:window.__mocBD||'', cf:window.__mocCF||0, ct:window.__mocCT||'', bs:window.__mocBS||'', hid:document.hidden?1:0, err:v.error?v.error.code:0});"
                 + "} catch(e) { return ''; }"
                 + "})();";
 
@@ -1910,7 +1943,8 @@ public class MainActivity extends Activity {
                         ytBlockSeen = blockCount;
                         String dialogText = obj.optString("bd", "");
                         diag("Đã chặn lệnh dừng từ YouTube (lần " + blockCount + "): " + obj.optString("bj", "")
-                                + (dialogText.isEmpty() ? "" : " | hộp thoại: " + dialogText));
+                                + (dialogText.isEmpty() ? "" : " | hộp thoại: " + dialogText)
+                                + diagState(obj.optString("bs", "")));
                     }
                     int confirmCount = obj.optInt("cf", 0);
                     if (confirmCount < ytConfirmSeen) ytConfirmSeen = 0;
@@ -1926,9 +1960,9 @@ public class MainActivity extends Activity {
                             String by = obj.optString("pj", "");
                             diag("YouTube bị dừng, " + (by.isEmpty()
                                     ? "không có lệnh pause nào từ JS: hệ thống hoặc trình phát tự dừng (mất âm thanh?)"
-                                    : "có lệnh pause từ trang: " + by)
+                                    : "lệnh pause từ trang, được cho qua vì " + by)
                                     + (obj.optInt("err", 0) != 0 ? ", lỗi video " + obj.optInt("err", 0) : "")
-                                    + (obj.optInt("hid", 0) == 1 ? ", trang đang bị ẩn" : ""));
+                                    + diagState(obj.optString("bs", "")));
                         }
                     }
                     ytWebPlaying = !paused;
