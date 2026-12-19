@@ -1,7 +1,9 @@
 package app.mocvideo;
 
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
 
@@ -24,13 +26,24 @@ final class AdTimeline {
     private long adStart;
     private long adEnd;
     private int segments;
+    private final List<Long> adLengths = new ArrayList<Long>(); // thời lượng của từng video quảng cáo (ms), theo thứ tự thấy
     private int tries;
     private long firstTry;
     private boolean stallReported;
 
-    /** Thăm dò thấy quảng cáo. Hai quảng cáo liền nhau (chưa kịp chạy lại video chính) được tính là một lần. */
+    /** Như {@link #adSeen(long, long, boolean, long)} khi chưa biết thời lượng video quảng cáo. */
     void adSeen(long now, long wallNow, boolean duringOpen) {
+        adSeen(now, wallNow, duringOpen, 0);
+    }
+
+    /**
+     * Thăm dò thấy quảng cáo. Hai quảng cáo liền nhau (chưa kịp chạy lại video chính) được tính là một lần.
+     *
+     * @param adDurMs thời lượng của video quảng cáo (ms), 0 nếu chưa biết
+     */
+    void adSeen(long now, long wallNow, boolean duringOpen, long adDurMs) {
         if (state == IDLE) {
+            adLengths.clear();
             atOpen = duringOpen;
             wallStart = wallNow;
             adStart = now;
@@ -40,6 +53,9 @@ final class AdTimeline {
             stallReported = false;
         } else if (state == AFTER_AD) {
             segments++;
+        }
+        if (adDurMs > 0 && (adLengths.isEmpty() || Math.abs(adLengths.get(adLengths.size() - 1) - adDurMs) > 500)) {
+            adLengths.add(adDurMs);
         }
         state = IN_AD;
     }
@@ -108,7 +124,17 @@ final class AdTimeline {
         clock.setTimeZone(tz);
         return (atOpen ? "Quảng cáo đầu video" : "Quảng cáo giữa video") + ": thấy lúc " + clock.format(new Date(wallStart))
                 + (segments > 1 ? ", " + segments + " quảng cáo liền nhau" : "")
-                + ", quảng cáo hiện " + OpenTimer.seconds(shownMs);
+                + ", quảng cáo hiện " + OpenTimer.seconds(shownMs) + lengthsNote();
+    }
+
+    private String lengthsNote() {
+        if (adLengths.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(" (video quảng cáo dài ");
+        for (int i = 0; i < adLengths.size(); i++) {
+            if (i > 0) sb.append(" + ");
+            sb.append(OpenTimer.seconds(adLengths.get(i)));
+        }
+        return sb.append(")").toString();
     }
 
     private String resumeNote() {

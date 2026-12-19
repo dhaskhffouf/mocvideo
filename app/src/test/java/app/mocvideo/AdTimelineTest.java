@@ -143,4 +143,30 @@ public class AdTimelineTest {
         String line = t.playing(6200, UTC);
         assertTrue(line, line.startsWith("Quảng cáo giữa video: thấy lúc 22:13:24, quảng cáo hiện 1,0 s | app không phải bấm phát lại"));
     }
+
+    @Test
+    public void adLengthsAreListedInOrderAndRepeatsAreMerged() {
+        AdTimeline t = new AdTimeline();
+        t.adSeen(1000, WALL, false, 15000);
+        t.adSeen(1500, WALL + 500, false, 15000);   // cùng quảng cáo, thăm dò lần sau
+        t.adSeen(2000, WALL + 1000, false, 15100);  // lệch dưới nửa giây: vẫn là cùng quảng cáo
+        t.adGone(16000);
+        t.adSeen(16500, WALL + 15500, false, 5000); // quảng cáo thứ hai
+        t.adGone(21500);
+        String line = t.playing(22000, UTC);
+        assertTrue(line, line.contains("2 quảng cáo liền nhau, quảng cáo hiện 20,5 s (video quảng cáo dài 15,0 s + 5,0 s)"));
+    }
+
+    @Test
+    public void unknownAdLengthIsOmittedAndNewEpisodeStartsList() {
+        AdTimeline t = new AdTimeline();
+        t.adSeen(1000, WALL, false, 0);
+        t.adGone(2000);
+        assertFalse(t.playing(2500, UTC).contains("video quảng cáo dài"));
+        t.adSeen(5000, WALL + 4000, false, 20000);
+        t.adGone(7000);
+        String line = t.playing(7500, UTC);
+        assertTrue(line, line.contains("(video quảng cáo dài 20,0 s)"));
+        assertFalse(line, line.contains("+"));
+    }
 }

@@ -1,0 +1,416 @@
+package app.mocvideo;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+import org.junit.Test;
+
+import java.util.List;
+
+public class PlaybackWatchTest {
+    private static final long DUR = 600000;
+
+    /** Mẫu đang xem bình thường: chạy, đủ dữ liệu, tốc độ 1. */
+    private static PlaybackWatch.Sample main(long now, long cur) {
+        PlaybackWatch.Sample s = new PlaybackWatch.Sample();
+        s.now = now;
+        s.cur = cur;
+        s.dur = DUR;
+        s.videoId = "aaaaaaaaaaa";
+        s.readyState = 4;
+        return s;
+    }
+
+    private static PlaybackWatch.Sample ad(long now, long adDur, boolean skip) {
+        PlaybackWatch.Sample s = main(now, 0);
+        s.adFlag = true;
+        s.adDur = adDur;
+        s.skipButton = skip;
+        return s;
+    }
+
+    private static void assertNone(List<String> lines) {
+        assertTrue(lines.toString(), lines.isEmpty());
+    }
+
+    /** Chạy bình thường từ 0 tới tick*500 ms, mỗi nửa giây một mẫu. */
+    private static void play(PlaybackWatch w, int ticks) {
+        for (int i = 0; i <= ticks; i++) assertNone(w.observe(main(i * 500L, 100000 + i * 500L)));
+    }
+
+    @Test
+    public void normalPlaybackProducesNothing() {
+        PlaybackWatch w = new PlaybackWatch();
+        play(w, 200);
+    }
+
+    @Test
+    public void backwardJumpIsLoggedWithContext() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 300000));
+        List<String> lines = w.observe(main(500, 40000));
+        assertEquals(1, lines.size());
+        String l = lines.get(0);
+        assertTrue(l, l.startsWith("Vị trí lùi 260,0 s: 5:00 → 0:40 | vị trí 0:40/10:00, chạy, readyState 4, tốc độ 1,00, xem trực tiếp"));
+        assertTrue(l, l.contains("chưa thấy quảng cáo"));
+    }
+
+    @Test
+    public void forwardJumpBeyondElapsedTimeIsLogged() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 100000));
+        List<String> lines = w.observe(main(500, 110000));
+        assertEquals(1, lines.size());
+        assertTrue(lines.get(0), lines.get(0).startsWith("Vị trí nhảy tới 9,5 s so với thời gian trôi: 1:40 → 1:50"));
+    }
+
+    @Test
+    public void smallJitterAndLongGapsAreIgnored() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 100000));
+        assertNone(w.observe(main(500, 98500)));   // lùi 1,5 s
+        assertNone(w.observe(main(1000, 101000))); // tiến 2,5 s
+        assertNone(w.observe(main(31000, 131000))); // 30 giây trôi thật sau 30 giây
+    }
+
+    @Test
+    public void pausedPositionMovingForwardIsLogged() {
+        PlaybackWatch w = new PlaybackWatch();
+        PlaybackWatch.Sample a = main(0, 100000);
+        a.paused = true;
+        a.userPaused = true;
+        w.observe(a);
+        PlaybackWatch.Sample b = main(500, 120000);
+        b.paused = true;
+        b.userPaused = true;
+        assertEquals(1, w.observe(b).size());
+    }
+
+    @Test
+    public void userActionSilencesJumpsForAWhile() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 300000));
+        w.userAction(100, "tua");
+        assertNone(w.observe(main(500, 40000)));
+        w.observe(main(1000, 40500));
+        List<String> lines = w.observe(main(5000, 200000));
+        assertEquals(1, lines.size());
+        assertTrue(lines.get(0), lines.get(0).contains("bạn vừa tua cách 4,9 s"));
+    }
+
+    @Test
+    public void appSeekLandingIsNotAnAnomalyButOtherJumpsAre() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 300000));
+        assertEquals(1, w.observe(main(500, 40000)).size());   // trang tua nhầm
+        w.appSeek(500, 299500, "tua lại về 4:59");
+        assertNone(w.observe(main(1000, 299500)));              // đúng chỗ app đã tua tới
+        List<String> lines = w.observe(main(3000, 10000));      // lại bị kéo về chỗ khác
+        assertEquals(1, lines.size());
+        assertTrue(lines.get(0), lines.get(0).contains("app vừa tua lại về 4:59 cách 2,5 s"));
+    }
+
+    @Test
+    public void adLinesAndDropAfterAdShowTimeSinceLastAd() {
+        PlaybackWatch w = new PlaybackWatch();
+        play(w, 4);
+        List<String> first = w.observe(ad(10000, 20000, false));
+        assertEquals(1, first.size());
+        assertTrue(first.get(0), first.get(0).startsWith("Quảng cáo xuất hiện: video quảng cáo dài 20,0 s, nút Bỏ qua chưa có"));
+        assertNone(w.observe(ad(10500, 20000, false)));
+        List<String> next = w.observe(ad(11000, 5000, true));
+        assertEquals(1, next.size());
+        assertEquals("Quảng cáo kế tiếp dài 5,0 s, nút Bỏ qua có", next.get(0));
+        PlaybackWatch.Sample after = main(11500, 33000);
+        after.paused = true;
+        List<String> lines = w.observe(after);
+        assertEquals(lines.toString(), 2, lines.size());
+        assertTrue(lines.get(0), lines.get(0).startsWith("Vị trí lùi "));
+        assertTrue(lines.get(0), lines.get(0).contains("quảng cáo cuối cách 0,5 s"));
+        assertTrue(lines.get(1), lines.get(1).startsWith("Video tự dừng (không phải do bạn)"));
+    }
+
+    @Test
+    public void positionAfterAdThatContinuesNormallyIsQuiet() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 100000));
+        w.observe(ad(1000, 20000, false));
+        w.observe(ad(21000, 20000, false));
+        assertNone(w.observe(main(21500, 100300))); // thời gian quảng cáo không tính là trôi
+        assertNone(w.observe(main(22000, 100800)));
+    }
+
+    @Test
+    public void durationChangeOnSameVideoIsLogged() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 100000));
+        PlaybackWatch.Sample s = main(500, 100500);
+        s.dur = 20000;
+        List<String> lines = w.observe(s);
+        assertEquals(1, lines.size());
+        assertTrue(lines.get(0), lines.get(0).startsWith("Thời lượng đổi: 10:00 → 0:20"));
+    }
+
+    @Test
+    public void unknownDurationFirstThenKnownIsNotAChange() {
+        PlaybackWatch w = new PlaybackWatch();
+        PlaybackWatch.Sample a = main(0, 0);
+        a.dur = 0;
+        w.observe(a);
+        assertNone(w.observe(main(500, 500)));
+    }
+
+    @Test
+    public void videoIdChangeIsLoggedWithoutPositionNoise() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 300000));
+        PlaybackWatch.Sample s = main(500, 1000);
+        s.videoId = "bbbbbbbbbbb";
+        List<String> lines = w.observe(s);
+        assertEquals(1, lines.size());
+        assertTrue(lines.get(0), lines.get(0).startsWith("Trang đổi video: aaaaaaaaaaa → bbbbbbbbbbb"));
+    }
+
+    @Test
+    public void pageReloadIsDetectedFromUptimeReset() {
+        PlaybackWatch w = new PlaybackWatch();
+        PlaybackWatch.Sample a = main(0, 100000);
+        a.pageUptime = 50000;
+        w.observe(a);
+        PlaybackWatch.Sample b = main(500, 100500);
+        b.pageUptime = 50500;
+        assertNone(w.observe(b));
+        PlaybackWatch.Sample c = main(1000, 101000);
+        c.pageUptime = 300;
+        List<String> lines = w.observe(c);
+        assertEquals(1, lines.size());
+        assertTrue(lines.get(0), lines.get(0).startsWith("Trang YouTube tải lại, trước đó ở 1:40"));
+    }
+
+    @Test
+    public void stallReportedOnceAfterThresholdAndEndNoted() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 100000));
+        for (long t = 500; t < 500 + PlaybackWatch.STALL_MS; t += 500) {
+            PlaybackWatch.Sample s = main(t, 100000);
+            s.buffering = true;
+            s.readyState = 2;
+            assertNone(w.observe(s));
+        }
+        PlaybackWatch.Sample at = main(500 + PlaybackWatch.STALL_MS, 100000);
+        at.buffering = true;
+        at.readyState = 2;
+        List<String> lines = w.observe(at);
+        assertEquals(1, lines.size());
+        assertTrue(lines.get(0), lines.get(0).startsWith("Đứng hình: đang chạy mà thiếu dữ liệu 3,0 s"));
+        PlaybackWatch.Sample more = main(4500, 100000);
+        more.buffering = true;
+        assertNone(w.observe(more));
+        List<String> end = w.observe(main(8000, 100500));
+        assertEquals(1, end.size());
+        assertTrue(end.get(0), end.get(0).startsWith("Hết đứng hình sau 7,5 s"));
+    }
+
+    @Test
+    public void shortBufferingIsNotReported() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 100000));
+        PlaybackWatch.Sample s = main(500, 100000);
+        s.buffering = true;
+        assertNone(w.observe(s));
+        assertNone(w.observe(main(1500, 100500)));
+    }
+
+    @Test
+    public void unexpectedPauseAndResumeAreLogged() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 100000));
+        PlaybackWatch.Sample p = main(500, 100500);
+        p.paused = true;
+        List<String> lines = w.observe(p);
+        assertEquals(1, lines.size());
+        assertTrue(lines.get(0), lines.get(0).startsWith("Video tự dừng (không phải do bạn) | vị trí 1:40/10:00, dừng"));
+        PlaybackWatch.Sample q = main(500, 100500);
+        q.now = 2500;
+        q.paused = true;
+        assertNone(w.observe(q));
+        List<String> back = w.observe(main(3500, 100500));
+        assertEquals(1, back.size());
+        assertTrue(back.get(0), back.get(0).startsWith("Video chạy lại sau 3,0 s dừng"));
+    }
+
+    @Test
+    public void pauseByUserOrNearEndIsNotAnomaly() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 100000));
+        PlaybackWatch.Sample p = main(500, 100500);
+        p.paused = true;
+        p.userPaused = true;
+        assertNone(w.observe(p));
+
+        PlaybackWatch w2 = new PlaybackWatch();
+        w2.observe(main(0, 100000));
+        w2.userAction(100, "dừng");
+        PlaybackWatch.Sample q = main(500, 100500);
+        q.paused = true;
+        assertNone(w2.observe(q)); // vừa bấm dừng, cờ userPaused chưa kịp cập nhật
+
+        PlaybackWatch w3 = new PlaybackWatch();
+        w3.observe(main(0, DUR - 3000));
+        PlaybackWatch.Sample e = main(500, DUR - 500);
+        e.paused = true;
+        assertNone(w3.observe(e));
+    }
+
+    @Test
+    public void videoErrorLoggedOncePerCode() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 100000));
+        PlaybackWatch.Sample s = main(500, 100500);
+        s.errorCode = 4;
+        assertEquals(1, w.observe(s).size());
+        PlaybackWatch.Sample s2 = main(1000, 101000);
+        s2.errorCode = 4;
+        assertNone(w.observe(s2));
+        assertNone(w.observe(main(1500, 101500)));
+        PlaybackWatch.Sample s3 = main(2000, 102000);
+        s3.errorCode = 4;
+        assertEquals(1, w.observe(s3).size()); // lỗi cũ biến mất rồi quay lại
+    }
+
+    @Test
+    public void pageChangingSpeedMutedHiddenAndLingeringAdFlagAreLogged() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 100000));
+        PlaybackWatch.Sample s = main(500, 100500);
+        s.rate = 2;
+        s.muted = true;
+        s.hidden = true;
+        s.adLingering = true;
+        List<String> lines = w.observe(s);
+        assertEquals(lines.toString(), 4, lines.size());
+        assertTrue(lines.get(0), lines.get(0).startsWith("Trang đặt tốc độ 2,00, app muốn 1,00 (app sẽ sửa lại)"));
+        assertTrue(lines.get(1), lines.get(1).startsWith("Trang tự tắt tiếng (app bật lại)"));
+        assertTrue(lines.get(2), lines.get(2).startsWith("Trang báo đang ẩn dù bạn đang xem trực tiếp"));
+        assertTrue(lines.get(3), lines.get(3).startsWith("Cờ quảng cáo còn sót trên video chính"));
+    }
+
+    @Test
+    public void sameWrongSpeedIsNotRepeatedAndWantedSpeedChangeIsNotAnAnomaly() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 100000));
+        PlaybackWatch.Sample a = main(500, 100500);
+        a.rate = 2;
+        assertEquals(1, w.observe(a).size());
+        PlaybackWatch.Sample b = main(3500, 103500);
+        b.rate = 2;
+        assertNone(w.observe(b));
+        PlaybackWatch.Sample c = main(4000, 104000);
+        c.rate = 1.5;
+        c.wantedRate = 1.5; // người dùng chọn 1,5x
+        assertNone(w.observe(c));
+    }
+
+    @Test
+    public void hiddenAndMutedInBackgroundAreHandledDifferently() {
+        PlaybackWatch w = new PlaybackWatch();
+        PlaybackWatch.Sample a = main(0, 100000);
+        a.background = true;
+        w.observe(a);
+        PlaybackWatch.Sample b = main(500, 100500);
+        b.background = true;
+        b.hidden = true;
+        b.muted = true;
+        List<String> lines = w.observe(b);
+        assertEquals(lines.toString(), 1, lines.size());
+        assertTrue(lines.get(0), lines.get(0).startsWith("Tiếng đang tắt"));
+    }
+
+    @Test
+    public void modeSwitchIsLogged() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 100000));
+        PlaybackWatch.Sample bg = main(500, 100500);
+        bg.background = true;
+        List<String> in = w.observe(bg);
+        assertEquals(1, in.size());
+        assertTrue(in.get(0), in.get(0).startsWith("Vào chạy nền | vị trí 1:40/10:00, chạy, readyState 4, tốc độ 1,00, chạy nền"));
+        PlaybackWatch.Sample fg = main(3500, 103500);
+        List<String> out = w.observe(fg);
+        assertEquals(1, out.size());
+        assertTrue(out.get(0), out.get(0).startsWith("Quay lại xem trực tiếp"));
+    }
+
+    @Test
+    public void loopWrapAndVideoEndAreNotBackwardJumps() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, DUR - 1000));
+        assertNone(w.observe(main(500, 200)));
+    }
+
+    @Test
+    public void sameKindIsThrottledAndLaterLineCountsSkipped() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 300000));
+        assertEquals(1, w.observe(main(500, 100000)).size());
+        assertNone(w.observe(main(1000, 10000)));   // lùi tiếp trong 2 giây: bỏ qua
+        assertNone(w.observe(main(1500, 1000)));
+        List<String> later = w.observe(main(3000, 1000)); // vị trí không đổi: không có gì để báo
+        assertNone(later);
+        w.observe(main(3500, 500000));
+        List<String> lines = w.observe(main(4000, 100000));
+        assertEquals(lines.toString(), 1, lines.size());
+        assertTrue(lines.get(0), lines.get(0).endsWith("[bỏ qua 2 dòng cùng loại trước đó]"));
+    }
+
+    @Test
+    public void burstOfLinesIsCappedAndCounted() {
+        PlaybackWatch w = new PlaybackWatch();
+        int logged = 0;
+        for (int i = 0; i < 30; i++) {
+            PlaybackWatch.Sample s = main(i * 100L, 100000);
+            s.videoId = (i % 2 == 0) ? "aaaaaaaaaaa" : "bbbbbbbbbbb";
+            logged += w.observe(s).size();
+        }
+        assertEquals(PlaybackWatch.BURST_MAX, logged);
+        PlaybackWatch.Sample s = main(60000, 100000);
+        s.videoId = "ccccccccccc";
+        List<String> lines = w.observe(s);
+        assertEquals(1, lines.size());
+        assertTrue(lines.get(0), lines.get(0).contains("[bỏ qua "));
+        assertTrue(lines.get(0), lines.get(0).contains(" dòng khác vì quá nhiều]"));
+    }
+
+    @Test
+    public void resetForgetsPreviousVideo() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 300000));
+        w.reset();
+        assertNone(w.observe(main(500, 1000)));
+    }
+
+    @Test
+    public void clockFormats() {
+        assertEquals("0:00", PlaybackWatch.clock(0));
+        assertEquals("0:00", PlaybackWatch.clock(-5));
+        assertEquals("1:01", PlaybackWatch.clock(61000));
+        assertEquals("59:59", PlaybackWatch.clock(3599999));
+        assertEquals("1:01:01", PlaybackWatch.clock(3661000));
+    }
+
+    @Test
+    public void contextShowsAdDistanceUserAndAppActions() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 100000));
+        w.observe(ad(1000, 20000, false));
+        w.userAction(1200, "tua");
+        w.appAction(1300, "bấm phát lại");
+        PlaybackWatch.Sample s = main(3000, 100500);
+        String c = w.context(s);
+        assertTrue(c, c.contains("quảng cáo cuối cách 2,0 s"));
+        assertTrue(c, c.contains("bạn vừa tua cách 1,8 s"));
+        assertTrue(c, c.contains("app vừa bấm phát lại cách 1,7 s"));
+        assertFalse(c, c.contains("chưa thấy quảng cáo"));
+    }
+}

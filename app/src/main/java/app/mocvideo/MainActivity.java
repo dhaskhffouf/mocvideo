@@ -367,6 +367,9 @@ public class MainActivity extends Activity {
     private final AdTimeline adTimeline = new AdTimeline();
     /** Giữ vị trí xem: sau quảng cáo, nếu trang tua video chính lùi về mốc bắt đầu của link thì tua lại vị trí cũ. */
     private final PositionGuard posGuard = new PositionGuard();
+    /** Bản thử: nhật ký các bất thường khi xem (vị trí nhảy, đổi video, đứng hình, tự dừng, quảng cáo...). */
+    private static final DiagLog ANOM_LOG = new DiagLog(150);
+    private final PlaybackWatch watch = new PlaybackWatch();
     private boolean adLabelShown;
     private final java.util.HashSet<String> cardArtAsked = new java.util.HashSet<String>();
     private final java.util.Set<String> thumbBusy = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
@@ -426,6 +429,56 @@ public class MainActivity extends Activity {
     private void openLog(String line) {
         if (line == null || !Updater.isDemoBuild(this)) return;
         OPEN_LOG.add(System.currentTimeMillis(), line);
+    }
+
+    /** Chỉ bản thử: ghi một dòng vào nhật ký bất thường khi xem. */
+    private void anomLog(String line) {
+        if (line == null || !Updater.isDemoBuild(this)) return;
+        ANOM_LOG.add(System.currentTimeMillis(), line);
+    }
+
+    /** Chỉ bản thử: đưa một lần thăm dò (JSON từ trang) cho bộ phát hiện bất thường và ghi các dòng nó trả về. */
+    private void feedWatch(JSONObject o, boolean background) {
+        if (!Updater.isDemoBuild(this)) return;
+        try {
+            feedWatchUnsafe(o, background);
+        } catch (Throwable ignored) {
+            // chẩn đoán không bao giờ được làm hỏng việc phát video
+        }
+    }
+
+    private void feedWatchUnsafe(JSONObject o, boolean background) {
+        PlaybackWatch.Sample s = new PlaybackWatch.Sample();
+        s.now = SystemClock.elapsedRealtime();
+        s.background = background;
+        s.loop = loopEnabled;
+        s.userPaused = ytWebUserPaused;
+        s.wantedRate = effectiveSpeed();
+        if (o.optInt("ad", 0) == 1) {
+            s.adFlag = true;
+            s.adDur = o.optLong("adDur", 0);
+            s.skipButton = o.optInt("sk", 0) == 1;
+            s.cur = Math.max(0, ytWebPosMs);   // vị trí video chính đang đứng chờ
+            s.dur = Math.max(0, ytWebDurMs);
+        } else {
+            s.videoId = o.optString("id", "");
+            s.cur = o.optLong("cur", 0);
+            s.dur = o.optLong("dur", 0);
+            s.paused = o.optBoolean("paused", true);
+            s.buffering = o.optBoolean("buf", false);
+            s.readyState = o.optInt("ready", 0);
+            s.errorCode = o.optInt("err", 0);
+            s.rate = o.optDouble("wr", 1);
+            s.muted = o.optInt("wm", 0) == 1;
+            s.hidden = o.optInt("hid", 0) == 1;
+            s.pageUptime = o.optLong("up", -1);
+            s.adLingering = o.optInt("lag", 0) == 1;
+        }
+        for (String line : watch.observe(s)) ANOM_LOG.add(System.currentTimeMillis(), line);
+    }
+
+    private void watchUser(String what) {
+        watch.userAction(SystemClock.elapsedRealtime(), what);
     }
 
     private String warmNote(long now) {
@@ -644,10 +697,13 @@ public class MainActivity extends Activity {
                     + endGuardJs()
                     + "if(v.loop!==" + loopEnabled + ")v.loop=" + loopEnabled + ";"
                     + (justLeft ? "if(v.muted)v.muted=false;if(v.paused&&!v.ended){try{v.play();}catch(e){}}" : "")
-                    + "if(document.querySelector('.ad-showing'))return '';"
+                    + "if(document.querySelector('.ad-showing'))return JSON.stringify({ad:1,adDur:(v.duration&&isFinite(v.duration))?Math.round(v.duration*1000):0,"
+                    + "adCur:Math.round((v.currentTime||0)*1000),sk:0});"
                     + JS_PAGE_VIDEO_ID
                     + "return JSON.stringify({id:id,cur:Math.round((v.currentTime||0)*1000),"
-                    + "dur:(v.duration&&isFinite(v.duration))?Math.round(v.duration*1000):0,paused:v.paused});"
+                    + "dur:(v.duration&&isFinite(v.duration))?Math.round(v.duration*1000):0,paused:v.paused,"
+                    + "buf:!v.paused&&v.readyState<3,ready:v.readyState,wr:v.playbackRate||1,wm:v.muted?1:0,"
+                    + "hid:document.hidden?1:0,up:Math.round(performance.now()),err:v.error?v.error.code:0});"
                     + "})();";
             ytWebPlayer.evaluateJavascript(js, new ValueCallback<String>() {
                 @Override
@@ -657,6 +713,8 @@ public class MainActivity extends Activity {
                         String raw = new JSONArray("[" + value + "]").getString(0);
                         if (raw.isEmpty()) return;
                         JSONObject o = new JSONObject(raw);
+                        feedWatch(o, true);
+                        if (o.optInt("ad", 0) == 1) return; // quảng cáo đang chạy: như trước, chưa có gì để cập nhật
                         if (isOtherYtVideo(o.optString("id", ""))) return;
                         ytWebPosMs = o.optInt("cur", ytWebPosMs);
                         int d = o.optInt("dur", 0);
@@ -795,6 +853,7 @@ public class MainActivity extends Activity {
                         if (!ready) return;
                         boolean nowPlaying;
                         if (usingYtWeb) {
+                            watchUser(ytWebPlaying ? "dừng từ thông báo" : "phát từ thông báo");
                             if (ytWebPlaying) {
                                 ytWebUserPaused = true;
                                 evalYtJs("var v=document.querySelector('video');if(v)v.pause();");
@@ -859,6 +918,7 @@ public class MainActivity extends Activity {
                     @Override
                     public void run() {
                         if (usingYtWeb) {
+                            watchUser("tắt từ thông báo");
                             ytWebUserPaused = true;
                             evalYtJs("var v=document.querySelector('video');if(v)v.pause();");
                             ytWebPlaying = false;
@@ -1669,7 +1729,14 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 if (usingYtWeb) {
-                    if (url != null && url.contains("/watch")) openTimer.mark(OpenTimer.PAGE_START, SystemClock.elapsedRealtime());
+                    if (url != null && url.contains("/watch")) {
+                        openTimer.mark(OpenTimer.PAGE_START, SystemClock.elapsedRealtime());
+                        Uri pageUri = Uri.parse(url);
+                        String startAt = pageUri.getQueryParameter("t");
+                        anomLog("Trang YouTube bắt đầu tải: video " + pageUri.getQueryParameter("v")
+                                + (startAt == null ? "" : ", link có mốc bắt đầu t=" + startAt) + " | app đang nhớ vị trí "
+                                + PlaybackWatch.clock(Math.max(0, ytWebPosMs)));
+                    }
                     injectYtBgSpoofJs();
                     injectYtCleanPlayerJs();
                 }
@@ -1874,6 +1941,7 @@ public class MainActivity extends Activity {
         ytWebUserPaused = false;
         openLog(adTimeline.abandon(SystemClock.elapsedRealtime(), java.util.TimeZone.getDefault())); // video trước còn dở quảng cáo
         posGuard.reset();
+        watch.reset();
         adResume.reset();
         adLabelShown = false;
         ytWebSeekApplied = false;
@@ -1915,6 +1983,7 @@ public class MainActivity extends Activity {
         String js = "(function(){"
                 + "try {"
                 + "  var skip = document.querySelector('.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button');"
+                + "  var hadSkip = skip ? 1 : 0;"
                 + "  if (skip) skip.click();"
                 + "  var ad = document.querySelector('.ad-showing');"
                 + "  var v = document.querySelector('video');"
@@ -1923,13 +1992,15 @@ public class MainActivity extends Activity {
                 + "  window.__mocBlock = " + (ytWebUserPaused ? 0 : 1) + ";"
                 + "  " + JS_CONFIRM_CONTINUE
                 + "  " + endGuardJs()
-                // Chỉ nhảy tới cuối khi đang là video quảng cáo. Nếu cờ quảng cáo còn sót mà video đã là video chính
-                // (thời lượng khớp với thời lượng đã biết) thì tuyệt đối không nhảy, kẻo đẩy video chính tới cuối.
+                // Đang là video quảng cáo thì chỉ báo (và đã bấm nút Bỏ qua nếu có), KHÔNG tua video quảng cáo: tua nó tới
+                // cuối làm trang kéo video chính về vị trí sai. Cờ quảng cáo còn sót mà video đã là video chính
+                // (thời lượng khớp với thời lượng đã biết) thì coi là video chính.
                 + "  var mainDur = " + Math.max(0, ytWebDurMs) + ";"
                 + "  var isMain = mainDur > 0 && v.duration && isFinite(v.duration) && Math.abs(v.duration * 1000 - mainDur) < 1500;"
-                + "  if (ad && !isMain && v.duration && isFinite(v.duration)) { v.currentTime = v.duration; return JSON.stringify({ad:1}); }"
+                + "  if (ad && !isMain && v.duration && isFinite(v.duration)) { return JSON.stringify({ad:1, adDur:Math.round(v.duration * 1000), adCur:Math.round((v.currentTime || 0) * 1000), sk:hadSkip}); }"
                 + "  var playBtn = document.querySelector('.ytp-large-play-button,button[aria-label*=\"Phát\"],button[aria-label*=\"Play\"]');"
                 + "  if (v.paused && playBtn && v.currentTime === 0) { try { playBtn.click(); } catch(e){} }"
+                + "  var wasMuted = v.muted ? 1 : 0, wasRate = v.playbackRate || 1;"
                 + "  if (v.muted) v.muted = false;"
                 + "  if (v.loop !== " + loopEnabled + ") v.loop = " + loopEnabled + ";"
                 + "  if (v.readyState > 0 && Math.abs(v.playbackRate - " + effectiveSpeed() + ") > 0.01) v.playbackRate = " + effectiveSpeed() + ";"
@@ -1944,7 +2015,7 @@ public class MainActivity extends Activity {
                 + "  }"
                 + "  var p = document.getElementById('movie_player') || document.querySelector('.html5-video-player');"
                 + "  var qCur = (p && p.getPlaybackQuality) ? p.getPlaybackQuality() : '';"
-                + "  return JSON.stringify({id:id, buf:!v.paused && v.readyState < 3, cur:cur, dur:dur, paused:v.paused, ready:v.readyState, vw:v.videoWidth||0, vh:v.videoHeight||0, title:title, qCur:qCur, be:be, pc:window.__mocPC||0, pj:window.__mocPJ||'', bk:window.__mocBK||0, bj:window.__mocBJ||'', bd:window.__mocBD||'', cf:window.__mocCF||0, ct:window.__mocCT||'', bs:window.__mocBS||'', hid:document.hidden?1:0, err:v.error?v.error.code:0});"
+                + "  return JSON.stringify({id:id, buf:!v.paused && v.readyState < 3, cur:cur, dur:dur, paused:v.paused, ready:v.readyState, vw:v.videoWidth||0, vh:v.videoHeight||0, title:title, qCur:qCur, be:be, pc:window.__mocPC||0, pj:window.__mocPJ||'', bk:window.__mocBK||0, bj:window.__mocBJ||'', bd:window.__mocBD||'', cf:window.__mocCF||0, ct:window.__mocCT||'', bs:window.__mocBS||'', hid:document.hidden?1:0, err:v.error?v.error.code:0, wm:wasMuted, wr:wasRate, up:Math.round(performance.now()), lag:(ad && isMain) ? 1 : 0});"
                 + "} catch(e) { return ''; }"
                 + "})();";
 
@@ -1956,14 +2027,16 @@ public class MainActivity extends Activity {
                     String raw = new JSONArray("[" + value + "]").getString(0);
                     if (raw.isEmpty()) return;
                     JSONObject obj = new JSONObject(raw);
+                    feedWatch(obj, false);
                     if (obj.optInt("ad", 0) == 1) {
                         openTimer.mark(OpenTimer.VIDEO_TAG, SystemClock.elapsedRealtime());
                         openTimer.adSeen(SystemClock.elapsedRealtime());
                         adResume.adSeen(SystemClock.elapsedRealtime());
-                        adTimeline.adSeen(SystemClock.elapsedRealtime(), System.currentTimeMillis(), openTimer.active());
+                        adTimeline.adSeen(SystemClock.elapsedRealtime(), System.currentTimeMillis(), openTimer.active(),
+                                obj.optLong("adDur", 0));
                         posGuard.adSeen(Math.max(0, ytWebDurMs));
                         adLabelShown = true;
-                        sourceLabel.setText("Đang bỏ qua quảng cáo…");
+                        sourceLabel.setText("Quảng cáo đang chạy…");
                         return;
                     }
                     if (isOtherYtVideo(obj.optString("id", ""))) return;
@@ -2040,13 +2113,18 @@ public class MainActivity extends Activity {
                     if (guard == PositionGuard.SEEK) {
                         // Sau quảng cáo trang tua video về mốc bắt đầu của link: đưa về chỗ đang xem
                         int back = (int) posGuard.target();
-                        openLog("Vị trí sau quảng cáo bị lùi: trước " + time(back) + ", sau " + time(cur) + ", app tua lại về "
-                                + time(back) + " (lần " + posGuard.tries() + ")");
+                        String guardLine = "Vị trí sau quảng cáo bị lùi: trước " + time(back) + ", sau " + time(cur) + ", app tua lại về "
+                                + time(back) + " (lần " + posGuard.tries() + ")";
+                        openLog(guardLine);
+                        anomLog("App tua lại: " + guardLine);
+                        watch.appSeek(SystemClock.elapsedRealtime(), back, "tua lại về " + time(back));
                         evalYtJs("var v=document.querySelector('video');if(v)v.currentTime=" + (back / 1000f) + ";");
                         cur = back;
                     } else if (guard == PositionGuard.GAVE_UP) {
-                        openLog("Vị trí sau quảng cáo vẫn lùi dù đã tua lại " + PositionGuard.MAX_TRIES + " lần: trước "
-                                + time((int) Math.max(0, posGuard.beforeAd())) + ", đang ở " + time(cur));
+                        String giveUp = "Vị trí sau quảng cáo vẫn lùi dù đã tua lại " + PositionGuard.MAX_TRIES + " lần: trước "
+                                + time((int) Math.max(0, posGuard.beforeAd())) + ", đang ở " + time(cur);
+                        openLog(giveUp);
+                        anomLog("App bỏ cuộc: " + giveUp);
                     }
                     ytWebPosMs = cur;
                     if (ready && adLabelShown) {
@@ -2057,6 +2135,9 @@ public class MainActivity extends Activity {
                         // Trang để video chính dừng sau quảng cáo: bấm phát lại giúp người dùng
                         lastPlayRequestAt = SystemClock.elapsedRealtime();
                         adTimeline.resumeTried(lastPlayRequestAt);
+                        watch.appAction(lastPlayRequestAt, "bấm phát lại");
+                        anomLog("App bấm phát lại sau quảng cáo: video đang dừng ở " + PlaybackWatch.clock(cur) + "/" + PlaybackWatch.clock(dur)
+                                + ", readyState " + readyState);
                         evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
                         diag("Vừa bỏ qua quảng cáo, video đang dừng nên tự phát lại");
                     }
@@ -2143,6 +2224,7 @@ public class MainActivity extends Activity {
         ytWebDurMs = 0;
         adResume.reset();
         posGuard.reset();
+        watch.reset();
         adLabelShown = false;
         ytWebSeekApplied = true;
         Store.Item item = store.item(videoId);
@@ -3229,6 +3311,7 @@ public class MainActivity extends Activity {
         openTimer.cancel(); // chạy nền không còn thăm dò theo vòng như lúc đang xem, nên thôi đo
         adTimeline.reset();
         posGuard.reset();
+        watch.reset();
         ready = true;
         onVideoReadyForRelated();
         autoPlay = false;
@@ -3636,7 +3719,9 @@ public class MainActivity extends Activity {
     private void showDiagLog() {
         String text = DIAG_LOG.dump(java.util.TimeZone.getDefault());
         String open = OPEN_LOG.dump(java.util.TimeZone.getDefault());
+        String anomalies = ANOM_LOG.dump(java.util.TimeZone.getDefault());
         if (!open.isEmpty()) text = "NHẬT KÝ YOUTUBE: MỞ VIDEO, QUẢNG CÁO, LỊCH SỬ (mới nhất ở trên)\n" + open + (text.isEmpty() ? "" : "\n\nNHẬT KÝ KHÁC\n" + text);
+        if (!anomalies.isEmpty()) text = "BẤT THƯỜNG KHI XEM (mới nhất ở trên)\n" + anomalies + (text.isEmpty() ? "" : "\n\n" + text);
         final String shown = text.isEmpty() ? "Chưa có dòng nào. Khi video bị dừng hoặc app tự xử lý, dòng chẩn đoán sẽ hiện ở đây." : text;
         TextView body = label(this, shown, 13, TEXT);
         body.setTextIsSelectable(true);
@@ -3659,6 +3744,7 @@ public class MainActivity extends Activity {
                     public void onClick(DialogInterface dialog, int which) {
                         DIAG_LOG.clear();
                         OPEN_LOG.clear();
+                        ANOM_LOG.clear();
                     }
                 })
                 .setNegativeButton("Đóng", null)
@@ -3894,6 +3980,7 @@ public class MainActivity extends Activity {
     /** Phần dừng chung của hẹn giờ ngủ và tự dừng khi ngủ quên. */
     private void stopPlaybackForSleep(boolean atEnd, String message) {
         if (usingYtWeb) {
+            watch.appAction(SystemClock.elapsedRealtime(), atEnd ? "dừng vì hết video theo hẹn giờ" : "dừng theo hẹn giờ");
             ytWebUserPaused = true;
             evalYtJs("var v=document.querySelector('video');if(v)v.pause();");
             ytWebPlaying = false;
@@ -5769,6 +5856,7 @@ public class MainActivity extends Activity {
         idleTouch();
         if (!ready) return;
         if (usingYtWeb) {
+            watchUser(ytWebPlaying ? "bấm dừng" : "bấm phát");
             if (ytWebPlaying) {
                 ytWebUserPaused = true;
                 evalYtJs("var v=document.querySelector('video');if(v)v.pause();");
@@ -5834,6 +5922,7 @@ public class MainActivity extends Activity {
         autoNextDoneFor = null; // tua lại thì lần hết video sau vẫn tự phát tiếp
         if (usingYtWeb) {
             posGuard.userSeek(); // người dùng tự tua: đừng ép về vị trí cũ sau quảng cáo
+            watchUser("tua");
             int dur = ytWebDurMs;
             ms = Math.max(0, dur > 0 ? Math.min(ms, dur) : ms);
             resumeAt = ms;
