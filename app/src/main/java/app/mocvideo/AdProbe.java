@@ -14,7 +14,8 @@ final class AdProbe {
 
     /**
      * Đoạn JavaScript chỉ đọc. Trả về chuỗi JSON: ok (1 có dữ liệu, 0 chưa có, -1 lỗi), src, k, pl, sl, pa, fk, ck, st,
-     * cut (số mục đã bị đoạn cắt mốc quảng cáo xóa, -1 nếu đoạn cắt chưa nạp), ps (playabilityStatus.status).
+     * cut (số mục đã bị đoạn cắt mốc quảng cáo xóa, -1 nếu đoạn cắt chưa nạp), ps (playabilityStatus.status),
+     * cues (các mốc bắt đầu quảng cáo đã bị cắt của đúng video này, tính bằng mili giây; chỉ là số).
      */
     static final String JS = "(function(){"
             + "try {"
@@ -52,7 +53,14 @@ final class AdProbe {
             + "  var st = '';"
             + "  try { if (p && typeof p.getAdState === 'function') { var a = String(p.getAdState()); if (/^-?\\d{1,3}$/.test(a)) st = a; } } catch (e) {}"
             + "  var ps = enumOf(dig(pr, ['playabilityStatus', 'status']));"
-            + "  return JSON.stringify({ok:1, src:src, k:keys, pl:pl, sl:sl, pa:pa, fk:fk, ck:ck, st:st, cut:cut, ps:ps});"
+            + "  var cues = [];"
+            + "  try {"
+            + "    var vid = dig(pr, ['videoDetails', 'videoId']);"
+            + "    var mp = window.__mocCues;"
+            + "    var ls = (typeof vid === 'string' && mp) ? mp[vid] : null;"
+            + "    if (Array.isArray(ls)) { for (var u = 0; u < ls.length && u < 100; u++) { if (typeof ls[u] === 'number' && ls[u] > 0) cues.push(ls[u]); } }"
+            + "  } catch (e) {}"
+            + "  return JSON.stringify({ok:1, src:src, k:keys, pl:pl, sl:sl, pa:pa, fk:fk, ck:ck, st:st, cut:cut, ps:ps, cues:cues});"
             + "} catch (e) { return JSON.stringify({ok:-1, e:String(e).replace(/[^A-Za-z0-9 :_.-]/g, '').slice(0, 60)}); }"
             + "})();";
 
@@ -97,6 +105,7 @@ final class AdProbe {
         }
 
         sb.append(cutText(o.optInt("cut", -1)));
+        sb.append(cuesText(o.optJSONArray("cues")));
 
         String ps = o.optString("ps", "");
         if (!ps.isEmpty()) sb.append(" | trang báo trạng thái phát: ").append(ps);
@@ -161,6 +170,30 @@ final class AdProbe {
 
     private static String cutText(int cut) {
         return cut >= 0 ? " | đoạn cắt mốc quảng cáo: đã bỏ " + cut + " mục" : " | đoạn cắt mốc quảng cáo: chưa nạp";
+    }
+
+    /** Tối đa bấy nhiêu mốc được liệt kê (các mốc sau đó chỉ tính vào tổng). */
+    static final int MAX_CUES_LISTED = 12;
+
+    /** " | mốc quảng cáo đã cắt: 5:32, 9:28, … (tổng 28)" hoặc rỗng nếu không có mốc nào. */
+    private static String cuesText(JSONArray cues) {
+        if (cues == null || cues.length() == 0) return "";
+        long[] ms = new long[cues.length()];
+        int n = 0;
+        for (int i = 0; i < ms.length; i++) {
+            long v = cues.optLong(i, -1);
+            if (v > 0) ms[n++] = v;
+        }
+        if (n == 0) return "";
+        java.util.Arrays.sort(ms, 0, n);
+        StringBuilder sb = new StringBuilder(" | mốc quảng cáo đã cắt: ");
+        for (int i = 0; i < n && i < MAX_CUES_LISTED; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(PlaybackWatch.clock(ms[i]));
+        }
+        if (n > MAX_CUES_LISTED) sb.append(", …");
+        sb.append(" (tổng ").append(n).append(')');
+        return sb.toString();
     }
 
     /** Số giây không kèm chữ "s" (để ghép thành khoảng 332,1–568,1 s). */

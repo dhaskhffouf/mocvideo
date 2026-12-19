@@ -268,7 +268,11 @@ public class MainActivity extends Activity {
     private static final long NOISY_GRACE_MS = 4000;
     /** Chỉ dùng cho bản thử (DEMO): giúp tìm lý do video tự dừng. */
     private long lastDiagAt, lastAppPauseAt;
-    private int ytPauseSeen, ytBlockSeen, ytConfirmSeen;
+    private int ytPauseSeen, ytConfirmSeen;
+    /** Bản thử: gộp log lệnh dừng bị chặn, tự phát lại khi quay lại app, ghi lúc vị trí đi qua mốc quảng cáo đã cắt. */
+    private final PauseBlockLog pauseBlockLog = new PauseBlockLog();
+    private final ReturnResume returnResume = new ReturnResume();
+    private final CueTracker cueTracker = new CueTracker();
     private MediaSession mediaSession;
     private float touchStartX, touchStartY, startBrightness;
     private float touchStartBrightnessRaw = -1f; // giá trị screenBrightness gốc (âm = theo hệ thống)
@@ -459,6 +463,8 @@ public class MainActivity extends Activity {
                 @Override
                 public void onReceiveValue(String value) {
                     try {
+                        long[] probedCues = CueTracker.parseProbe(value);
+                        if (probedCues.length > 0) cueTracker.setCues(probedCues);
                         anomLog(AdProbe.describe(when, value)
                                 + (withBlockedCount ? " | " + adCount.peek() + " từ lúc trang bắt đầu tải" : ""));
                     } catch (Throwable ignored) {
@@ -703,7 +709,14 @@ public class MainActivity extends Activity {
             handler.post(sleepTick); // đồng hồ trên nút chạy từng giây khi đang mở app
         }
         clearIdleNotification(); // quay lại app là đã thấy thông báo; đang nhắc thì thẻ trên video thay thế
+        boolean wasBackground = inBackgroundMode;
         inBackgroundMode = false;
+        if (Updater.isDemoBuild(this) && wasBackground && usingYtWeb && currentIsYoutube && currentId != null && ready
+                && ytWebPlaying && !ytWebUserPaused) {
+            returnResume.arm(SystemClock.elapsedRealtime()); // video đang chạy nền mà không do bạn dừng: canh chừng vài giây
+        } else {
+            returnResume.reset();
+        }
         handler.removeCallbacks(bgKeepAliveRunnable);
         handler.removeCallbacks(bgIdleRunnable);
         if (ytWebPlayer != null) {
@@ -820,8 +833,12 @@ public class MainActivity extends Activity {
                         if (isOtherYtVideo(o.optString("id", ""))) return;
                         adProbed = false;
                         reportAdEpisodeEnd();
-                        ytWebPosMs = o.optInt("cur", ytWebPosMs);
                         int d = o.optInt("dur", 0);
+                        int bgCur = o.optInt("cur", ytWebPosMs);
+                        if (!(Updater.isDemoBuild(MainActivity.this) && EmptyVideoGap.isEmpty(bgCur, d, ytWebPosMs, ytWebDurMs))) {
+                            ytWebPosMs = bgCur; // video chính đang trống giữa các quảng cáo thì giữ vị trí đã biết
+                        }
+                        if (d > 0 && Updater.isDemoBuild(MainActivity.this)) anomLog(cueTracker.observe(ytWebPosMs));
                         if (d > 0) {
                             if (ytWebDurMs <= 0) lastCardAt = -1; // vừa biết thời lượng: làm mới thẻ ngay
                             ytWebDurMs = d;
@@ -1840,6 +1857,9 @@ public class MainActivity extends Activity {
                         String startAt = pageUri.getQueryParameter("t");
                         adCount.reset();
                         adEpisode = false;
+                        pauseBlockLog.reset();
+                        cueTracker.reset();
+                        returnResume.reset();
                         anomLog("Trang YouTube bắt đầu tải: video " + pageUri.getQueryParameter("v")
                                 + (startAt == null ? "" : ", link có mốc bắt đầu t=" + startAt) + " | app đang nhớ vị trí "
                                 + PlaybackWatch.clock(Math.max(0, ytWebPosMs)));
@@ -2068,7 +2088,9 @@ public class MainActivity extends Activity {
         adLabelShown = false;
         ytWebSeekApplied = false;
         ytPauseSeen = 0;
-        ytBlockSeen = 0;
+        pauseBlockLog.reset();
+        cueTracker.reset();
+        returnResume.reset();
         ytConfirmSeen = 0;
         ytSelectedQuality = "auto";
 
@@ -2246,7 +2268,7 @@ public class MainActivity extends Activity {
                         String guardLine = "Vị trí sau quảng cáo bị lùi: trước " + time(back) + ", sau " + time(cur) + ", app tua lại về "
                                 + time(back) + " (lần " + posGuard.tries() + ")";
                         openLog(guardLine);
-                        anomLog("App tua lại: " + guardLine);
+                        anomLog(PlaybackWatch.MARK + "App tua lại: " + guardLine);
                         watch.appSeek(SystemClock.elapsedRealtime(), back, "tua lại về " + time(back));
                         evalYtJs("var v=document.querySelector('video');if(v)v.currentTime=" + (back / 1000f) + ";");
                         cur = back;
@@ -2254,9 +2276,14 @@ public class MainActivity extends Activity {
                         String giveUp = "Vị trí sau quảng cáo vẫn lùi dù đã tua lại " + PositionGuard.MAX_TRIES + " lần: trước "
                                 + time((int) Math.max(0, posGuard.beforeAd())) + ", đang ở " + time(cur);
                         openLog(giveUp);
-                        anomLog("App bỏ cuộc: " + giveUp);
+                        anomLog(PlaybackWatch.MARK + "App bỏ cuộc: " + giveUp);
                     }
-                    ytWebPosMs = cur;
+                    if (Updater.isDemoBuild(MainActivity.this) && EmptyVideoGap.isEmpty(cur, dur, ytWebPosMs, ytWebDurMs)) {
+                        cur = ytWebPosMs; // video chính đang trống giữa các quảng cáo: giữ vị trí đã biết, không ghi đè bằng 0:00
+                    } else {
+                        ytWebPosMs = cur;
+                    }
+                    if (dur > 0 && Updater.isDemoBuild(MainActivity.this)) anomLog(cueTracker.observe(cur));
                     if (ready && adLabelShown) {
                         adLabelShown = false; // quảng cáo đã qua: bỏ dòng chữ "đang bỏ qua"
                         sourceLabel.setText(ytPlayingLabel());
@@ -2266,21 +2293,28 @@ public class MainActivity extends Activity {
                         lastPlayRequestAt = SystemClock.elapsedRealtime();
                         adTimeline.resumeTried(lastPlayRequestAt);
                         watch.appAction(lastPlayRequestAt, "bấm phát lại");
-                        anomLog("App bấm phát lại sau quảng cáo: video đang dừng ở " + PlaybackWatch.clock(cur) + "/" + PlaybackWatch.clock(dur)
+                        anomLog(PlaybackWatch.MARK + "App bấm phát lại sau quảng cáo: video đang dừng ở " + PlaybackWatch.clock(cur) + "/" + PlaybackWatch.clock(dur)
                                 + ", readyState " + readyState
                                 + (watch.adTransition() ? " (video chính còn trống, đang chờ giữa các quảng cáo)" : ""));
                         evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
                         diag("Vừa bỏ qua quảng cáo, video đang dừng nên tự phát lại");
                     }
-                    int blockCount = obj.optInt("bk", 0);
-                    if (blockCount < ytBlockSeen) ytBlockSeen = 0; // trang vừa tải lại
-                    if (blockCount > ytBlockSeen) {
-                        ytBlockSeen = blockCount;
-                        String dialogText = obj.optString("bd", "");
-                        diag("Đã chặn lệnh dừng từ YouTube (lần " + blockCount + "): " + obj.optString("bj", "")
-                                + (dialogText.isEmpty() ? "" : " | hộp thoại: " + dialogText)
-                                + diagState(obj.optString("bs", "")));
+                    if (ready && Updater.isDemoBuild(MainActivity.this)) {
+                        long rrNow = SystemClock.elapsedRealtime();
+                        boolean atEnd = dur > 0 && cur >= dur - 1500;
+                        if (returnResume.shouldResume(rrNow, paused, ytWebUserPaused, atEnd)) {
+                            // Video dừng ngay sau khi quay lại app mà không phải bạn bấm: bấm phát lại giúp (tối đa 2 lần)
+                            lastPlayRequestAt = rrNow;
+                            watch.appAction(rrNow, "bấm phát lại sau khi quay lại");
+                            anomLog(PlaybackWatch.MARK + "App bấm phát lại sau khi quay lại: video dừng " + OpenTimer.seconds(returnResume.sinceArmedMs(rrNow))
+                                    + " sau khi quay lại (không phải bạn bấm), vị trí " + PlaybackWatch.clock(cur) + "/" + PlaybackWatch.clock(dur)
+                                    + ", readyState " + readyState + " (lần " + returnResume.tries() + ")");
+                            evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
+                        }
                     }
+                    String blockLine = pauseBlockLog.next(SystemClock.elapsedRealtime(), obj.optInt("bk", 0), obj.optString("bj", ""),
+                            obj.optString("bd", ""), diagState(obj.optString("bs", "")));
+                    if (blockLine != null) diag(blockLine); // gộp: lần đầu đầy đủ, sau đó một dòng mỗi vài giây
                     int confirmCount = obj.optInt("cf", 0);
                     if (confirmCount < ytConfirmSeen) ytConfirmSeen = 0;
                     if (confirmCount > ytConfirmSeen) {
@@ -2350,6 +2384,17 @@ public class MainActivity extends Activity {
         store.upsert(videoId, url, ytPlaceholderTitle(videoId), 0);
         currentId = videoId;
         sourceSequence++;
+        pauseBlockLog.reset();
+        cueTracker.reset();
+        returnResume.reset();
+        if (Updater.isDemoBuild(this)) {
+            handler.postDelayed(new Runnable() { // video kế do trang tự chuyển: đọc lại mốc đã cắt của video mới
+                @Override
+                public void run() {
+                    probeAdData("2,5 s sau khi trang chuyển sang video kế", false);
+                }
+            }, 2500);
+        }
         resumeAt = 0;
         ytWebPosMs = 0;
         ytWebDurMs = 0;
@@ -3861,7 +3906,7 @@ public class MainActivity extends Activity {
         String open = OPEN_LOG.dump(java.util.TimeZone.getDefault());
         String anomalies = ANOM_LOG.dump(java.util.TimeZone.getDefault());
         if (!open.isEmpty()) text = "NHẬT KÝ YOUTUBE: MỞ VIDEO, QUẢNG CÁO, LỊCH SỬ (mới nhất ở trên)\n" + open + (text.isEmpty() ? "" : "\n\nNHẬT KÝ KHÁC\n" + text);
-        if (!anomalies.isEmpty()) text = "BẤT THƯỜNG KHI XEM (mới nhất ở trên)\n" + anomalies + (text.isEmpty() ? "" : "\n\n" + text);
+        if (!anomalies.isEmpty()) text = "SỰ KIỆN KHI XEM (mới nhất ở trên; dòng có [!] là bất thường)\n" + anomalies + (text.isEmpty() ? "" : "\n\n" + text);
         final String shown = text.isEmpty() ? "Chưa có dòng nào. Khi video bị dừng hoặc app tự xử lý, dòng chẩn đoán sẽ hiện ở đây." : text;
         TextView body = label(this, shown, 13, TEXT);
         body.setTextIsSelectable(true);

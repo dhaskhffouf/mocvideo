@@ -2,8 +2,10 @@ package app.mocvideo;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Bản thử: nhìn từng lần thăm dò trạng thái video YouTube (xem trực tiếp hay chạy nền) và ghi một dòng khi thấy điều
@@ -61,6 +63,16 @@ final class PlaybackWatch {
     /** Vị trí sau quảng cáo lệch so với trước quảng cáo quá khoảng này thì ghi là LỆCH. */
     static final long AFTER_AD_TOLERANCE_MS = 3000;
 
+    /** Tiền tố đánh dấu dòng thật sự bất thường trong nhật ký (các dòng còn lại chỉ là sự kiện bình thường). */
+    static final String MARK = "[!] ";
+    /** Các loại dòng là bất thường (không tính "hết quảng cáo, khớp", vào ra chạy nền, hết đứng hình...). */
+    private static final Set<String> ANOMALY_KINDS = new HashSet<String>();
+
+    static {
+        String[] kinds = {"adstart", "adnext", "adgap", "posback", "posfwd", "dur", "reload", "pause", "stall", "error"};
+        for (String k : kinds) ANOMALY_KINDS.add(k);
+    }
+
     private final Map<String, Long> lastAt = new HashMap<String, Long>();
     private final Map<String, Integer> skipped = new HashMap<String, Integer>();
     private final List<Long> recent = new ArrayList<Long>();
@@ -84,6 +96,7 @@ final class PlaybackWatch {
 
     /** Đã thấy quảng cáo mà video chính chưa trở lại (kể cả khoảng trống giữa hai quảng cáo liền nhau). */
     private boolean adPending;
+    private long emptySince = -1;   // lúc video chính bắt đầu bị rút trống (thời lượng 0, vị trí 0:00) khi chưa thấy quảng cáo
     private long preAdCur = -1;     // vị trí video chính ngay trước quảng cáo
     private boolean gapWarned;
     private long segStart = -1;     // lúc thấy quảng cáo hiện tại
@@ -136,6 +149,7 @@ final class PlaybackWatch {
         lastAdAt = -1;
         lastAdDur = 0;
         adPending = false;
+        emptySince = -1;
         preAdCur = -1;
         gapWarned = false;
         segStart = -1;
@@ -170,7 +184,9 @@ final class PlaybackWatch {
                     // quảng cáo đầu tiên của đợt: nhớ vị trí video chính ngay trước đó
                     adPending = true;
                     gapWarned = false;
-                    preAdCur = havePrev ? prevCur : s.cur;
+                    // Chỉ tin mẫu trước nếu đó là mẫu thật của video chính (có thời lượng); vị trí app đang nhớ (s.cur, lấy từ link
+                    // lúc mở hay từ mẫu thật gần nhất) thì không bao giờ cũ hơn mẫu thật, nên lấy giá trị lớn hơn.
+                    preAdCur = (havePrev && prevDur > 0) ? Math.max(prevCur, s.cur) : s.cur;
                 }
                 beginSegment(s);
                 emit(out, "adstart", s.now, true, "Quảng cáo xuất hiện: video quảng cáo dài " + lengthText(s.adDur)
@@ -205,6 +221,19 @@ final class PlaybackWatch {
             emit(out, "reload", s.now, true, "Trang YouTube tải lại, trước đó ở " + clock(prevCur) + " | " + context(s));
         }
 
+        // Ngay TRƯỚC quảng cáo, video chính bị rút trống (thời lượng 0, vị trí 0:00) một lúc rồi mới có cờ quảng cáo (log bản 18:
+        // mẫu này làm vị trí trước đó thành 0 nên báo nhầm "Vị trí lùi" và "LỆCH"). Đó là bước chuyển: giữ nguyên các mốc cũ.
+        if (!adPending && havePrev && prevDur > 0 && s.dur <= 0 && s.cur <= 0
+                && (emptySince < 0 || s.now - emptySince <= GAP_MAX_MS)) {
+            if (emptySince < 0) emptySince = s.now;
+            bufferStart = 0;
+            bufferReported = false;
+            prevAt = s.now;
+            checkError(out, s);
+            return out;
+        }
+        emptySince = -1;
+
         // Giữa hai quảng cáo, hoặc ngay sau quảng cáo cuối, video chính còn trống (chưa có thời lượng, vị trí 0:00):
         // đó là bước chuyển bình thường, không báo là lùi vị trí, tự dừng hay đứng hình.
         if (adPending && s.dur <= 0 && lastAdAt >= 0 && s.now - lastAdAt <= GAP_MAX_MS) {
@@ -229,7 +258,8 @@ final class PlaybackWatch {
             else if (Math.abs(diff) <= AFTER_AD_TOLERANCE_MS) verdict = "trước quảng cáo " + clock(preAdCur) + ", khớp";
             else verdict = "trước quảng cáo " + clock(preAdCur) + ", LỆCH " + (diff < 0 ? "lùi " : "tiến ")
                     + OpenTimer.seconds(Math.abs(diff));
-            emit(out, "adback", s.now, true, "Hết quảng cáo, video chính chạy lại ở " + clock(s.cur) + " (" + verdict + ") | " + context(s));
+            emit(out, "adback", s.now, true, (verdict.contains("LỆCH") ? MARK : "") + "Hết quảng cáo, video chính chạy lại ở " + clock(s.cur)
+                    + " (" + verdict + ") | " + context(s));
         }
 
         if (havePrev && sameVideo) {
@@ -404,7 +434,7 @@ final class PlaybackWatch {
         }
         recent.add(now);
         lastAt.put(kind, now);
-        StringBuilder line = new StringBuilder(text);
+        StringBuilder line = new StringBuilder(ANOMALY_KINDS.contains(kind) ? MARK + text : text);
         Integer n = skipped.remove(kind);
         if (n != null) line.append(" [bỏ qua ").append(n).append(" dòng cùng loại trước đó]");
         if (burstDropped > 0) {

@@ -118,4 +118,32 @@ public class AdProbeTest {
         assertTrue(js.contains("getPlayerResponse"));
         assertTrue(js.contains("ytInitialPlayerResponse"));
     }
+
+    @Test
+    public void cutCuesAreListedSortedAfterTheCutCount() {
+        String json = "{\"ok\":1,\"src\":\"trình phát\",\"k\":[[\"adBreakHeartbeatParams\",\"s8\"]],\"pl\":[],\"sl\":[],\"pa\":[],\"fk\":[],\"ck\":[],"
+                + "\"st\":\"-1\",\"cut\":10,\"ps\":\"OK\",\"cues\":[568100,332100,1252800]}";
+        String line = AdProbe.describe("x", wrap(json));
+        assertTrue(line, line.contains("đoạn cắt mốc quảng cáo: đã bỏ 10 mục | mốc quảng cáo đã cắt: 5:32, 9:28, 20:52 (tổng 3) | trang báo trạng thái phát: OK"));
+    }
+
+    @Test
+    public void manyCuesAreCutAfterTwelveButTotalIsKept() {
+        StringBuilder cues = new StringBuilder();
+        for (int i = 1; i <= 28; i++) {
+            if (i > 1) cues.append(',');
+            cues.append(i * 60000);
+        }
+        String json = "{\"ok\":1,\"src\":\"trang\",\"k\":[],\"cut\":28,\"cues\":[" + cues + "]}";
+        String line = AdProbe.describe("x", wrap(json));
+        assertTrue(line, line.contains("mốc quảng cáo đã cắt: 1:00, 2:00, 3:00, 4:00, 5:00, 6:00, 7:00, 8:00, 9:00, 10:00, 11:00, 12:00, … (tổng 28)"));
+    }
+
+    @Test
+    public void noCuesMeansNoCuesText() {
+        String json = "{\"ok\":1,\"src\":\"trang\",\"k\":[],\"cut\":0,\"cues\":[]}";
+        assertFalse(AdProbe.describe("x", wrap(json)), AdProbe.describe("x", wrap(json)).contains("mốc quảng cáo đã cắt"));
+        String junk = "{\"ok\":1,\"src\":\"trang\",\"k\":[],\"cut\":0,\"cues\":[0,-5]}";
+        assertFalse(AdProbe.describe("x", wrap(junk)).contains("mốc quảng cáo đã cắt"));
+    }
 }

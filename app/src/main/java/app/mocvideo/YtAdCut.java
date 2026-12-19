@@ -10,6 +10,10 @@ package app.mocvideo;
  * Đoạn JavaScript phải chạy từ đầu trang (addDocumentStartJavaScript), trước khi trang gán ytInitialPlayerResponse. Nó cắt ở
  * ba chỗ: lúc trang gán ytInitialPlayerResponse (qua setter), mọi kết quả JSON.parse và mọi Response.json() (dữ liệu video
  * nạp sau). Số mục đã cắt cộng dồn vào window.__mocCut để log kiểm chứng. Chạy lại nhiều lần cũng chỉ cài một lần.
+ *
+ * Trước khi xóa, đoạn cắt ghi lại thời điểm bắt đầu của từng mốc (chỉ là số mili giây, theo id video) vào window.__mocCues để
+ * log cho biết video có đi qua mốc nào không (xem {@link CueTracker}). Việc ghi này bọc try/catch riêng và đặt trước việc
+ * xóa, nên có lỗi cũng không cản việc xóa.
  */
 final class YtAdCut {
     private YtAdCut() {
@@ -23,9 +27,28 @@ final class YtAdCut {
             + "  if (window.__mocCutOn) return;"
             + "  window.__mocCutOn = 1;"
             + "  window.__mocCut = 0;"
+            + "  window.__mocCues = {};"
             + "  var KEYS = ['adPlacements', 'playerAds', 'adSlots'];"
+            + "  function note(o) {"
+            + "    try {"
+            + "      var vid = o.videoDetails && o.videoDetails.videoId;"
+            + "      var ap = o.adPlacements;"
+            + "      if (typeof vid !== 'string' || !/^[A-Za-z0-9_-]{6,20}$/.test(vid) || !Array.isArray(ap)) return;"
+            + "      var map = window.__mocCues;"
+            + "      var n = 0; for (var q in map) n++;"
+            + "      if (!map[vid] && n >= 20) return;"
+            + "      var list = map[vid] || (map[vid] = []);"
+            + "      for (var i = 0; i < ap.length && i < 100; i++) {"
+            + "        var c = ap[i] && ap[i].adPlacementRenderer && ap[i].adPlacementRenderer.config && ap[i].adPlacementRenderer.config.adPlacementConfig;"
+            + "        var t = c && c.adTimeOffset && c.adTimeOffset.offsetStartMilliseconds;"
+            + "        var ms = /^\\d{1,9}$/.test(String(t)) ? parseInt(t, 10) : -1;"
+            + "        if (ms > 0 && list.indexOf(ms) < 0 && list.length < 100) list.push(ms);"
+            + "      }"
+            + "    } catch (e) {}"
+            + "  }"
             + "  function prune(o) {"
             + "    if (!o || typeof o !== 'object' || Array.isArray(o)) return o;"
+            + "    note(o);"
             + "    for (var i = 0; i < KEYS.length; i++) {"
             + "      var k = KEYS[i];"
             + "      if (Object.prototype.hasOwnProperty.call(o, k)) {"
