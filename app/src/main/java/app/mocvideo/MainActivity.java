@@ -365,6 +365,8 @@ public class MainActivity extends Activity {
     private final AdResume adResume = new AdResume();
     /** Bản thử: ghi thời gian mỗi lần có quảng cáo (video đứng bao lâu). Không đổi cách phát. */
     private final AdTimeline adTimeline = new AdTimeline();
+    /** Giữ vị trí xem: sau quảng cáo, nếu trang tua video chính lùi về mốc bắt đầu của link thì tua lại vị trí cũ. */
+    private final PositionGuard posGuard = new PositionGuard();
     private boolean adLabelShown;
     private final java.util.HashSet<String> cardArtAsked = new java.util.HashSet<String>();
     private final java.util.Set<String> thumbBusy = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
@@ -1871,6 +1873,7 @@ public class MainActivity extends Activity {
         ytWebPlaying = false;
         ytWebUserPaused = false;
         openLog(adTimeline.abandon(SystemClock.elapsedRealtime(), java.util.TimeZone.getDefault())); // video trước còn dở quảng cáo
+        posGuard.reset();
         adResume.reset();
         adLabelShown = false;
         ytWebSeekApplied = false;
@@ -1958,6 +1961,7 @@ public class MainActivity extends Activity {
                         openTimer.adSeen(SystemClock.elapsedRealtime());
                         adResume.adSeen(SystemClock.elapsedRealtime());
                         adTimeline.adSeen(SystemClock.elapsedRealtime(), System.currentTimeMillis(), openTimer.active());
+                        posGuard.adSeen(Math.max(0, ytWebDurMs));
                         adLabelShown = true;
                         sourceLabel.setText("Đang bỏ qua quảng cáo…");
                         return;
@@ -2031,6 +2035,19 @@ public class MainActivity extends Activity {
                     }
                     showLoading(!ready || obj.optBoolean("buf", false));
 
+                    final int polledCur = cur;
+                    int guard = posGuard.observe(SystemClock.elapsedRealtime(), cur, dur, loopEnabled);
+                    if (guard == PositionGuard.SEEK) {
+                        // Sau quảng cáo trang tua video về mốc bắt đầu của link: đưa về chỗ đang xem
+                        int back = (int) posGuard.target();
+                        openLog("Vị trí sau quảng cáo bị lùi: trước " + time(back) + ", sau " + time(cur) + ", app tua lại về "
+                                + time(back) + " (lần " + posGuard.tries() + ")");
+                        evalYtJs("var v=document.querySelector('video');if(v)v.currentTime=" + (back / 1000f) + ";");
+                        cur = back;
+                    } else if (guard == PositionGuard.GAVE_UP) {
+                        openLog("Vị trí sau quảng cáo vẫn lùi dù đã tua lại " + PositionGuard.MAX_TRIES + " lần: trước "
+                                + time((int) Math.max(0, posGuard.beforeAd())) + ", đang ở " + time(cur));
+                    }
                     ytWebPosMs = cur;
                     if (ready && adLabelShown) {
                         adLabelShown = false; // quảng cáo đã qua: bỏ dòng chữ "đang bỏ qua"
@@ -2074,7 +2091,12 @@ public class MainActivity extends Activity {
                     ytWebPlaying = !paused;
                     if (ready && !paused && readyState >= 3) openLog(openTimer.finish(SystemClock.elapsedRealtime()));
                     if (ready && !paused && readyState >= 3) {
-                        openLog(adTimeline.playing(SystemClock.elapsedRealtime(), java.util.TimeZone.getDefault()));
+                        String adLine = adTimeline.playing(SystemClock.elapsedRealtime(), java.util.TimeZone.getDefault());
+                        if (adLine != null) {
+                            adLine += " | vị trí: trước quảng cáo " + (posGuard.beforeAd() >= 0 ? time((int) posGuard.beforeAd()) : "không rõ")
+                                    + ", lúc chạy lại " + time(polledCur);
+                        }
+                        openLog(adLine);
                     } else {
                         openLog(adTimeline.stalled(SystemClock.elapsedRealtime(), (paused ? "dừng" : "đang tải")
                                 + ", readyState " + readyState + (ytWebUserPaused ? ", bạn tự dừng" : ""),
@@ -2120,6 +2142,7 @@ public class MainActivity extends Activity {
         ytWebPosMs = 0;
         ytWebDurMs = 0;
         adResume.reset();
+        posGuard.reset();
         adLabelShown = false;
         ytWebSeekApplied = true;
         Store.Item item = store.item(videoId);
@@ -3205,6 +3228,7 @@ public class MainActivity extends Activity {
     private void markYtReadyInBackground() {
         openTimer.cancel(); // chạy nền không còn thăm dò theo vòng như lúc đang xem, nên thôi đo
         adTimeline.reset();
+        posGuard.reset();
         ready = true;
         onVideoReadyForRelated();
         autoPlay = false;
@@ -5809,6 +5833,7 @@ public class MainActivity extends Activity {
         if (!ready) return;
         autoNextDoneFor = null; // tua lại thì lần hết video sau vẫn tự phát tiếp
         if (usingYtWeb) {
+            posGuard.userSeek(); // người dùng tự tua: đừng ép về vị trí cũ sau quảng cáo
             int dur = ytWebDurMs;
             ms = Math.max(0, dur > 0 ? Math.min(ms, dur) : ms);
             resumeAt = ms;
