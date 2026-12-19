@@ -30,6 +30,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
 import android.media.AudioManager;
+import android.media.AudioPlaybackConfiguration;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
@@ -37,6 +38,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.os.ParcelFileDescriptor;
 import android.text.Editable;
@@ -273,6 +275,10 @@ public class MainActivity extends Activity {
     private final PauseBlockLog pauseBlockLog = new PauseBlockLog();
     private final ReturnResume returnResume = new ReturnResume();
     private final CueTracker cueTracker = new CueTracker();
+    /** Bản thử: chẩn đoán khi video dừng lúc chạy nền (chỉ ghi nhật ký, không đổi cách chạy). */
+    private final BgStopDiag.RecentCount bgBlockCounts = new BgStopDiag.RecentCount();
+    private long bgEnterAt, bgStopAt, bgStopLoggedAt;
+    private JSONObject bgLastObj;
     private MediaSession mediaSession;
     private float touchStartX, touchStartY, startBrightness;
     private float touchStartBrightnessRaw = -1f; // giá trị screenBrightness gốc (âm = theo hệ thống)
@@ -711,6 +717,10 @@ public class MainActivity extends Activity {
         clearIdleNotification(); // quay lại app là đã thấy thông báo; đang nhắc thì thẻ trên video thay thế
         boolean wasBackground = inBackgroundMode;
         inBackgroundMode = false;
+        if (wasBackground && usingYtWeb && Updater.isDemoBuild(this)) {
+            anomLog(BgStopDiag.edgeLine("lúc quay lại", systemSnapshot()));
+        }
+        bgStopReset();
         if (Updater.isDemoBuild(this) && wasBackground && usingYtWeb && currentIsYoutube && currentId != null && ready
                 && ytWebPlaying && !ytWebUserPaused) {
             returnResume.arm(SystemClock.elapsedRealtime()); // video đang chạy nền mà không do bạn dừng: canh chừng vài giây
@@ -756,6 +766,9 @@ public class MainActivity extends Activity {
             inBackgroundMode = true;
             bgSince = SystemClock.elapsedRealtime();
             bgGraceMs = 4000;
+            bgEnterAt = bgSince;
+            bgStopReset();
+            if (Updater.isDemoBuild(this) && usingYtWeb) anomLog(BgStopDiag.edgeLine("lúc vào chạy nền", systemSnapshot()));
             if (usingYtWeb && ytWebPlayer != null) {
                 ytWebPlayer.onResume();
                 ytWebPlayer.resumeTimers();
@@ -803,14 +816,22 @@ public class MainActivity extends Activity {
                     + JS_CONFIRM_CONTINUE
                     + endGuardJs()
                     + "if(v.loop!==" + loopEnabled + ")v.loop=" + loopEnabled + ";"
-                    + (justLeft ? "if(v.muted)v.muted=false;if(v.paused&&!v.ended){try{v.play();}catch(e){}}" : "")
+                    + (justLeft ? "if(v.muted)v.muted=false;if(v.paused&&!v.ended){try{var pr=v.play();if(pr&&pr.then)pr.then(function(){window.__mocPE='';},"
+                    + "function(e){window.__mocPE=(e&&e.name)||'?';});}catch(e){window.__mocPE='sync';}}" : "")
                     + "if(document.querySelector('.ad-showing'))return JSON.stringify({ad:1,adDur:(v.duration&&isFinite(v.duration))?Math.round(v.duration*1000):0,"
                     + "adCur:Math.round((v.currentTime||0)*1000),sk:0});"
                     + JS_PAGE_VIDEO_ID
+                    // Chỉ để chẩn đoán: dữ liệu đệm còn phía trước, trạng thái trang thật (app đã giả lập hidden)
+                    + "var _bf=-1;try{var _b=v.buffered,_t=v.currentTime||0;_bf=0;for(var _i=0;_i<_b.length;_i++){"
+                    + "if(_t>=_b.start(_i)-0.1&&_t<=_b.end(_i)+0.1){_bf=Math.round((_b.end(_i)-_t)*1000);break;}}}catch(e){_bf=-1;}"
+                    + "var _vs='';try{var _d=Object.getOwnPropertyDescriptor(Document.prototype,'visibilityState');"
+                    + "_vs=String(_d&&_d.get?_d.get.call(document):document.visibilityState);}catch(e){}"
                     + "return JSON.stringify({id:id,cur:Math.round((v.currentTime||0)*1000),"
                     + "dur:(v.duration&&isFinite(v.duration))?Math.round(v.duration*1000):0,paused:v.paused,"
                     + "buf:!v.paused&&v.readyState<3,ready:v.readyState,wr:v.playbackRate||1,wm:v.muted?1:0,"
-                    + "hid:document.hidden?1:0,up:Math.round(performance.now()),err:v.error?v.error.code:0});"
+                    + "hid:document.hidden?1:0,up:Math.round(performance.now()),err:v.error?v.error.code:0,"
+                    + "ns:v.networkState,bf:_bf,vo:Math.round((v.volume==null?1:v.volume)*100),vs:_vs,pe:window.__mocPE||'',"
+                    + "bk:window.__mocBK||0,pa:window.__mocPAt?Math.max(0,Date.now()-window.__mocPAt):-1});"
                     + "})();";
             ytWebPlayer.evaluateJavascript(js, new ValueCallback<String>() {
                 @Override
@@ -848,6 +869,7 @@ public class MainActivity extends Activity {
                             return; // hết video: đã dừng theo hẹn giờ hoặc đã chuyển sang video tiếp theo
                         }
                         boolean playing = !o.optBoolean("paused", false);
+                        if (Updater.isDemoBuild(MainActivity.this)) bgStopWatch(o, playing, d);
                         if (playing != ytWebPlaying) {
                             ytWebPlaying = playing;
                             syncPlayState(playing, false);
@@ -862,6 +884,91 @@ public class MainActivity extends Activity {
                 }
             });
             handler.postDelayed(this, justLeft ? 600 : 2000);
+        }
+    };
+
+    private void bgStopReset() {
+        bgStopAt = 0;
+        bgLastObj = null;
+        bgBlockCounts.reset();
+        handler.removeCallbacks(bgStopFollowUp);
+    }
+
+    /** Chỉ bản thử: ảnh chụp tình trạng máy (màn hình, tiết kiệm pin, âm thanh). Mỗi nhóm đọc riêng, lỗi nhóm nào bỏ nhóm đó. */
+    private BgStopDiag.Snapshot systemSnapshot() {
+        BgStopDiag.Snapshot s = new BgStopDiag.Snapshot();
+        if (inBackgroundMode && bgEnterAt > 0) s.sinceBgMs = SystemClock.elapsedRealtime() - bgEnterAt;
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                s.screenOn = pm.isInteractive() ? 1 : 0;
+                s.powerSave = pm.isPowerSaveMode() ? 1 : 0;
+                s.doze = pm.isDeviceIdleMode() ? 1 : 0;
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (audioManager != null) {
+                s.musicActive = audioManager.isMusicActive() ? 1 : 0;
+                s.audioMode = audioManager.getMode();
+                s.musicVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+                s.musicVolumeMax = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                List<AudioPlaybackConfiguration> cfg = audioManager.getActivePlaybackConfigurations();
+                s.playbackCount = cfg == null ? -1 : cfg.size();
+            }
+        } catch (Exception ignored) {
+        }
+        return s;
+    }
+
+    private void fillVideoFields(BgStopDiag.Snapshot s, JSONObject o) {
+        s.readyState = o.optInt("ready", -1);
+        s.networkState = o.optInt("ns", -1);
+        s.bufferedAheadMs = o.optLong("bf", -1);
+        s.videoError = o.optInt("err", 0);
+        s.muted = o.has("wm") ? o.optInt("wm", -1) : -1;
+        s.volumePct = o.optInt("vo", -1);
+        s.visibility = o.optString("vs", "");
+        s.playError = o.optString("pe", "");
+        s.lastJsPauseAgoMs = o.has("pa") ? o.optLong("pa", -2) : -2;
+        s.blockedRecent = bgBlockCounts.increase(SystemClock.elapsedRealtime(), 10_000);
+    }
+
+    /**
+     * Chỉ bản thử, chỉ ghi nhật ký: video đang phát mà lúc chạy nền tự dừng (không phải bạn bấm) thì ghi một dòng nói rõ máy và video
+     * lúc đó ra sao; 10 s sau nếu còn dừng thì ghi thêm một dòng; chạy lại thì ghi sau bao lâu. Không đổi gì về cách phát.
+     */
+    private void bgStopWatch(JSONObject o, boolean playing, int dur) {
+        long now = SystemClock.elapsedRealtime();
+        bgBlockCounts.add(now, o.optInt("bk", 0));
+        bgLastObj = o;
+        if (playing) {
+            if (bgStopAt != 0) {
+                anomLog("Video chạy lại sau " + OpenTimer.seconds(now - bgStopAt) + " dừng (vẫn ở chạy nền)");
+                bgStopAt = 0;
+                handler.removeCallbacks(bgStopFollowUp);
+            }
+            return;
+        }
+        if (!ytWebPlaying || ytWebUserPaused || bgStopAt != 0) return;
+        if (dur > 0 && ytWebPosMs >= dur - 1500) return; // hết video
+        if (bgStopLoggedAt != 0 && now - bgStopLoggedAt < 3000) return;
+        BgStopDiag.Snapshot s = systemSnapshot();
+        fillVideoFields(s, o);
+        anomLog(PlaybackWatch.MARK + BgStopDiag.stopLine(s));
+        bgStopAt = now;
+        bgStopLoggedAt = now;
+        handler.removeCallbacks(bgStopFollowUp);
+        handler.postDelayed(bgStopFollowUp, 10_000);
+    }
+
+    private final Runnable bgStopFollowUp = new Runnable() {
+        @Override
+        public void run() {
+            if (bgStopAt == 0 || !inBackgroundMode || ytWebPlaying || ytWebUserPaused) return;
+            BgStopDiag.Snapshot s = systemSnapshot();
+            if (bgLastObj != null) fillVideoFields(s, bgLastObj);
+            anomLog(BgStopDiag.followUpLine(s, SystemClock.elapsedRealtime() - bgStopAt));
         }
     };
 
@@ -1860,6 +1967,7 @@ public class MainActivity extends Activity {
                         pauseBlockLog.reset();
                         cueTracker.reset();
                         returnResume.reset();
+                        bgStopReset();
                         anomLog("Trang YouTube bắt đầu tải: video " + pageUri.getQueryParameter("v")
                                 + (startAt == null ? "" : ", link có mốc bắt đầu t=" + startAt) + " | app đang nhớ vị trí "
                                 + PlaybackWatch.clock(Math.max(0, ytWebPosMs)));
@@ -2091,6 +2199,7 @@ public class MainActivity extends Activity {
         pauseBlockLog.reset();
         cueTracker.reset();
         returnResume.reset();
+        bgStopReset();
         ytConfirmSeen = 0;
         ytSelectedQuality = "auto";
 
@@ -2387,6 +2496,7 @@ public class MainActivity extends Activity {
         pauseBlockLog.reset();
         cueTracker.reset();
         returnResume.reset();
+        bgStopReset();
         if (Updater.isDemoBuild(this)) {
             handler.postDelayed(new Runnable() { // video kế do trang tự chuyển: đọc lại mốc đã cắt của video mới
                 @Override
