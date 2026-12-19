@@ -96,6 +96,9 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.source.MergingMediaSource;
 import androidx.media3.exoplayer.source.ProgressiveMediaSource;
+import androidx.webkit.ScriptHandler;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -111,6 +114,7 @@ import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -130,6 +134,7 @@ public class MainActivity extends Activity {
     private static final String KEY_AUTO_NEXT = "auto_next";
     private static final String KEY_LIBRARY_GROUP = "library_group";
     private static final String KEY_YT_WARM = "yt_warm";
+    private static final String KEY_YT_CUT = "yt_ad_cut";
     private static final String KEY_IDLE_STOP_ON = "idle_stop_on";
     private static final String KEY_IDLE_STOP_MINUTES = "idle_stop_minutes";
     private static final String IDLE_CHANNEL_ID = "idle_stop";
@@ -219,7 +224,7 @@ public class MainActivity extends Activity {
     private LinearLayout idleBanner, settingsScreen;
     private TextView idleBannerText, setIdleValue, setUpdateValue, setYtAccountValue;
     private View settingsGearDot, setIdleRow, setMinutesRow, setAutoNextRow, setBgRow, setGroupRow;
-    private ToggleSwitch setIdleSwitch, setAutoNextSwitch, setBgSwitch, setGroupSwitch, setWarmSwitch;
+    private ToggleSwitch setIdleSwitch, setAutoNextSwitch, setBgSwitch, setGroupSwitch, setWarmSwitch, setCutSwitch;
     private ScrollView settingsScroll;
     private static final long SLEEP_FADE_MS = 30000; // âm lượng nhỏ dần trong 30 giây cuối
     private boolean sleepFading;
@@ -372,6 +377,11 @@ public class MainActivity extends Activity {
     private final PlaybackWatch watch = new PlaybackWatch();
     private boolean adLabelShown;
     private boolean adProbed;   // bản thử: đã đọc dữ liệu quảng cáo của trang cho đợt quảng cáo này
+    /** Bản thử: cắt mốc quảng cáo khỏi dữ liệu trang (xem {@link YtAdCut}); chỉ bản thử mới có, mặc định bật. */
+    private boolean ytCutEnabled = true;
+    private ScriptHandler ytCutHandler;      // script đầu trang đã nạp (null nếu WebView không hỗ trợ hoặc đang tắt)
+    private final AdRequestCount adCount = new AdRequestCount();
+    private boolean adEpisode;               // đang trong một đợt quảng cáo, chờ ghi số yêu cầu quảng cáo bị chặn
     private final java.util.HashSet<String> cardArtAsked = new java.util.HashSet<String>();
     private final java.util.Set<String> thumbBusy = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
     private int openSequence, sourceSequence;
@@ -442,14 +452,15 @@ public class MainActivity extends Activity {
      * Chỉ bản thử: đọc (không đổi gì) dữ liệu video mà trang YouTube đã có sẵn để xem trang có cho biết trước mốc ngắt
      * quảng cáo không, rồi ghi một dòng vào nhật ký bất thường. Không ghi link, cookie hay mã (xem {@link AdProbe}).
      */
-    private void probeAdData(final String when) {
+    private void probeAdData(final String when, final boolean withBlockedCount) {
         if (!Updater.isDemoBuild(this) || !usingYtWeb || ytWebPlayer == null) return;
         try {
             ytWebPlayer.evaluateJavascript(AdProbe.JS, new ValueCallback<String>() {
                 @Override
                 public void onReceiveValue(String value) {
                     try {
-                        anomLog(AdProbe.describe(when, value));
+                        anomLog(AdProbe.describe(when, value)
+                                + (withBlockedCount ? " | " + adCount.peek() + " từ lúc trang bắt đầu tải" : ""));
                     } catch (Throwable ignored) {
                         // chẩn đoán không bao giờ được làm hỏng việc phát video
                     }
@@ -522,6 +533,65 @@ public class MainActivity extends Activity {
         toast(ytWarmEnabled ? "Bật khởi động sẵn, áp dụng từ lần mở app sau" : "Tắt khởi động sẵn, áp dụng từ lần mở app sau");
     }
 
+    /** Chỉ bản thử và chỉ khi công tắc bật: cắt mốc quảng cáo khỏi dữ liệu trang YouTube. */
+    private boolean ytCutActive() {
+        return ytCutEnabled && Updater.isDemoBuild(this);
+    }
+
+    /**
+     * Nạp đoạn cắt mốc quảng cáo chạy từ đầu trang (trước khi trang gán dữ liệu video). WebView cũ không hỗ trợ thì để
+     * onPageStarted nạp muộn hơn (có thể không kịp cắt dữ liệu gán sẵn trong trang, nhưng vẫn cắt được dữ liệu nạp sau).
+     */
+    private void installYtCut(WebView wv) {
+        if (wv == null || !ytCutActive() || ytCutHandler != null) return;
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                ytCutHandler = WebViewCompat.addDocumentStartJavaScript(wv, YtAdCut.JS,
+                        new HashSet<String>(Arrays.asList("https://m.youtube.com", "https://www.youtube.com")));
+                anomLog("Cắt mốc quảng cáo: bật, nạp từ đầu mỗi trang YouTube");
+                return;
+            }
+        } catch (Throwable ignored) {
+            // chẩn đoán và thử nghiệm không bao giờ được làm hỏng việc phát video
+        }
+        ytCutHandler = null;
+        anomLog("Cắt mốc quảng cáo: bật, nhưng WebView không hỗ trợ nạp từ đầu trang nên nạp muộn hơn");
+    }
+
+    private void removeYtCut() {
+        ScriptHandler h = ytCutHandler;
+        ytCutHandler = null;
+        if (h == null) return;
+        try {
+            h.remove();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void toggleYtCut() {
+        ytCutEnabled = !ytCutEnabled;
+        prefs.edit().putBoolean(KEY_YT_CUT, ytCutEnabled).apply();
+        if (ytCutEnabled) installYtCut(ytWebPlayer);
+        else {
+            removeYtCut();
+            anomLog("Cắt mốc quảng cáo: tắt");
+        }
+        toast(ytCutEnabled ? "Bật cắt mốc quảng cáo, áp dụng từ video kế tiếp" : "Tắt cắt mốc quảng cáo, áp dụng từ video kế tiếp");
+    }
+
+    /** Chỉ bản thử: ghi số yêu cầu quảng cáo đã bị chặn (chỉ số đếm theo loại, không ghi đường dẫn). */
+    private void logBlockedAdRequests(String when) {
+        if (!Updater.isDemoBuild(this)) return;
+        anomLog(when + ": " + adCount.takeAndReset());
+    }
+
+    /** Chỉ bản thử: báo cáo số yêu cầu quảng cáo bị chặn khi đợt quảng cáo vừa xong (video chính đã trở lại). */
+    private void reportAdEpisodeEnd() {
+        if (!adEpisode || watch.adTransition()) return;
+        adEpisode = false;
+        logBlockedAdRequests("Trong đợt quảng cáo vừa rồi");
+    }
+
     /** Chỉ bản thử: báo lý do video tự dừng, tối đa một lần mỗi 3 giây (nhật ký thì ghi đủ). Bản chính thức không hiện gì. */
     private void diag(String reason) {
         if (!Updater.isDemoBuild(this)) return;
@@ -567,6 +637,7 @@ public class MainActivity extends Activity {
         autoNext = prefs.getBoolean(KEY_AUTO_NEXT, true);
         libraryGroupEnabled = prefs.getBoolean(KEY_LIBRARY_GROUP, true);
         ytWarmEnabled = prefs.getBoolean(KEY_YT_WARM, true);
+        ytCutEnabled = prefs.getBoolean(KEY_YT_CUT, true);
         idleStopOn = prefs.getBoolean(KEY_IDLE_STOP_ON, true);
         idleStopMinutes = IdleStop.clampMinutes(prefs.getInt(KEY_IDLE_STOP_MINUTES, IdleStop.DEFAULT_MINUTES));
         idleStop = new IdleStop(idleStopOn ? idleStopMinutes : 0);
@@ -740,12 +811,15 @@ public class MainActivity extends Activity {
                         if (o.optInt("ad", 0) == 1) {
                             if (!adProbed) {
                                 adProbed = true;
-                                probeAdData("lúc quảng cáo xuất hiện (chạy nền)");
+                                adEpisode = true;
+                                logBlockedAdRequests("Yêu cầu quảng cáo bị chặn tới lúc quảng cáo xuất hiện (chạy nền)");
+                                probeAdData("lúc quảng cáo xuất hiện (chạy nền)", false);
                             }
                             return; // quảng cáo đang chạy: như trước, chưa có gì để cập nhật
                         }
                         if (isOtherYtVideo(o.optString("id", ""))) return;
                         adProbed = false;
+                        reportAdEpisodeEnd();
                         ytWebPosMs = o.optInt("cur", ytWebPosMs);
                         int d = o.optInt("dur", 0);
                         if (d > 0) {
@@ -1749,6 +1823,7 @@ public class MainActivity extends Activity {
                 try {
                     String u = request.getUrl().toString();
                     if (YtExtractor.isAdRequest(u)) {
+                        adCount.add(u); // chỉ đếm theo loại, không lưu đường dẫn
                         return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
                     }
                 } catch (Exception ignored) {
@@ -1763,9 +1838,14 @@ public class MainActivity extends Activity {
                         openTimer.mark(OpenTimer.PAGE_START, SystemClock.elapsedRealtime());
                         Uri pageUri = Uri.parse(url);
                         String startAt = pageUri.getQueryParameter("t");
+                        adCount.reset();
+                        adEpisode = false;
                         anomLog("Trang YouTube bắt đầu tải: video " + pageUri.getQueryParameter("v")
                                 + (startAt == null ? "" : ", link có mốc bắt đầu t=" + startAt) + " | app đang nhớ vị trí "
                                 + PlaybackWatch.clock(Math.max(0, ytWebPosMs)));
+                    }
+                    if (ytCutActive() && ytCutHandler == null && url != null && url.contains("youtube.com")) {
+                        view.evaluateJavascript(YtAdCut.JS, null); // WebView cũ: nạp muộn, chạy lại nhiều lần vẫn chỉ cài một lần
                     }
                     injectYtBgSpoofJs();
                     injectYtCleanPlayerJs();
@@ -1781,7 +1861,7 @@ public class MainActivity extends Activity {
                         handler.postDelayed(new Runnable() {
                             @Override
                             public void run() {
-                                probeAdData("2,5 s sau khi trang tải xong");
+                                probeAdData("2,5 s sau khi trang tải xong", true);
                             }
                         }, 2500);
                     }
@@ -1792,6 +1872,7 @@ public class MainActivity extends Activity {
                 }
             }
         });
+        installYtCut(wv);
         return wv;
     }
 
@@ -2072,7 +2153,9 @@ public class MainActivity extends Activity {
                     if (obj.optInt("ad", 0) == 1) {
                         if (!adProbed) {
                             adProbed = true;
-                            probeAdData("lúc quảng cáo xuất hiện");
+                            adEpisode = true;
+                            logBlockedAdRequests("Yêu cầu quảng cáo bị chặn tới lúc quảng cáo xuất hiện");
+                            probeAdData("lúc quảng cáo xuất hiện", false);
                         }
                         openTimer.mark(OpenTimer.VIDEO_TAG, SystemClock.elapsedRealtime());
                         openTimer.adSeen(SystemClock.elapsedRealtime());
@@ -2087,6 +2170,7 @@ public class MainActivity extends Activity {
                     if (isOtherYtVideo(obj.optString("id", ""))) return;
                     adTimeline.adGone(SystemClock.elapsedRealtime());
                     adProbed = false;
+                    reportAdEpisodeEnd();
                     openTimer.mark(OpenTimer.VIDEO_TAG, SystemClock.elapsedRealtime());
                     int cur = obj.optInt("cur", 0);
                     int dur = obj.optInt("dur", 0);
@@ -3747,6 +3831,15 @@ public class MainActivity extends Activity {
                 }
             }));
             appCard.addView(settingsDivider());
+            setCutSwitch = new ToggleSwitch(this);
+            appCard.addView(settingsRow("Cắt mốc quảng cáo (thử)", "Chỉ có ở bản thử, áp dụng từ video kế tiếp", setCutSwitch, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    toggleYtCut();
+                    refreshSettings();
+                }
+            }));
+            appCard.addView(settingsDivider());
             appCard.addView(settingsRow("Nhật ký chẩn đoán", "Chỉ có ở bản thử", label(this, "›", 22, DIM), new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -3857,6 +3950,7 @@ public class MainActivity extends Activity {
         setBgSwitch.setChecked(ytBgPlayEnabled);
         setGroupSwitch.setChecked(libraryGroupEnabled);
         if (setWarmSwitch != null) setWarmSwitch.setChecked(ytWarmEnabled);
+        if (setCutSwitch != null) setCutSwitch.setChecked(ytCutEnabled);
         describeSwitchRow(setIdleRow, "Tự dừng khi ngủ quên", idleStopOn);
         describeSwitchRow(setAutoNextRow, "Tự phát video tiếp theo", autoNext);
         describeSwitchRow(setBgRow, "Chạy nền YouTube", ytBgPlayEnabled);

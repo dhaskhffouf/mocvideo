@@ -12,14 +12,18 @@ final class AdProbe {
     private AdProbe() {
     }
 
-    /** Đoạn JavaScript chỉ đọc. Trả về chuỗi JSON: ok (1 có dữ liệu, 0 chưa có, -1 lỗi), src, k, pl, sl, pa, fk, ck, st. */
+    /**
+     * Đoạn JavaScript chỉ đọc. Trả về chuỗi JSON: ok (1 có dữ liệu, 0 chưa có, -1 lỗi), src, k, pl, sl, pa, fk, ck, st,
+     * cut (số mục đã bị đoạn cắt mốc quảng cáo xóa, -1 nếu đoạn cắt chưa nạp), ps (playabilityStatus.status).
+     */
     static final String JS = "(function(){"
             + "try {"
+            + "  var cut = (typeof window.__mocCut === 'number') ? window.__mocCut : -1;"
             + "  var p = document.getElementById('movie_player');"
             + "  var pr = null, src = '';"
             + "  if (p && typeof p.getPlayerResponse === 'function') { try { pr = p.getPlayerResponse(); src = 'trình phát'; } catch (e) {} }"
             + "  if (!pr && window.ytInitialPlayerResponse) { pr = window.ytInitialPlayerResponse; src = 'trang'; }"
-            + "  if (!pr || typeof pr !== 'object') return JSON.stringify({ok:0});"
+            + "  if (!pr || typeof pr !== 'object') return JSON.stringify({ok:0, cut:cut});"
             + "  function enumOf(v) { return (typeof v === 'string' && /^[A-Z][A-Z0-9_]{0,60}$/.test(v)) ? v : ''; }"
             + "  function numOf(v) { var t = String(v); return /^\\d{1,9}$/.test(t) ? parseInt(t, 10) : -1; }"
             + "  function nameOf(v) { return (typeof v === 'string' && /^[A-Za-z0-9_]{1,50}$/.test(v)) ? v : ''; }"
@@ -47,12 +51,13 @@ final class AdProbe {
             + "  if (Array.isArray(arr) && arr.length) { fk = keysOf(arr[0], 5); if (fk.length) ck = keysOf(arr[0][fk[0]], 8); }"
             + "  var st = '';"
             + "  try { if (p && typeof p.getAdState === 'function') { var a = String(p.getAdState()); if (/^-?\\d{1,3}$/.test(a)) st = a; } } catch (e) {}"
-            + "  return JSON.stringify({ok:1, src:src, k:keys, pl:pl, sl:sl, pa:pa, fk:fk, ck:ck, st:st});"
+            + "  var ps = enumOf(dig(pr, ['playabilityStatus', 'status']));"
+            + "  return JSON.stringify({ok:1, src:src, k:keys, pl:pl, sl:sl, pa:pa, fk:fk, ck:ck, st:st, cut:cut, ps:ps});"
             + "} catch (e) { return JSON.stringify({ok:-1, e:String(e).replace(/[^A-Za-z0-9 :_.-]/g, '').slice(0, 60)}); }"
             + "})();";
 
     /** Dòng tối đa bao nhiêu ký tự (cắt bớt phần đuôi nếu dài hơn). */
-    static final int MAX_LINE = 700;
+    static final int MAX_LINE = 900;
 
     /**
      * Tóm kết quả của {@link #JS} (đúng như WebView trả về, tức là một chuỗi JSON đã được bọc thêm một lớp nháy kép)
@@ -71,7 +76,7 @@ final class AdProbe {
             return head + "): không đọc được kết quả";
         }
         int ok = o.optInt("ok", -1);
-        if (ok == 0) return head + "): trang chưa có dữ liệu video để đọc";
+        if (ok == 0) return head + "): trang chưa có dữ liệu video để đọc" + cutText(o.optInt("cut", -1));
         if (ok != 1) return head + "): lỗi khi đọc " + o.optString("e", "");
 
         StringBuilder sb = new StringBuilder(head);
@@ -91,6 +96,14 @@ final class AdProbe {
             }
         }
 
+        sb.append(cutText(o.optInt("cut", -1)));
+
+        String ps = o.optString("ps", "");
+        if (!ps.isEmpty()) sb.append(" | trang báo trạng thái phát: ").append(ps);
+
+        String st = o.optString("st", "");
+        if (!st.isEmpty()) sb.append(" | trạng thái quảng cáo của trình phát: ").append(st);
+
         JSONArray pl = o.optJSONArray("pl");
         if (pl != null && pl.length() > 0) {
             sb.append(" | adPlacements:");
@@ -102,8 +115,8 @@ final class AdProbe {
                 sb.append(kind.isEmpty() ? "?" : kind);
                 long start = e.optLong(1, -1);
                 long end = e.optLong(2, -1);
-                if (start >= 0) sb.append(" từ giây ").append(OpenTimer.seconds(start));
-                if (end >= 0) sb.append(" đến giây ").append(OpenTimer.seconds(end));
+                if (start >= 0 && end >= 0) sb.append(' ').append(plain(start)).append('–').append(OpenTimer.seconds(end));
+                else if (start >= 0) sb.append(" từ ").append(OpenTimer.seconds(start));
                 if (i < pl.length() - 1) sb.append(';');
             }
         }
@@ -139,14 +152,21 @@ final class AdProbe {
             if (!ck.isEmpty()) sb.append(" → ").append(ck);
         }
 
-        String st = o.optString("st", "");
-        if (!st.isEmpty()) sb.append(" | trạng thái quảng cáo của trình phát: ").append(st);
-
         if (sb.length() > MAX_LINE) {
             sb.setLength(MAX_LINE);
             sb.append('…');
         }
         return sb.toString();
+    }
+
+    private static String cutText(int cut) {
+        return cut >= 0 ? " | đoạn cắt mốc quảng cáo: đã bỏ " + cut + " mục" : " | đoạn cắt mốc quảng cáo: chưa nạp";
+    }
+
+    /** Số giây không kèm chữ "s" (để ghép thành khoảng 332,1–568,1 s). */
+    private static String plain(long ms) {
+        String t = OpenTimer.seconds(ms);
+        return t.endsWith(" s") ? t.substring(0, t.length() - 2) : t;
     }
 
     private static String kindText(String code) {
