@@ -5,6 +5,7 @@ import static app.mocvideo.Ui.*;
 import android.Manifest;
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.app.AlertDialog;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -62,6 +63,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.ConsoleMessage;
 import android.webkit.CookieManager;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -136,6 +138,8 @@ public class MainActivity extends Activity {
     private static final String KEY_AUTO_NEXT = "auto_next";
     private static final String KEY_LIBRARY_GROUP = "library_group";
     private static final String KEY_YT_WARM = "yt_warm";
+    /** Bản thử: mốc giờ của lần thoát gần nhất đã ghi vào nhật ký (để không ghi trùng ở lần mở sau). */
+    private static final String KEY_DIAG_EXIT_SEEN = "diag_exit_seen";
     private static final String KEY_YT_CUT = "yt_ad_cut";
     private static final String KEY_IDLE_STOP_ON = "idle_stop_on";
     private static final String KEY_IDLE_STOP_MINUTES = "idle_stop_minutes";
@@ -462,6 +466,54 @@ public class MainActivity extends Activity {
     }
 
     /**
+     * Chỉ bản thử: lưu nhật ký ra file riêng của app để app bị hệ thống tắt hẳn rồi mở lại vẫn còn dòng cũ, và ghi
+     * lý do lần chạy trước kết thúc. Chỉ làm một lần cho mỗi tiến trình (màn hình dựng lại thì bỏ qua).
+     */
+    private void startDiagPersistence() {
+        if (!Updater.isDemoBuild(this)) return;
+        try {
+            int oldLines = ANOM_LOG.attach(new File(getFilesDir(), "diag_anom.txt"));
+            OPEN_LOG.attach(new File(getFilesDir(), "diag_open.txt"));
+            DIAG_LOG.attach(new File(getFilesDir(), "diag_other.txt"));
+            if (oldLines < 0) return; // cùng tiến trình, đã gắn rồi
+            anomLog(ProcessDiag.restartLine(oldLines));
+            logPreviousExit();
+        } catch (RuntimeException ignored) {
+            // chỉ là chẩn đoán, không để làm hỏng việc mở app
+        }
+    }
+
+    /** Chỉ bản thử: ghi lý do hệ thống cho biết về các lần chạy trước đã kết thúc (Android 11 trở lên). */
+    private void logPreviousExit() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+        if (am == null) return;
+        List<ApplicationExitInfo> exits = am.getHistoricalProcessExitReasons(null, 0, 3);
+        if (exits == null) return;
+        long seen = prefs.getLong(KEY_DIAG_EXIT_SEEN, 0L);
+        long newest = seen;
+        long now = System.currentTimeMillis();
+        // Danh sách mới nhất trước; ghi cũ trước để dòng mới nhất nằm trên cùng khi xem nhật ký
+        for (int i = exits.size() - 1; i >= 0; i--) {
+            ApplicationExitInfo info = exits.get(i);
+            if (info.getTimestamp() <= seen) continue;
+            anomLog(ProcessDiag.exitLine(info.getReason(), info.getStatus(), info.getImportance(), info.getTimestamp(),
+                    info.getRss(), info.getDescription(), now, java.util.TimeZone.getDefault()));
+            newest = Math.max(newest, info.getTimestamp());
+        }
+        if (newest > seen) prefs.edit().putLong(KEY_DIAG_EXIT_SEEN, newest).apply();
+    }
+
+    /** Chỉ bản thử: hệ thống báo thiếu bộ nhớ thì ghi lại mức báo, đang chạy nền hay không và bộ nhớ Java đang dùng. */
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (!Updater.isDemoBuild(this) || !ProcessDiag.shouldLogTrim(level)) return;
+        Runtime rt = Runtime.getRuntime();
+        anomLog(ProcessDiag.trimLine(level, inBackgroundMode, (rt.totalMemory() - rt.freeMemory()) >> 20, rt.maxMemory() >> 20));
+    }
+
+    /**
      * Chỉ bản thử: đọc (không đổi gì) dữ liệu video mà trang YouTube đã có sẵn để xem trang có cho biết trước mốc ngắt
      * quảng cáo không, rồi ghi một dòng vào nhật ký bất thường. Không ghi link, cookie hay mã (xem {@link AdProbe}).
      */
@@ -624,6 +676,7 @@ public class MainActivity extends Activity {
         CookieManager.getInstance().setAcceptCookie(true);
         store = Store.get(this);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        startDiagPersistence();
         thumbs = new ThumbLoader();
         seriesMemory = new SeriesMemory(new SeriesMemory.Storage() {
             @Override
@@ -1028,6 +1081,10 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (Updater.isDemoBuild(this)) {
+            boolean playingNow = usingYtWeb ? ytWebPlaying : (exoPlayer != null && exoPlayer.isPlaying());
+            anomLog(ProcessDiag.destroyLine(isFinishing(), isChangingConfigurations(), inBackgroundMode, playingNow));
+        }
         handler.removeCallbacks(hideControlsRunnable);
         handler.removeCallbacks(singleTapRunnable);
         handler.removeCallbacks(seekChainEnd);
@@ -1979,6 +2036,16 @@ public class MainActivity extends Activity {
         });
 
         wv.setWebViewClient(new WebViewClient() {
+            /** Chỉ ghi nhật ký (lưu file ngay) rồi giữ nguyên cách cũ: không xử lý nên hệ thống tắt app theo. */
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                try {
+                    anomLog(ProcessDiag.renderGoneLine(detail.didCrash(), detail.rendererPriorityAtExit(), inBackgroundMode));
+                } catch (RuntimeException ignored) {
+                }
+                return false;
+            }
+
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 try {
