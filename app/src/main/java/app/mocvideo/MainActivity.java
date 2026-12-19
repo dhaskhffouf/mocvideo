@@ -363,6 +363,8 @@ public class MainActivity extends Activity {
     private long lastCardAt = -1;
     // Sau khi bỏ qua quảng cáo YouTube: tự phát lại nếu trang để video dừng; adLabelShown = dòng chữ "đang bỏ qua" còn trên màn hình
     private final AdResume adResume = new AdResume();
+    /** Bản thử: ghi thời gian mỗi lần có quảng cáo (video đứng bao lâu). Không đổi cách phát. */
+    private final AdTimeline adTimeline = new AdTimeline();
     private boolean adLabelShown;
     private final java.util.HashSet<String> cardArtAsked = new java.util.HashSet<String>();
     private final java.util.Set<String> thumbBusy = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
@@ -393,7 +395,7 @@ public class MainActivity extends Activity {
     private static final DiagLog DIAG_LOG = new DiagLog(60);
 
     /** Thời gian mở video YouTube (bản thử): ghi riêng vì nhật ký chung bị dòng "chặn lệnh dừng" tràn rất nhanh. */
-    private static final DiagLog OPEN_LOG = new DiagLog(30);
+    private static final DiagLog OPEN_LOG = new DiagLog(40);
     private final OpenTimer openTimer = new OpenTimer();
     /** Đã mở video YouTube nào kể từ lúc mở app chưa (để biết video đang đo có phải lần đầu không). */
     private boolean ytOpenedSinceLaunch;
@@ -433,6 +435,7 @@ public class MainActivity extends Activity {
     /** Đang đo thời gian mở video mà không còn mở nữa (đóng trình phát, chuyển sang video khác loại): ghi dòng bỏ dở. */
     private void abandonOpenTimer() {
         openLog(openTimer.abandon(SystemClock.elapsedRealtime()));
+        openLog(adTimeline.abandon(SystemClock.elapsedRealtime(), java.util.TimeZone.getDefault()));
     }
 
     private void toggleYtWarm() {
@@ -1867,6 +1870,7 @@ public class MainActivity extends Activity {
         ytWebDurMs = 0;
         ytWebPlaying = false;
         ytWebUserPaused = false;
+        openLog(adTimeline.abandon(SystemClock.elapsedRealtime(), java.util.TimeZone.getDefault())); // video trước còn dở quảng cáo
         adResume.reset();
         adLabelShown = false;
         ytWebSeekApplied = false;
@@ -1953,11 +1957,13 @@ public class MainActivity extends Activity {
                         openTimer.mark(OpenTimer.VIDEO_TAG, SystemClock.elapsedRealtime());
                         openTimer.adSeen(SystemClock.elapsedRealtime());
                         adResume.adSeen(SystemClock.elapsedRealtime());
+                        adTimeline.adSeen(SystemClock.elapsedRealtime(), System.currentTimeMillis(), openTimer.active());
                         adLabelShown = true;
                         sourceLabel.setText("Đang bỏ qua quảng cáo…");
                         return;
                     }
                     if (isOtherYtVideo(obj.optString("id", ""))) return;
+                    adTimeline.adGone(SystemClock.elapsedRealtime());
                     openTimer.mark(OpenTimer.VIDEO_TAG, SystemClock.elapsedRealtime());
                     int cur = obj.optInt("cur", 0);
                     int dur = obj.optInt("dur", 0);
@@ -2033,6 +2039,7 @@ public class MainActivity extends Activity {
                     if (ready && adResume.shouldResume(SystemClock.elapsedRealtime(), paused, ytWebUserPaused)) {
                         // Trang để video chính dừng sau quảng cáo: bấm phát lại giúp người dùng
                         lastPlayRequestAt = SystemClock.elapsedRealtime();
+                        adTimeline.resumeTried(lastPlayRequestAt);
                         evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
                         diag("Vừa bỏ qua quảng cáo, video đang dừng nên tự phát lại");
                     }
@@ -2066,6 +2073,13 @@ public class MainActivity extends Activity {
                     }
                     ytWebPlaying = !paused;
                     if (ready && !paused && readyState >= 3) openLog(openTimer.finish(SystemClock.elapsedRealtime()));
+                    if (ready && !paused && readyState >= 3) {
+                        openLog(adTimeline.playing(SystemClock.elapsedRealtime(), java.util.TimeZone.getDefault()));
+                    } else {
+                        openLog(adTimeline.stalled(SystemClock.elapsedRealtime(), (paused ? "dừng" : "đang tải")
+                                + ", readyState " + readyState + (ytWebUserPaused ? ", bạn tự dừng" : ""),
+                                java.util.TimeZone.getDefault()));
+                    }
                     if (!dragging) {
                         seekBar.setProgress(cur);
                         timeNow.setText(time(cur));
@@ -3190,6 +3204,7 @@ public class MainActivity extends Activity {
     /** Lúc chạy nền không có vòng cập nhật của màn hình, nên video mới tự được đánh dấu sẵn sàng khi đã có thời lượng. */
     private void markYtReadyInBackground() {
         openTimer.cancel(); // chạy nền không còn thăm dò theo vòng như lúc đang xem, nên thôi đo
+        adTimeline.reset();
         ready = true;
         onVideoReadyForRelated();
         autoPlay = false;
@@ -3597,7 +3612,7 @@ public class MainActivity extends Activity {
     private void showDiagLog() {
         String text = DIAG_LOG.dump(java.util.TimeZone.getDefault());
         String open = OPEN_LOG.dump(java.util.TimeZone.getDefault());
-        if (!open.isEmpty()) text = "NHẬT KÝ YOUTUBE: THỜI GIAN MỞ VIDEO, LỊCH SỬ (mới nhất ở trên)\n" + open + (text.isEmpty() ? "" : "\n\nNHẬT KÝ KHÁC\n" + text);
+        if (!open.isEmpty()) text = "NHẬT KÝ YOUTUBE: MỞ VIDEO, QUẢNG CÁO, LỊCH SỬ (mới nhất ở trên)\n" + open + (text.isEmpty() ? "" : "\n\nNHẬT KÝ KHÁC\n" + text);
         final String shown = text.isEmpty() ? "Chưa có dòng nào. Khi video bị dừng hoặc app tự xử lý, dòng chẩn đoán sẽ hiện ở đây." : text;
         TextView body = label(this, shown, 13, TEXT);
         body.setTextIsSelectable(true);
