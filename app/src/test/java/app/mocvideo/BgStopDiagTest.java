@@ -41,34 +41,6 @@ public class BgStopDiagTest {
     }
 
     @Test
-    public void anotherAppPlayingWhileOurVideoIsStoppedIsTheMainHint() {
-        BgStopDiag.Snapshot s = base();
-        s.playbackCount = 1;
-        s.musicActive = 1;
-        assertTrue(BgStopDiag.stopLine(s), BgStopDiag.stopLine(s).endsWith("nhiều khả năng app khác đã chiếm quyền âm thanh"));
-        s.playbackCount = 0;
-        assertTrue(BgStopDiag.hint(s, true), BgStopDiag.hint(s, true).contains("app khác đã chiếm"));
-    }
-
-    @Test
-    public void soundWhileOurVideoPlaysIsNotBlamedOnAnotherApp() {
-        BgStopDiag.Snapshot s = base();
-        s.playbackCount = 1;
-        s.musicActive = 1;
-        assertFalse(BgStopDiag.hint(s, false), BgStopDiag.hint(s, false).contains("app khác"));
-    }
-
-    @Test
-    public void callModeWinsOverEverythingElse() {
-        BgStopDiag.Snapshot s = base();
-        s.audioMode = 2;
-        s.playbackCount = 1;
-        assertTrue(BgStopDiag.hint(s, true), BgStopDiag.hint(s, true).contains("cuộc gọi"));
-        s.audioMode = 3;
-        assertTrue(BgStopDiag.hint(s, true).contains("đàm thoại"));
-    }
-
-    @Test
     public void otherHints() {
         BgStopDiag.Snapshot s = base();
         s.playError = "NotAllowedError";
@@ -113,7 +85,7 @@ public class BgStopDiagTest {
         s.musicActive = 1;
         String f = BgStopDiag.followUpLine(s, 10_000);
         assertTrue(f, f.startsWith("Video vẫn dừng sau 10,0 s (chạy nền) | màn hình sáng"));
-        assertTrue(f, f.endsWith("app khác đã chiếm quyền âm thanh"));
+        assertTrue(f, f.endsWith("máy đang có âm thanh nhưng chưa biết số luồng trước lúc dừng nên chưa chắc do app khác"));
         String e = BgStopDiag.edgeLine("lúc vào chạy nền", base());
         assertEquals("Tình trạng máy lúc vào chạy nền | màn hình sáng | tiết kiệm pin: không, Doze: không"
                 + " | âm thanh trên máy: 0 luồng đang phát, isMusicActive không | chế độ âm thanh: bình thường | âm lượng nhạc 7/15", e);
@@ -161,15 +133,138 @@ public class BgStopDiagTest {
         assertTrue(BgStopDiag.stopLine(s), BgStopDiag.stopLine(s).contains(", lệnh pause cuối từ trang cách 3,2 s | lệnh dừng"));
     }
 
+
     @Test
-    public void otherAppHintSaysWhenThePageIssuedNoStop() {
+    public void ringingAndCallModesWinOverEverythingElse() {
         BgStopDiag.Snapshot s = base();
-        s.playbackCount = 1;
+        s.audioMode = 1;
+        s.playbackCount = 3;
+        s.countBefore = 2;
+        assertEquals("máy đang đổ chuông (cuộc gọi tới), hệ thống nhường âm thanh cho cuộc gọi", BgStopDiag.hint(s, true));
+        s.audioMode = 2;
+        assertTrue(BgStopDiag.hint(s, true), BgStopDiag.hint(s, true).contains("cuộc gọi hay đàm thoại"));
+        s.audioMode = 3;
+        assertTrue(BgStopDiag.hint(s, true).contains("đàm thoại"));
+    }
+
+    @Test
+    public void streamCountRisingAtTheStopPointsToAnotherApp() {
+        BgStopDiag.Snapshot s = base();
+        s.countBefore = 2;
+        s.playbackCount = 3;
+        assertEquals("số luồng âm thanh tăng từ 2 lên 3 đúng lúc video dừng: nhiều khả năng app khác vừa phát âm thanh và lấy quyền âm thanh",
+                BgStopDiag.hint(s, true));
         s.lastJsPauseAgoMs = -1;
         assertTrue(BgStopDiag.hint(s, true), BgStopDiag.hint(s, true).endsWith("quyền âm thanh (trang không ra lệnh dừng)"));
         s.lastJsPauseAgoMs = 9000;
         assertTrue(BgStopDiag.hint(s, true).endsWith("(trang không ra lệnh dừng)"));
         s.lastJsPauseAgoMs = 800;
-        assertTrue(BgStopDiag.hint(s, true), BgStopDiag.hint(s, true).endsWith("quyền âm thanh"));
+        assertTrue(BgStopDiag.hint(s, true).endsWith("quyền âm thanh"));
+    }
+
+    @Test
+    public void risingCountIsNotBlamedWhenTheVideoIsStillPlaying() {
+        BgStopDiag.Snapshot s = base();
+        s.countBefore = 2;
+        s.playbackCount = 3;
+        assertFalse(BgStopDiag.hint(s, false), BgStopDiag.hint(s, false).contains("app khác"));
+    }
+
+    @Test
+    public void unchangedCountAtTheStopWaitsForTheFollowUp() {
+        BgStopDiag.Snapshot s = base();
+        s.countBefore = 2;
+        s.playbackCount = 2;
+        assertEquals("số luồng âm thanh không đổi lúc dừng (2 → 2), chưa đủ để kết luận, xem dòng ghi sau 10 s",
+                BgStopDiag.hint(s, true));
+    }
+
+    @Test
+    public void followUpTellsWhetherAnotherStreamReplacedTheVideo() {
+        BgStopDiag.Snapshot s = base();
+        s.countBefore = 2;
+        s.playbackCount = 2; // video đã dừng mà số luồng vẫn 2: có luồng khác thay thế
+        assertEquals("sau khi video dừng số luồng âm thanh không giảm (2 → 2): có âm thanh khác thay thế, nhiều khả năng app khác đang giữ quyền âm thanh",
+                BgStopDiag.hint(s, true, true));
+        s.playbackCount = 1; // giảm đúng phần của video
+        assertEquals("số luồng âm thanh giảm đúng phần của video (2 → 1): không thấy âm thanh khác thay thế",
+                BgStopDiag.hint(s, true, true));
+        s.playbackCount = 0;
+        assertTrue(BgStopDiag.hint(s, true, true), BgStopDiag.hint(s, true, true).contains("giảm đúng phần của video (2 → 0)"));
+    }
+
+    @Test
+    public void otherCausesStillComeBeforeTheAudioGuessWhenCountsAreUnknown() {
+        BgStopDiag.Snapshot s = base();
+        s.playbackCount = 1;
+        s.musicActive = 1;
+        assertEquals("máy đang có âm thanh nhưng chưa biết số luồng trước lúc dừng nên chưa chắc do app khác", BgStopDiag.hint(s, true));
+        assertFalse(BgStopDiag.hint(s, false), BgStopDiag.hint(s, false).contains("app khác"));
+    }
+
+    @Test
+    public void stopLineShowsTrendAndKindsOfSound() {
+        BgStopDiag.Snapshot s = base();
+        s.playbackCount = 3;
+        s.countBefore = 2;
+        s.trend = "2 (từ 22,0 s trước) → 3 (từ 1,9 s trước)";
+        s.usages = "nhạc/video ×2, thông báo";
+        String line = BgStopDiag.stopLine(s);
+        assertTrue(line, line.contains("âm thanh trên máy: 3 luồng đang phát, isMusicActive không"
+                + " | diễn biến số luồng: 2 (từ 22,0 s trước) → 3 (từ 1,9 s trước)"
+                + " | loại âm thanh đang phát: nhạc/video ×2, thông báo | chế độ âm thanh: bình thường"));
+        assertTrue(line, line.endsWith("gợi ý: số luồng âm thanh tăng từ 2 lên 3 đúng lúc video dừng: nhiều khả năng app khác vừa phát âm thanh và lấy quyền âm thanh"));
+    }
+
+    @Test
+    public void usageNamesAndSummary() {
+        assertEquals("nhạc/video", BgStopDiag.usageName(1));
+        assertEquals("chuông", BgStopDiag.usageName(6));
+        assertEquals("trợ lý ảo", BgStopDiag.usageName(16));
+        assertEquals("loại 99", BgStopDiag.usageName(99));
+        assertEquals("", BgStopDiag.usageSummary(new int[0]));
+        assertEquals("", BgStopDiag.usageSummary(null));
+        assertEquals("nhạc/video ×2, thông báo, đàm thoại", BgStopDiag.usageSummary(new int[]{1, 5, 1, 2}));
+        assertEquals("không rõ loại", BgStopDiag.usageSummary(new int[]{0}));
+    }
+
+    @Test
+    public void streamTrendGroupsEqualSamplesIntoSegments() {
+        BgStopDiag.StreamTrend t = new BgStopDiag.StreamTrend();
+        assertEquals("", t.describe(1000));
+        assertEquals(-1, t.last());
+        t.add(0, 2);
+        t.add(2000, 2);
+        t.add(4000, 2);
+        t.add(6000, 3);
+        t.add(8000, 3);
+        assertEquals(3, t.last());
+        assertEquals("2 (từ 8,0 s trước) → 3 (từ 2,0 s trước)", t.describe(8000));
+        assertEquals("2 (từ 10,0 s trước) → 3 (từ 4,0 s trước)", t.describe(10_000));
+    }
+
+    @Test
+    public void streamTrendKeepsFourSegmentsAndIgnoresUnreadable() {
+        BgStopDiag.StreamTrend t = new BgStopDiag.StreamTrend();
+        t.add(0, 1);
+        t.add(1000, 2);
+        t.add(2000, -1); // không đọc được: bỏ qua
+        t.add(3000, 3);
+        t.add(4000, 4);
+        t.add(5000, 5);
+        assertEquals("2 (từ 5,0 s trước) → 3 (từ 3,0 s trước) → 4 (từ 2,0 s trước) → 5 (từ 1,0 s trước)", t.describe(6000));
+        t.reset();
+        assertEquals("", t.describe(6000));
+        assertEquals(-1, t.last());
+    }
+
+    @Test
+    public void streamTrendForgetsTheOldestSamplesBeyondItsCapacity() {
+        BgStopDiag.StreamTrend t = new BgStopDiag.StreamTrend();
+        for (int i = 0; i < 40; i++) t.add(i * 1000L, i % 2); // luân phiên 0,1,0,1…
+        String d = t.describe(40_000);
+        assertEquals(4, d.split(" → ").length);
+        assertTrue(d, d.endsWith("(từ 1,0 s trước)"));
+        assertEquals(1, t.last());
     }
 }

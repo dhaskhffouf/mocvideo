@@ -279,6 +279,9 @@ public class MainActivity extends Activity {
     private final BgStopDiag.RecentCount bgBlockCounts = new BgStopDiag.RecentCount();
     private long bgEnterAt, bgStopAt, bgStopLoggedAt;
     private JSONObject bgLastObj;
+    /** Số luồng âm thanh trên máy qua các lần thăm dò nền, và số luồng ở lần thăm dò ngay trước lúc dừng. */
+    private final BgStopDiag.StreamTrend streamTrend = new BgStopDiag.StreamTrend();
+    private int bgStopCountBefore = -1;
     private MediaSession mediaSession;
     private float touchStartX, touchStartY, startBrightness;
     private float touchStartBrightnessRaw = -1f; // giá trị screenBrightness gốc (âm = theo hệ thống)
@@ -891,7 +894,20 @@ public class MainActivity extends Activity {
         bgStopAt = 0;
         bgLastObj = null;
         bgBlockCounts.reset();
+        streamTrend.reset();
+        bgStopCountBefore = -1;
         handler.removeCallbacks(bgStopFollowUp);
+    }
+
+    /** Chỉ bản thử: số luồng âm thanh đang phát trên máy (kể cả app khác), -1 nếu không đọc được. */
+    private int streamCount() {
+        try {
+            if (audioManager == null) return -1;
+            List<AudioPlaybackConfiguration> cfg = audioManager.getActivePlaybackConfigurations();
+            return cfg == null ? -1 : cfg.size();
+        } catch (Exception e) {
+            return -1;
+        }
     }
 
     /** Chỉ bản thử: ảnh chụp tình trạng máy (màn hình, tiết kiệm pin, âm thanh). Mỗi nhóm đọc riêng, lỗi nhóm nào bỏ nhóm đó. */
@@ -915,6 +931,18 @@ public class MainActivity extends Activity {
                 s.musicVolumeMax = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
                 List<AudioPlaybackConfiguration> cfg = audioManager.getActivePlaybackConfigurations();
                 s.playbackCount = cfg == null ? -1 : cfg.size();
+                if (cfg != null) {
+                    // Chỉ loại âm thanh (nhạc/video, thông báo, đàm thoại…), không biết và không ghi tên app nào
+                    try {
+                        int[] kinds = new int[cfg.size()];
+                        for (int i = 0; i < kinds.length; i++) {
+                            android.media.AudioAttributes attrs = cfg.get(i).getAudioAttributes();
+                            kinds[i] = attrs == null ? 0 : attrs.getUsage();
+                        }
+                        s.usages = BgStopDiag.usageSummary(kinds);
+                    } catch (Exception ignored) {
+                    }
+                }
             }
         } catch (Exception ignored) {
         }
@@ -942,6 +970,8 @@ public class MainActivity extends Activity {
         long now = SystemClock.elapsedRealtime();
         bgBlockCounts.add(now, o.optInt("bk", 0));
         bgLastObj = o;
+        int countBefore = streamTrend.last();       // số luồng ở lần thăm dò trước (lúc video còn chạy)
+        streamTrend.add(now, streamCount());
         if (playing) {
             if (bgStopAt != 0) {
                 anomLog("Video chạy lại sau " + OpenTimer.seconds(now - bgStopAt) + " dừng (vẫn ở chạy nền)");
@@ -955,6 +985,9 @@ public class MainActivity extends Activity {
         if (bgStopLoggedAt != 0 && now - bgStopLoggedAt < 3000) return;
         BgStopDiag.Snapshot s = systemSnapshot();
         fillVideoFields(s, o);
+        s.countBefore = countBefore;
+        s.trend = streamTrend.describe(now);
+        bgStopCountBefore = countBefore;
         anomLog(PlaybackWatch.MARK + BgStopDiag.stopLine(s));
         bgStopAt = now;
         bgStopLoggedAt = now;
@@ -966,9 +999,13 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             if (bgStopAt == 0 || !inBackgroundMode || ytWebPlaying || ytWebUserPaused) return;
+            long now = SystemClock.elapsedRealtime();
             BgStopDiag.Snapshot s = systemSnapshot();
             if (bgLastObj != null) fillVideoFields(s, bgLastObj);
-            anomLog(BgStopDiag.followUpLine(s, SystemClock.elapsedRealtime() - bgStopAt));
+            streamTrend.add(now, s.playbackCount);
+            s.countBefore = bgStopCountBefore;
+            s.trend = streamTrend.describe(now);
+            anomLog(BgStopDiag.followUpLine(s, now - bgStopAt));
         }
     };
 
