@@ -671,4 +671,71 @@ public class PlaybackWatchTest {
         List<String> back = w.observe(main(1000, 101000));
         assertTrue(back.get(0), back.get(0).startsWith("Quay lại xem trực tiếp"));
     }
+
+    /** Mẫu lúc trang đặt lại phần tử video: vị trí 0:00, readyState 0, thời lượng vẫn còn (log bản 21, 14:49:59). */
+    private static PlaybackWatch.Sample reset(long now) {
+        PlaybackWatch.Sample s = main(now, 0);
+        s.readyState = 0;
+        s.buffering = true; // chạy mà thiếu dữ liệu
+        return s;
+    }
+
+    @Test
+    public void videoElementResetForTwoSecondsIsNotAJumpAndIsNoted() {
+        PlaybackWatch w = new PlaybackWatch();
+        play(w, 4);                       // tới 2,0 s thực, vị trí 102,0 s
+        assertNone(w.observe(reset(3000)));
+        assertNone(w.observe(reset(4000)));
+        // trở lại đúng chỗ cũ sau 2 s: không lùi, không nhảy; một dòng nhẹ không có [!]
+        List<String> lines = w.observe(main(5000, 105000));
+        assertEquals(lines.toString(), 1, lines.size());
+        String l = lines.get(0);
+        assertTrue(l, l.startsWith("Video chính bị đặt về 0:00 trong 2,0 s, app giữ vị trí 1:42 | vị trí 1:45/10:00, chạy"));
+        assertFalse(l, l.startsWith("[!]"));
+    }
+
+    @Test
+    public void longerResetStillCountsTheElapsedTimeAsPlayedTime() {
+        PlaybackWatch w = new PlaybackWatch();
+        play(w, 4);                       // vị trí 102,0 s lúc 2,0 s thực
+        for (int t = 3000; t <= 11000; t += 500) assertNone(w.observe(reset(t)));
+        // 9 s sau mẫu thật cuối, video đã đi tiếp 9 s: không được báo là nhảy tới
+        List<String> lines = w.observe(main(11500, 111000));
+        assertEquals(lines.toString(), 1, lines.size());
+        assertTrue(lines.get(0), lines.get(0).startsWith("Video chính bị đặt về 0:00 trong 8,5 s"));
+    }
+
+    @Test
+    public void backToTheStartForRealIsStillALongBackJump() {
+        PlaybackWatch w = new PlaybackWatch();
+        w.observe(main(0, 300000));
+        PlaybackWatch.Sample s = main(500, 0);   // có dữ liệu (readyState 4): tua về đầu thật
+        List<String> lines = w.observe(s);
+        assertEquals(1, lines.size());
+        assertTrue(lines.get(0), lines.get(0).startsWith("[!] Vị trí lùi 300,0 s: 5:00 → 0:00"));
+    }
+
+    @Test
+    public void resetBeyondThirtySecondsIsCheckedNormally() {
+        PlaybackWatch w = new PlaybackWatch();
+        play(w, 4);
+        int t = 3000;
+        for (; t <= 33000; t += 500) w.observe(reset(t));
+        List<String> lines = w.observe(reset(t));
+        boolean back = false;
+        for (String x : lines) if (x.startsWith("[!] Vị trí lùi")) back = true;
+        assertTrue(lines.toString(), back);
+    }
+
+    @Test
+    public void newVideoWithZeroPositionIsNotSwallowedAsAReset() {
+        PlaybackWatch w = new PlaybackWatch();
+        play(w, 4);
+        PlaybackWatch.Sample n = reset(3000);
+        n.videoId = "bbbbbbbbbbb"; // video khác: là đổi video chứ không phải đặt lại
+        List<String> lines = w.observe(n);
+        boolean changed = false;
+        for (String x : lines) if (x.startsWith("Trang đổi video: aaaaaaaaaaa → bbbbbbbbbbb")) changed = true;
+        assertTrue(lines.toString(), changed);
+    }
 }

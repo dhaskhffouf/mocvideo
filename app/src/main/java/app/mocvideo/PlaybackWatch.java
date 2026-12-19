@@ -97,6 +97,7 @@ final class PlaybackWatch {
     /** Đã thấy quảng cáo mà video chính chưa trở lại (kể cả khoảng trống giữa hai quảng cáo liền nhau). */
     private boolean adPending;
     private long emptySince = -1;   // lúc video chính bắt đầu bị rút trống (thời lượng 0, vị trí 0:00) khi chưa thấy quảng cáo
+    private boolean resetSeen;      // trong lúc đó có mẫu "đặt lại": thời lượng còn nguyên, vị trí 0:00, readyState 0
     private long preAdCur = -1;     // vị trí video chính ngay trước quảng cáo
     private boolean gapWarned;
     private long segStart = -1;     // lúc thấy quảng cáo hiện tại
@@ -150,6 +151,7 @@ final class PlaybackWatch {
         lastAdDur = 0;
         adPending = false;
         emptySince = -1;
+        resetSeen = false;
         preAdCur = -1;
         gapWarned = false;
         segStart = -1;
@@ -223,15 +225,25 @@ final class PlaybackWatch {
 
         // Ngay TRƯỚC quảng cáo, video chính bị rút trống (thời lượng 0, vị trí 0:00) một lúc rồi mới có cờ quảng cáo (log bản 18:
         // mẫu này làm vị trí trước đó thành 0 nên báo nhầm "Vị trí lùi" và "LỆCH"). Đó là bước chuyển: giữ nguyên các mốc cũ.
-        if (!adPending && havePrev && prevDur > 0 && s.dur <= 0 && s.cur <= 0
+        // Trang cũng có lúc đặt lại phần tử video của CÙNG video: vị trí 0:00, readyState 0, thời lượng còn nguyên, khoảng
+        // 2 giây rồi trở lại đúng chỗ cũ (log bản 21, 14:49:59). Cũng không phải lùi hay nhảy vị trí; giữ mốc cũ và kể cả
+        // thời điểm mẫu thật cuối cùng, để lúc trở lại phần trôi đi trong thời gian đó vẫn được tính là thời gian trôi.
+        boolean resetSample = s.dur > 0 && s.readyState == 0 && sameVideo;
+        if (!adPending && havePrev && prevDur > 0 && s.cur <= 0 && (s.dur <= 0 || resetSample)
                 && (emptySince < 0 || s.now - emptySince <= GAP_MAX_MS)) {
             if (emptySince < 0) emptySince = s.now;
             bufferStart = 0;
             bufferReported = false;
-            prevAt = s.now;
+            if (resetSample) resetSeen = true;
+            else prevAt = s.now;
             checkError(out, s);
             return out;
         }
+        if (emptySince >= 0 && resetSeen && prevCur > 0) {
+            emit(out, "reset", s.now, true, "Video chính bị đặt về 0:00 trong " + OpenTimer.seconds(s.now - emptySince)
+                    + ", app giữ vị trí " + clock(prevCur) + " | " + context(s));
+        }
+        resetSeen = false;
         emptySince = -1;
 
         // Giữa hai quảng cáo, hoặc ngay sau quảng cáo cuối, video chính còn trống (chưa có thời lượng, vị trí 0:00):

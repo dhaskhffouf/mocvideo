@@ -859,8 +859,8 @@ public class MainActivity extends Activity {
                         reportAdEpisodeEnd();
                         int d = o.optInt("dur", 0);
                         int bgCur = o.optInt("cur", ytWebPosMs);
-                        if (!(Updater.isDemoBuild(MainActivity.this) && EmptyVideoGap.isEmpty(bgCur, d, ytWebPosMs, ytWebDurMs))) {
-                            ytWebPosMs = bgCur; // video chính đang trống giữa các quảng cáo thì giữ vị trí đã biết
+                        if (!EmptyVideoGap.isEmpty(bgCur, d, o.optInt("ready", -1), ytWebPosMs, ytWebDurMs)) {
+                            ytWebPosMs = bgCur; // video chính đang trống (giữa quảng cáo) hay vừa bị trang đặt lại thì giữ vị trí đã biết
                         }
                         if (d > 0 && Updater.isDemoBuild(MainActivity.this)) anomLog(cueTracker.observe(ytWebPosMs));
                         if (d > 0) {
@@ -2424,8 +2424,8 @@ public class MainActivity extends Activity {
                         openLog(giveUp);
                         anomLog(PlaybackWatch.MARK + "App bỏ cuộc: " + giveUp);
                     }
-                    if (Updater.isDemoBuild(MainActivity.this) && EmptyVideoGap.isEmpty(cur, dur, ytWebPosMs, ytWebDurMs)) {
-                        cur = ytWebPosMs; // video chính đang trống giữa các quảng cáo: giữ vị trí đã biết, không ghi đè bằng 0:00
+                    if (EmptyVideoGap.isEmpty(cur, dur, readyState, ytWebPosMs, ytWebDurMs)) {
+                        cur = ytWebPosMs; // video chính đang trống (giữa quảng cáo) hay vừa bị trang đặt lại: giữ vị trí đã biết, không ghi đè bằng 0:00
                     } else {
                         ytWebPosMs = cur;
                     }
