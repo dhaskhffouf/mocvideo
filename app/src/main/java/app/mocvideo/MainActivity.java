@@ -234,6 +234,14 @@ public class MainActivity extends Activity {
     private boolean searchLoading;
     private int searchSeq;
 
+    // Lịch sử xem của tài khoản YouTube (chỉ đọc), nằm trong mục xổ xuống của tab YouTube khi đã đăng nhập
+    private boolean ytHistoryMode;   // đang chọn chip "Lịch sử YouTube"
+    private boolean historyShown;    // lần dựng danh sách gần nhất có hiện lịch sử (chip nào đang sáng)
+    private boolean historyLoading, historyLoaded, historyLoginSeen;
+    private String historyToken, historyError;
+    private List<YtExtractor.SearchItem> historyItems = new ArrayList<YtExtractor.SearchItem>();
+    private int historySeq;
+
     // Gợi ý từ khóa dưới ô nhập và ảnh bìa kết quả
     private LinearLayout suggestBox;
     private int suggestSeq;
@@ -891,7 +899,22 @@ public class MainActivity extends Activity {
 
     /** Trạng thái đăng nhập YouTube hiện ở dòng "Tài khoản YouTube" trong Cài đặt. */
     private void updateLoginVisuals() {
+        boolean now = YtExtractor.isLoggedIn();
+        if (now != historyLoginSeen) { // đăng nhập hoặc đăng xuất: bỏ lịch sử của tài khoản cũ
+            historyLoginSeen = now;
+            resetHistory();
+        }
         refreshSettings();
+    }
+
+    private void resetHistory() {
+        historySeq++;
+        ytHistoryMode = false;
+        historyLoading = false;
+        historyLoaded = false;
+        historyToken = null;
+        historyError = null;
+        historyItems = new ArrayList<YtExtractor.SearchItem>();
     }
 
     private void openYtLoginDialog() {
@@ -3574,7 +3597,7 @@ public class MainActivity extends Activity {
     private void showDiagLog() {
         String text = DIAG_LOG.dump(java.util.TimeZone.getDefault());
         String open = OPEN_LOG.dump(java.util.TimeZone.getDefault());
-        if (!open.isEmpty()) text = "THỜI GIAN MỞ YOUTUBE (mới nhất ở trên)\n" + open + (text.isEmpty() ? "" : "\n\nNHẬT KÝ KHÁC\n" + text);
+        if (!open.isEmpty()) text = "NHẬT KÝ YOUTUBE: THỜI GIAN MỞ VIDEO, LỊCH SỬ (mới nhất ở trên)\n" + open + (text.isEmpty() ? "" : "\n\nNHẬT KÝ KHÁC\n" + text);
         final String shown = text.isEmpty() ? "Chưa có dòng nào. Khi video bị dừng hoặc app tự xử lý, dòng chẩn đoán sẽ hiện ở đây." : text;
         TextView body = label(this, shown, 13, TEXT);
         body.setTextIsSelectable(true);
@@ -4505,6 +4528,123 @@ public class MainActivity extends Activity {
                 });
             }
         }.start();
+    }
+
+    /** token null: tải lại từ trang đầu; khác null: tải trang sau. Chỉ đọc, không đổi gì trên tài khoản YouTube. */
+    private void loadHistory(final String token) {
+        final int seq = ++historySeq;
+        historyLoading = true;
+        historyError = null;
+        if (token == null) {
+            historyItems = new ArrayList<YtExtractor.SearchItem>();
+            historyToken = null;
+            historyLoaded = false;
+        }
+        refreshLibrary();
+        new Thread() {
+            @Override
+            public void run() {
+                YtExtractor.HistoryResult result = null;
+                String error = null;
+                try {
+                    result = YtExtractor.history(token);
+                } catch (Throwable e) {
+                    error = message(e);
+                }
+                final YtExtractor.HistoryResult got = result;
+                final String problem = error;
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing() || seq != historySeq) return;
+                        historyLoading = false;
+                        String where = token == null ? "Lịch sử YouTube, trang đầu: " : "Lịch sử YouTube, trang sau: ";
+                        if (got == null) {
+                            historyError = problem == null ? "Không tải được lịch sử" : problem;
+                            openLog(where + "lỗi, " + historyError);
+                        } else {
+                            historyLoaded = true;
+                            Set<String> have = new HashSet<String>();
+                            for (YtExtractor.SearchItem it : historyItems) have.add(it.id);
+                            for (YtExtractor.SearchItem it : got.page.items) {
+                                if (have.add(it.id)) historyItems.add(it);
+                            }
+                            historyToken = got.page.items.isEmpty() ? null : got.page.continuation;
+                            if (got.signedOut && historyItems.isEmpty()) {
+                                historyError = "Phiên đăng nhập YouTube đã hết hạn. Hãy đăng nhập lại ở Cài đặt";
+                            }
+                            openLog(where + got.hint);
+                        }
+                        if (ytHistoryMode && "yt".equals(activeTab) && searchQuery == null) refreshLibrary();
+                    }
+                });
+            }
+        }.start();
+    }
+
+    /** Danh sách lịch sử xem YouTube (thay cho danh sách video đã xem khi chip "Lịch sử YouTube" đang sáng). */
+    private void renderHistory() {
+        LinearLayout top = row(this);
+        top.addView(pill(this, "Tải lại", PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                loadHistory(null);
+            }
+        }), size(this, -2, 34, 0));
+        libraryBox.addView(top, spaced(4));
+
+        if (historyItems.isEmpty()) {
+            String text;
+            int color = DIM;
+            if (historyLoading) {
+                text = "Đang tải lịch sử YouTube…";
+            } else if (historyError != null) {
+                text = historyError;
+                color = ERROR;
+            } else if (historyLoaded) {
+                text = "Lịch sử xem trống. Có thể tài khoản đã tắt lưu lịch sử xem trên YouTube.";
+            } else {
+                text = "Chạm Tải lại để xem lịch sử YouTube.";
+            }
+            TextView hint = label(this, text, 14, color);
+            hint.setPadding(dp(2), dp(12), 0, 0);
+            libraryBox.addView(hint);
+            if (!historyLoading && historyError != null) {
+                libraryBox.addView(pill(this, "Thử lại", ACCENT, new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        loadHistory(null);
+                    }
+                }), size(this, -2, 36, 0));
+            }
+            return;
+        }
+        for (YtExtractor.SearchItem item : historyItems) libraryBox.addView(searchCard(item), spaced(8));
+
+        if (historyLoading) {
+            TextView more = label(this, "Đang tải thêm…", 13, DIM);
+            more.setPadding(dp(2), dp(12), 0, 0);
+            libraryBox.addView(more);
+        } else if (historyError != null) {
+            TextView err = label(this, historyError, 13, ERROR);
+            err.setPadding(dp(2), dp(12), 0, dp(4));
+            libraryBox.addView(err);
+            libraryBox.addView(pill(this, "Thử lại", ACCENT, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    loadHistory(historyToken);
+                }
+            }), size(this, -2, 36, 0));
+        } else if (historyToken != null) {
+            LinearLayout.LayoutParams p = size(this, -2, 40, 0);
+            p.topMargin = dp(10);
+            libraryBox.addView(pill(this, "Xem thêm", PANEL, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    loadHistory(historyToken);
+                }
+            }), p);
+        }
     }
 
     private void closeSearch() {
@@ -5813,12 +5953,15 @@ public class MainActivity extends Activity {
             }
         }
         String platformName = isYtTab ? "YouTube" : "Facebook";
+        final boolean historyAvail = isYtTab && YtExtractor.isLoggedIn(); // đã đăng nhập thì có thêm mục Lịch sử YouTube
+        final boolean historyOn = historyAvail && ytHistoryMode;
+        historyShown = historyOn;
         String viewedTitle = filtered.isEmpty()
                 ? "Video " + platformName + " đã xem"
                 : "Video " + platformName + " đã xem (" + filtered.size() + ")";
         final List<WatchQueue.Entry> queued = queue.list();
         if (queued.isEmpty()) {
-            setViewedHeader(libraryHeader, viewedTitle, !filtered.isEmpty());
+            setViewedHeader(libraryHeader, viewedTitle, !filtered.isEmpty() || historyAvail);
         } else {
             // Hàng đợi nằm trên cùng, bên dưới là danh sách đã xem với tiêu đề riêng
             setViewedHeader(libraryHeader, "Hàng đợi xem sau (" + queued.size() + ")", false);
@@ -5839,16 +5982,20 @@ public class MainActivity extends Activity {
             for (WatchQueue.Entry entry : queued) libraryBox.addView(queueCard(entry), spaced(8));
             TextView viewedHeader = label(this, viewedTitle, 13, DIM);
             viewedHeader.setPadding(dp(2), dp(20), 0, 0);
-            setViewedHeader(viewedHeader, viewedTitle, !filtered.isEmpty());
+            setViewedHeader(viewedHeader, viewedTitle, !filtered.isEmpty() || historyAvail);
             libraryBox.addView(viewedHeader);
+        }
+        if (!filtered.isEmpty() || historyAvail) addLibraryFilterBar(filtered, platformName, historyAvail);
+        if (historyOn) {
+            renderHistory();
+            updateHomeJobs();
+            return;
         }
         if (filtered.isEmpty()) {
             TextView hint = label(this, "Chưa có video " + platformName + ". Dán link ở trên, hoặc trong app "
                     + platformName + " bấm Chia sẻ rồi chọn Mốc Video.", 14, DIM);
             hint.setPadding(dp(2), dp(10), 0, 0);
             libraryBox.addView(hint);
-        } else {
-            addLibraryFilterBar(filtered, platformName);
         }
         List<Store.Item> shownItems = new ArrayList<Store.Item>();
         for (Store.Item item : filtered) {
@@ -5891,7 +6038,8 @@ public class MainActivity extends Activity {
             header.setPadding(dp(2), top, 0, 0);
             return;
         }
-        String filterName = libraryFilter == LibraryFilter.FINISHED ? "Đã xong"
+        String filterName = historyShown ? "Lịch sử YouTube"
+                : libraryFilter == LibraryFilter.FINISHED ? "Đã xong"
                 : libraryFilter == LibraryFilter.UNFINISHED ? "Chưa xong" : "";
         header.setText(libraryFiltersOpen ? title + "  ▲"
                 : title + (filterName.isEmpty() ? "" : " · " + filterName) + "  ▼");
@@ -5909,7 +6057,7 @@ public class MainActivity extends Activity {
     }
 
     /** Hàng chọn Chưa xong, Đã xong, và nút dọn các video đã xem xong; chỉ hiện khi mũi tên ▼ đã mở. */
-    private void addLibraryFilterBar(final List<Store.Item> filtered, String platformName) {
+    private void addLibraryFilterBar(final List<Store.Item> filtered, String platformName, boolean historyAvail) {
         if (!libraryFiltersOpen) return;
         int unfinished = 0;
         final List<Store.Item> finished = new ArrayList<Store.Item>();
@@ -5920,12 +6068,13 @@ public class MainActivity extends Activity {
         LinearLayout chips = row(this);
         chips.addView(filterChip("Chưa xong (" + unfinished + ")", LibraryFilter.UNFINISHED), size(this, -2, 34, 0));
         chips.addView(filterChip("Đã xong (" + finished.size() + ")", LibraryFilter.FINISHED), size(this, -2, 34, 6));
+        if (historyAvail) chips.addView(historyChip(), size(this, -2, 34, 6));
         HorizontalScrollView scroller = new HorizontalScrollView(this);
         scroller.setHorizontalScrollBarEnabled(false);
         scroller.addView(chips);
         libraryBox.addView(scroller, spaced(8));
 
-        if (finished.isEmpty()) return;
+        if (historyShown || finished.isEmpty()) return;
         int markCount = 0;
         for (Store.Item item : finished) markCount += store.marks(item.id).size();
         final String question = "Xóa " + finished.size() + " video đã xem xong khỏi danh sách " + platformName
@@ -5952,11 +6101,26 @@ public class MainActivity extends Activity {
     }
 
     private TextView filterChip(String text, final int mode) {
-        TextView chip = pill(this, text, libraryFilter == mode ? ACCENT : PANEL, new View.OnClickListener() {
+        TextView chip = pill(this, text, !historyShown && libraryFilter == mode ? ACCENT : PANEL, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                ytHistoryMode = false;
                 libraryFilter = mode;
                 refreshLibrary();
+            }
+        });
+        chip.setPadding(dp(12), 0, dp(12), 0);
+        return chip;
+    }
+
+    /** Chip "Lịch sử YouTube" (chỉ khi đã đăng nhập): chạm để xem video đã xem trên tài khoản, lần đầu sẽ tải từ YouTube. */
+    private TextView historyChip() {
+        TextView chip = pill(this, "Lịch sử YouTube", historyShown ? ACCENT : PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                ytHistoryMode = true;
+                if (!historyLoaded && !historyLoading) loadHistory(null);
+                else refreshLibrary();
             }
         });
         chip.setPadding(dp(12), 0, dp(12), 0);

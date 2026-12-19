@@ -1,0 +1,25 @@
+{
+  "contents": {"twoColumnBrowseResultsRenderer": {"tabs": [{"tabRenderer": {"selected": true, "content": {"sectionListRenderer": {"contents": [
+    {"itemSectionRenderer": {"header": {"itemSectionHeaderRenderer": {"title": {"simpleText": "Hôm nay"}}}, "contents": [
+      {"videoRenderer": {"videoId": "histvideo01", "title": {"runs": [{"text": "Bài hát "}, {"text": "đã nghe"}]},
+        "lengthText": {"simpleText": "4:05"}, "ownerText": {"runs": [{"text": "Kênh Nhạc"}]},
+        "viewCountText": {"simpleText": "2.345 lượt xem"},
+        "navigationEndpoint": {"watchEndpoint": {"videoId": "histvideo01"}}}},
+      {"videoRenderer": {"videoId": "histvideo02", "title": {"simpleText": "Phim dài tập 5"},
+        "lengthText": {"simpleText": "1:20:30"}, "shortBylineText": {"runs": [{"text": "Kênh Phim"}]}}},
+      {"reelShelfRenderer": {"items": [{"reelItemRenderer": {"videoId": "reelreel001"}}, {"videoRenderer": {"videoId": "reelinside01", "title": {"simpleText": "Trong kệ Shorts"}}}]}},
+      {"videoRenderer": {"videoId": "shortshort1", "title": {"simpleText": "Một video Shorts"},
+        "lengthText": {"simpleText": "0:30"}, "navigationEndpoint": {"reelWatchEndpoint": {"videoId": "shortshort1"}}}}
+    ]}},
+    {"itemSectionRenderer": {"header": {"itemSectionHeaderRenderer": {"title": {"simpleText": "Hôm qua"}}}, "contents": [
+      {"lockupViewModel": {"contentId": "histlockup1", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+        "contentImage": {"thumbnailViewModel": {"overlays": [{"thumbnailBottomOverlayViewModel": {"badges": [{"thumbnailBadgeViewModel": {"text": "7:05"}}]}}]}},
+        "metadata": {"lockupMetadataViewModel": {"title": {"content": "Video kiểu mới"}, "metadata": {"contentMetadataViewModel": {"metadataRows": [
+          {"metadataParts": [{"text": {"content": "Kênh Mới"}}]}, {"metadataParts": [{"text": {"content": "5 N lượt xem"}}]}]}}}}}},
+      {"videoRenderer": {"videoId": "histvideo01", "title": {"simpleText": "Bài hát đã nghe (xem lại hôm qua)"}}},
+      {"playlistRenderer": {"playlistId": "PL1", "title": {"simpleText": "Danh sách phát"}}},
+      {"channelRenderer": {"channelId": "UC1", "title": {"simpleText": "Kênh"}}}
+    ]}},
+    {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "HISTORY_NEXT_TOKEN"}}}}
+  ]}}}}]}}
+}

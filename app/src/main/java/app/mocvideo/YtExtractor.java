@@ -402,6 +402,85 @@ public final class YtExtractor {
         return parseSearch(raw);
     }
 
+    // ==================== LỊCH SỬ XEM CỦA TÀI KHOẢN ====================
+
+    /** Chuỗi cookie YouTube của WebView (phiên đăng nhập), hoặc rỗng nếu không có. Chỉ dùng để gọi youtube.com, không ghi ra đâu. */
+    static String loginCookie() {
+        try {
+            String c = CookieManager.getInstance().getCookie("https://www.youtube.com");
+            return c == null ? "" : c;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** Một trang lịch sử xem: danh sách video cùng vài số liệu để bản thử ghi nhật ký (không chứa cookie). */
+    public static final class HistoryResult {
+        public final SearchPage page;
+        public final int httpCode;
+        public final int bytes;
+        /** Trang trả về có vẻ là trang yêu cầu đăng nhập (phiên đã hết hạn). */
+        public final boolean signedOut;
+        /** Dòng tóm tắt cho nhật ký chẩn đoán. */
+        public final String hint;
+
+        HistoryResult(SearchPage page, int httpCode, int bytes, boolean signedOut, String hint) {
+            this.page = page;
+            this.httpCode = httpCode;
+            this.bytes = bytes;
+            this.signedOut = signedOut;
+            this.hint = hint;
+        }
+    }
+
+    /**
+     * Đọc một trang lịch sử xem của tài khoản đang đăng nhập (continuation null là trang đầu). Gửi cookie và chữ ký
+     * SAPISIDHASH tới youtube.com qua HTTPS như trang YouTube vẫn làm. Lỗi mạng, chưa đăng nhập hay phiên hết hạn
+     * thì ném IOException có câu báo lỗi tiếng Việt để hiện cho người dùng.
+     */
+    public static HistoryResult history(String continuation) throws IOException {
+        String cookie = loginCookie();
+        String auth = YtAuth.authorization(cookie, System.currentTimeMillis() / 1000L);
+        if (auth == null) throw new IOException("Chưa đăng nhập YouTube. Hãy đăng nhập ở Cài đặt, mục Tài khoản YouTube");
+        String payload;
+        try {
+            JSONObject client = new JSONObject().put("clientName", "WEB")
+                    .put("clientVersion", CLIENT_VERSION).put("hl", "vi").put("gl", "VN");
+            JSONObject context = new JSONObject().put("client", client)
+                    .put("user", new JSONObject().put("lockedSafetyMode", false))
+                    .put("request", new JSONObject().put("useSsl", true));
+            JSONObject body = new JSONObject().put("context", context);
+            if (continuation != null) body.put("continuation", continuation);
+            else body.put("browseId", "FEhistory");
+            payload = body.toString();
+        } catch (JSONException e) {
+            throw new IOException("Không tạo được yêu cầu lịch sử");
+        }
+        int[] code = new int[1];
+        String raw = postJsonAuth("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false", payload, auth, cookie, code);
+        if (code[0] == 401 || code[0] == 403) {
+            throw new IOException("Phiên đăng nhập YouTube đã hết hạn (mã " + code[0] + "). Hãy đăng nhập lại ở Cài đặt");
+        }
+        if (code[0] >= 400) throw new IOException("YouTube trả lỗi mã " + code[0] + ", thử lại sau");
+        if (raw == null || raw.trim().isEmpty()) throw new IOException("YouTube không trả kết quả, kiểm tra kết nối mạng");
+        SearchPage page = parseSearch(raw);
+        return new HistoryResult(page, code[0], raw.length(), looksSignedOut(raw), historyHint(raw, page, code[0]));
+    }
+
+    /** Phản hồi trông như trang bắt đăng nhập (chỉ có ý nghĩa khi không đọc được video nào). */
+    static boolean looksSignedOut(String raw) {
+        return raw != null && (raw.contains("signInEndpoint") || raw.contains("ServiceLogin"));
+    }
+
+    /** Tóm tắt một phản hồi lịch sử cho nhật ký chẩn đoán: mã HTTP, kích thước, số mục, có trang sau, loại thẻ video thấy được. */
+    static String historyHint(String raw, SearchPage page, int httpCode) {
+        return "HTTP " + httpCode + ", " + (raw == null ? 0 : raw.length()) + " ký tự, " + page.items.size() + " mục"
+                + ", trang sau " + (page.continuation != null ? "có" : "không")
+                + " | videoRenderer " + (raw != null && raw.contains("\"videoRenderer\"") ? "có" : "không")
+                + ", lockupViewModel " + (raw != null && raw.contains("\"lockupViewModel\"") ? "có" : "không")
+                + ", yêu cầu đăng nhập " + (looksSignedOut(raw) ? "có" : "không");
+    }
+
     /** Gợi ý từ khóa khi đang gõ (tối đa 8). Lỗi mạng thì ném IOException để nơi gọi bỏ qua. */
     public static List<String> suggest(String text) throws IOException {
         String q = text == null ? "" : text.trim();
@@ -601,6 +680,32 @@ public final class YtExtractor {
         os.close();
 
         InputStream in = conn.getResponseCode() < 400 ? conn.getInputStream() : conn.getErrorStream();
+        return readStream(in);
+    }
+
+    /** POST JSON kèm cookie và chữ ký đăng nhập; mã HTTP trả về qua codeOut[0]. Không bao giờ ghi các giá trị này ra nhật ký. */
+    private static String postJsonAuth(String targetUrl, String jsonBody, String authorization, String cookie,
+                                       int[] codeOut) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(targetUrl).openConnection();
+        conn.setRequestMethod("POST");
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(20000);
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+        conn.setRequestProperty("User-Agent", WEB_UA);
+        conn.setRequestProperty("X-YouTube-Client-Name", "1");
+        conn.setRequestProperty("X-YouTube-Client-Version", CLIENT_VERSION);
+        conn.setRequestProperty("Authorization", authorization);
+        conn.setRequestProperty("Cookie", cookie);
+        conn.setRequestProperty("Origin", YtAuth.ORIGIN);
+        conn.setRequestProperty("X-Origin", YtAuth.ORIGIN);
+        conn.setRequestProperty("X-Goog-AuthUser", "0");
+        conn.setRequestProperty("X-Youtube-Bootstrap-Logged-In", "true");
+        OutputStream os = conn.getOutputStream();
+        os.write(jsonBody.getBytes("UTF-8"));
+        os.close();
+        codeOut[0] = conn.getResponseCode();
+        InputStream in = codeOut[0] < 400 ? conn.getInputStream() : conn.getErrorStream();
         return readStream(in);
     }
 
