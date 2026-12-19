@@ -371,6 +371,7 @@ public class MainActivity extends Activity {
     private static final DiagLog ANOM_LOG = new DiagLog(150);
     private final PlaybackWatch watch = new PlaybackWatch();
     private boolean adLabelShown;
+    private boolean adProbed;   // bản thử: đã đọc dữ liệu quảng cáo của trang cho đợt quảng cáo này
     private final java.util.HashSet<String> cardArtAsked = new java.util.HashSet<String>();
     private final java.util.Set<String> thumbBusy = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
     private int openSequence, sourceSequence;
@@ -435,6 +436,28 @@ public class MainActivity extends Activity {
     private void anomLog(String line) {
         if (line == null || !Updater.isDemoBuild(this)) return;
         ANOM_LOG.add(System.currentTimeMillis(), line);
+    }
+
+    /**
+     * Chỉ bản thử: đọc (không đổi gì) dữ liệu video mà trang YouTube đã có sẵn để xem trang có cho biết trước mốc ngắt
+     * quảng cáo không, rồi ghi một dòng vào nhật ký bất thường. Không ghi link, cookie hay mã (xem {@link AdProbe}).
+     */
+    private void probeAdData(final String when) {
+        if (!Updater.isDemoBuild(this) || !usingYtWeb || ytWebPlayer == null) return;
+        try {
+            ytWebPlayer.evaluateJavascript(AdProbe.JS, new ValueCallback<String>() {
+                @Override
+                public void onReceiveValue(String value) {
+                    try {
+                        anomLog(AdProbe.describe(when, value));
+                    } catch (Throwable ignored) {
+                        // chẩn đoán không bao giờ được làm hỏng việc phát video
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+            // như trên
+        }
     }
 
     /** Chỉ bản thử: đưa một lần thăm dò (JSON từ trang) cho bộ phát hiện bất thường và ghi các dòng nó trả về. */
@@ -714,8 +737,15 @@ public class MainActivity extends Activity {
                         if (raw.isEmpty()) return;
                         JSONObject o = new JSONObject(raw);
                         feedWatch(o, true);
-                        if (o.optInt("ad", 0) == 1) return; // quảng cáo đang chạy: như trước, chưa có gì để cập nhật
+                        if (o.optInt("ad", 0) == 1) {
+                            if (!adProbed) {
+                                adProbed = true;
+                                probeAdData("lúc quảng cáo xuất hiện (chạy nền)");
+                            }
+                            return; // quảng cáo đang chạy: như trước, chưa có gì để cập nhật
+                        }
                         if (isOtherYtVideo(o.optString("id", ""))) return;
+                        adProbed = false;
                         ytWebPosMs = o.optInt("cur", ytWebPosMs);
                         int d = o.optInt("dur", 0);
                         if (d > 0) {
@@ -1744,7 +1774,18 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (usingYtWeb && url != null && url.contains("/watch")) openTimer.mark(OpenTimer.PAGE_DONE, SystemClock.elapsedRealtime());
+                if (usingYtWeb && url != null && url.contains("/watch")) {
+                    openTimer.mark(OpenTimer.PAGE_DONE, SystemClock.elapsedRealtime());
+                    if (Updater.isDemoBuild(MainActivity.this)) {
+                        // chờ trình phát của trang khởi tạo xong rồi mới đọc dữ liệu quảng cáo
+                        handler.postDelayed(new Runnable() {
+                            @Override
+                            public void run() {
+                                probeAdData("2,5 s sau khi trang tải xong");
+                            }
+                        }, 2500);
+                    }
+                }
                 if (usingYtWeb && url != null && url.contains("youtube.com")) {
                     injectYtBgSpoofJs();
                     injectYtCleanPlayerJs();
@@ -2029,6 +2070,10 @@ public class MainActivity extends Activity {
                     JSONObject obj = new JSONObject(raw);
                     feedWatch(obj, false);
                     if (obj.optInt("ad", 0) == 1) {
+                        if (!adProbed) {
+                            adProbed = true;
+                            probeAdData("lúc quảng cáo xuất hiện");
+                        }
                         openTimer.mark(OpenTimer.VIDEO_TAG, SystemClock.elapsedRealtime());
                         openTimer.adSeen(SystemClock.elapsedRealtime());
                         adResume.adSeen(SystemClock.elapsedRealtime());
@@ -2041,6 +2086,7 @@ public class MainActivity extends Activity {
                     }
                     if (isOtherYtVideo(obj.optString("id", ""))) return;
                     adTimeline.adGone(SystemClock.elapsedRealtime());
+                    adProbed = false;
                     openTimer.mark(OpenTimer.VIDEO_TAG, SystemClock.elapsedRealtime());
                     int cur = obj.optInt("cur", 0);
                     int dur = obj.optInt("dur", 0);
@@ -2137,7 +2183,8 @@ public class MainActivity extends Activity {
                         adTimeline.resumeTried(lastPlayRequestAt);
                         watch.appAction(lastPlayRequestAt, "bấm phát lại");
                         anomLog("App bấm phát lại sau quảng cáo: video đang dừng ở " + PlaybackWatch.clock(cur) + "/" + PlaybackWatch.clock(dur)
-                                + ", readyState " + readyState);
+                                + ", readyState " + readyState
+                                + (watch.adTransition() ? " (video chính còn trống, đang chờ giữa các quảng cáo)" : ""));
                         evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
                         diag("Vừa bỏ qua quảng cáo, video đang dừng nên tự phát lại");
                     }

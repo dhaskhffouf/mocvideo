@@ -10,6 +10,9 @@ import java.util.Map;
  * bất thường: vị trí nhảy lùi hay nhảy tới không do người dùng, đổi video hay thời lượng, trang tải lại, đứng hình
  * (tải kéo dài), video tự dừng, lỗi video, trang tự đổi tốc độ hay tắt tiếng, vào ra chạy nền, quảng cáo xuất hiện.
  * Mỗi dòng kèm bối cảnh (vị trí, trạng thái, bao lâu sau quảng cáo cuối). Có giới hạn tần suất để không tràn.
+ * Với quảng cáo: ghi dòng "hết quảng cáo" (dài bao lâu, hiện bao lâu, app bấm Bỏ qua sau bao lâu) và dòng "video chính chạy
+ * lại" (vị trí trước và sau quảng cáo, khớp hay LỆCH). Khoảng trống giữa hai quảng cáo (video chính chưa có thời lượng,
+ * vị trí 0:00) là bước chuyển bình thường nên không bị báo là lùi vị trí, tự dừng hay đứng hình.
  * Chỉ tính toán, không dùng Android, không ghi cookie hay đường dẫn.
  */
 final class PlaybackWatch {
@@ -51,6 +54,12 @@ final class PlaybackWatch {
     static final long MIN_GAP_MS = 2000;
     static final long BURST_WINDOW_MS = 10000;
     static final int BURST_MAX = 10;
+    /** Sau quảng cáo mà video chính vẫn trống (chưa có thời lượng) quá khoảng này thì báo một lần. */
+    static final long GAP_WARN_MS = 10000;
+    /** Quá khoảng này vẫn trống thì thôi coi là đang chuyển quảng cáo: các kiểm tra thường lại chạy. */
+    static final long GAP_MAX_MS = 30000;
+    /** Vị trí sau quảng cáo lệch so với trước quảng cáo quá khoảng này thì ghi là LỆCH. */
+    static final long AFTER_AD_TOLERANCE_MS = 3000;
 
     private final Map<String, Long> lastAt = new HashMap<String, Long>();
     private final Map<String, Integer> skipped = new HashMap<String, Integer>();
@@ -72,6 +81,15 @@ final class PlaybackWatch {
     private boolean inAd;
     private long lastAdAt = -1;
     private long lastAdDur;
+
+    /** Đã thấy quảng cáo mà video chính chưa trở lại (kể cả khoảng trống giữa hai quảng cáo liền nhau). */
+    private boolean adPending;
+    private long preAdCur = -1;     // vị trí video chính ngay trước quảng cáo
+    private boolean gapWarned;
+    private long segStart = -1;     // lúc thấy quảng cáo hiện tại
+    private long segDur;            // thời lượng video quảng cáo hiện tại
+    private long skipAt = -1;       // lúc app bấm Bỏ qua quảng cáo hiện tại
+    private boolean segBackground;
 
     private long userAt = -1;
     private String userNote = "";
@@ -117,6 +135,12 @@ final class PlaybackWatch {
         inAd = false;
         lastAdAt = -1;
         lastAdDur = 0;
+        adPending = false;
+        preAdCur = -1;
+        gapWarned = false;
+        segStart = -1;
+        segDur = 0;
+        skipAt = -1;
         userAt = -1;
         appAt = -1;
         appTarget = -1;
@@ -142,18 +166,31 @@ final class PlaybackWatch {
         if (s.adFlag) {
             if (!inAd) {
                 inAd = true;
+                if (!adPending) {
+                    // quảng cáo đầu tiên của đợt: nhớ vị trí video chính ngay trước đó
+                    adPending = true;
+                    gapWarned = false;
+                    preAdCur = havePrev ? prevCur : s.cur;
+                }
+                beginSegment(s);
                 emit(out, "adstart", s.now, true, "Quảng cáo xuất hiện: video quảng cáo dài " + lengthText(s.adDur)
                         + ", nút Bỏ qua " + (s.skipButton ? "có" : "chưa có") + " | " + context(s));
             } else if (s.adDur > 0 && Math.abs(s.adDur - lastAdDur) > 500) {
+                endSegment(out, s.now);
+                beginSegment(s);
                 emit(out, "adnext", s.now, true, "Quảng cáo kế tiếp dài " + lengthText(s.adDur) + ", nút Bỏ qua "
                         + (s.skipButton ? "có" : "chưa có"));
             }
+            if (s.skipButton && skipAt < 0 && segStart >= 0) skipAt = s.now; // app bấm Bỏ qua ngay lần thăm dò này
             if (s.adDur > 0) lastAdDur = s.adDur;
             lastAdAt = s.now;
             prevAt = s.now; // video chính đứng trong lúc quảng cáo, đừng coi đó là thời gian trôi
             return out;
         }
-        inAd = false;
+        if (inAd) {
+            inAd = false;
+            endSegment(out, s.now);
+        }
 
         // đổi video trên trang
         boolean sameVideo = true;
@@ -168,8 +205,35 @@ final class PlaybackWatch {
             emit(out, "reload", s.now, true, "Trang YouTube tải lại, trước đó ở " + clock(prevCur) + " | " + context(s));
         }
 
+        // Giữa hai quảng cáo, hoặc ngay sau quảng cáo cuối, video chính còn trống (chưa có thời lượng, vị trí 0:00):
+        // đó là bước chuyển bình thường, không báo là lùi vị trí, tự dừng hay đứng hình.
+        if (adPending && s.dur <= 0 && lastAdAt >= 0 && s.now - lastAdAt <= GAP_MAX_MS) {
+            bufferStart = 0;
+            bufferReported = false;
+            prevAt = s.now;
+            if (!gapWarned && s.now - lastAdAt >= GAP_WARN_MS) {
+                gapWarned = true;
+                emit(out, "adgap", s.now, true, "Sau quảng cáo video chính vẫn trống sau " + OpenTimer.seconds(s.now - lastAdAt)
+                        + " | " + context(s));
+            }
+            checkError(out, s);
+            return out;
+        }
+
+        boolean backFromAd = adPending;
+        if (backFromAd) {
+            adPending = false;
+            long diff = preAdCur >= 0 ? s.cur - preAdCur : 0;
+            String verdict;
+            if (preAdCur < 0) verdict = "không rõ vị trí trước quảng cáo";
+            else if (Math.abs(diff) <= AFTER_AD_TOLERANCE_MS) verdict = "trước quảng cáo " + clock(preAdCur) + ", khớp";
+            else verdict = "trước quảng cáo " + clock(preAdCur) + ", LỆCH " + (diff < 0 ? "lùi " : "tiến ")
+                    + OpenTimer.seconds(Math.abs(diff));
+            emit(out, "adback", s.now, true, "Hết quảng cáo, video chính chạy lại ở " + clock(s.cur) + " (" + verdict + ") | " + context(s));
+        }
+
         if (havePrev && sameVideo) {
-            checkPosition(out, s);
+            if (!backFromAd) checkPosition(out, s); // sau quảng cáo đã có dòng riêng ở trên
             checkDuration(out, s);
             checkPause(out, s);
         }
@@ -187,6 +251,36 @@ final class PlaybackWatch {
         if (s.pageUptime >= 0) prevUptime = s.pageUptime;
         havePrev = true;
         return out;
+    }
+
+    /** Đang có quảng cáo hoặc đang đợi video chính trở lại sau quảng cáo (kể cả khoảng trống giữa hai quảng cáo). */
+    boolean adTransition() {
+        return adPending;
+    }
+
+    private void beginSegment(Sample s) {
+        segStart = s.now;
+        segDur = s.adDur;
+        skipAt = -1;
+        segBackground = s.background;
+    }
+
+    /** Ghi một dòng cho quảng cáo vừa hết: dài bao lâu, hiện bao lâu, app có bấm Bỏ qua không và sau bao lâu. */
+    private void endSegment(List<String> out, long now) {
+        if (segStart < 0) return;
+        long shown = Math.max(0, lastAdAt - segStart);
+        StringBuilder sb = new StringBuilder("Hết quảng cáo dài ").append(lengthText(segDur)).append(" sau khoảng ")
+                .append(OpenTimer.seconds(shown));
+        if (skipAt >= 0) {
+            sb.append(", app bấm Bỏ qua sau ").append(OpenTimer.seconds(skipAt - segStart));
+            if (segDur > shown + 1000) sb.append(", rút bớt khoảng ").append(OpenTimer.seconds(segDur - shown));
+        } else if (segBackground) {
+            sb.append(", chạy nền nên app không bấm Bỏ qua");
+        } else {
+            sb.append(", nút Bỏ qua không hiện nên app không bấm");
+        }
+        segStart = -1;
+        emit(out, "adend", now, true, sb.toString());
     }
 
     private void checkPosition(List<String> out, Sample s) {
