@@ -142,6 +142,7 @@ public class MainActivity extends Activity {
     private static final String KEY_DIAG_EXIT_SEEN = "diag_exit_seen";
     private static final String KEY_YT_CUT = "yt_ad_cut";
     private static final String KEY_SEARCH_HISTORY = "search_history";
+    private static final String KEY_BG_TIP_SEEN = "bg_tip_seen"; // đã xét hộp hướng dẫn giữ nghe nền lần đầu
     private static final String KEY_IDLE_STOP_ON = "idle_stop_on";
     private static final String KEY_IDLE_STOP_MINUTES = "idle_stop_minutes";
     private static final String IDLE_CHANNEL_ID = "idle_stop";
@@ -447,6 +448,13 @@ public class MainActivity extends Activity {
      * Sau khi app dựng xong thì cho WebView YouTube khởi động sẵn tiến trình trang và nối sẵn tới m.youtube.com,
      * i.ytimg.com, để video YouTube đầu tiên không phải chờ phần này. Bỏ qua nếu người dùng đã mở video YouTube.
      */
+    /** Hộp hướng dẫn giữ nghe nền, chỉ lần mở đầu tiên sau khi cài mới. */
+    private final Runnable bgTipRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!isFinishing() && !isDestroyed()) maybeShowBackgroundTip();
+        }
+    };
     private final Runnable warmUpYt = new Runnable() {
         @Override
         public void run() {
@@ -746,6 +754,7 @@ public class MainActivity extends Activity {
         showLastCrash();
         restoreUpdateState();
         handler.postDelayed(warmUpYt, 1500); // đợi giao diện vẽ xong rồi mới khởi động sẵn, để không làm chậm lúc mở app
+        handler.postDelayed(bgTipRunnable, 1200);
         if (state == null) {
             handleShare(getIntent());
             checkUpdateNow(true);
@@ -1109,6 +1118,7 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(bgKeepAliveRunnable);
         handler.removeCallbacks(sleepTick);
         handler.removeCallbacks(idleTick);
+        handler.removeCallbacks(bgTipRunnable);
         handler.removeCallbacks(suggestRunnable);
         if (thumbs != null) thumbs.shutdown();
         try {
@@ -4111,6 +4121,13 @@ public class MainActivity extends Activity {
                 refreshSettings();
             }
         }));
+        appCard.addView(settingsDivider());
+        appCard.addView(settingsRow("Nghe nền bị tắt giữa chừng?", "Cách giữ app chạy nền ổn định trên máy của bạn", label(this, "›", 22, DIM), new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showBackgroundGuide(false);
+            }
+        }));
         if (Updater.isDemoBuild(this)) {
             appCard.addView(settingsDivider());
             setWarmSwitch = new ToggleSwitch(this);
@@ -4135,6 +4152,98 @@ public class MainActivity extends Activity {
         note.setPadding(dp(6), 0, 0, 0);
         content.addView(note);
         return screen;
+    }
+
+    // ---------------------------------------------------------------- hướng dẫn giữ app nghe nền
+
+    /** Lần mở đầu tiên sau khi cài mới thì hiện hộp hướng dẫn một lần. Máy cập nhật từ bản cũ không hiện (đã có mục ở Cài đặt). */
+    private void maybeShowBackgroundTip() {
+        if (prefs.getBoolean(KEY_BG_TIP_SEEN, false)) return;
+        prefs.edit().putBoolean(KEY_BG_TIP_SEEN, true).apply(); // chỉ xét một lần, hiện hay không cũng vậy
+        boolean fresh;
+        try {
+            android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            fresh = BackgroundTips.isFreshInstall(info.firstInstallTime, info.lastUpdateTime);
+        } catch (Exception e) {
+            fresh = false;
+        }
+        if (fresh) showBackgroundGuide(true);
+    }
+
+    /** firstRun: hộp ngắn (vài bước đầu) ở lần mở đầu; không thì là màn hướng dẫn đủ bước ở Cài đặt. */
+    private void showBackgroundGuide(boolean firstRun) {
+        BackgroundTips.Brand brand = BackgroundTips.detect(Build.MANUFACTURER, Build.BRAND);
+        List<String> steps = firstRun ? BackgroundTips.dialogSteps(brand) : BackgroundTips.steps(brand);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(20), dp(8), dp(20), dp(4));
+        TextView intro = label(this, BackgroundTips.intro(brand), 14, TEXT);
+        intro.setPadding(0, 0, 0, dp(12));
+        body.addView(intro);
+        for (int i = 0; i < steps.size(); i++) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            TextView number = label(this, String.valueOf(i + 1), 13, 0xffffffff);
+            number.setTypeface(Typeface.DEFAULT_BOLD);
+            number.setGravity(Gravity.CENTER);
+            GradientDrawable circle = new GradientDrawable();
+            circle.setShape(GradientDrawable.OVAL);
+            circle.setColor(ACCENT);
+            number.setBackground(circle);
+            row.addView(number, new LinearLayout.LayoutParams(dp(24), dp(24)));
+            TextView text = label(this, steps.get(i), 14, TEXT);
+            LinearLayout.LayoutParams textParams = new LinearLayout.LayoutParams(0, -2, 1);
+            textParams.leftMargin = dp(12);
+            row.addView(text, textParams);
+            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, -2);
+            rowParams.bottomMargin = dp(10);
+            body.addView(row, rowParams);
+        }
+        TextView foot = label(this, firstRun
+                ? "Xem lại bất cứ lúc nào ở Cài đặt, mục \"Nghe nền bị tắt giữa chừng?\". Tên mục có thể khác chút tùy phiên bản hệ thống."
+                : "Tên mục có thể khác chút tùy phiên bản hệ thống. Làm xong, thử nghe nền 10 phút khi tắt màn hình.", 12, DIM);
+        foot.setPadding(0, dp(4), 0, 0);
+        body.addView(foot);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(body);
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(firstRun ? "Để nghe nền không bị tắt giữa chừng" : "Giữ app nghe nền ổn định")
+                .setView(scroll)
+                .setPositiveButton("Mở cài đặt của app", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        openAppDetailsSettings();
+                    }
+                })
+                .setNegativeButton(firstRun ? "Đã hiểu" : "Đóng", null);
+        if (!firstRun) {
+            builder.setNeutralButton("Mở danh sách tối ưu pin", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    openBatteryOptimizationList();
+                }
+            });
+        }
+        builder.show();
+    }
+
+    /** Trang thông tin app của hệ thống (có Pin, Tự khởi động...). Chỉ dùng màn hình chuẩn của Android. */
+    private void openAppDetailsSettings() {
+        try {
+            startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName())));
+        } catch (Exception e) {
+            toast("Không mở được cài đặt của app");
+        }
+    }
+
+    /** Danh sách ứng dụng được bỏ tối ưu pin của hệ thống. */
+    private void openBatteryOptimizationList() {
+        try {
+            startActivity(new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        } catch (Exception e) {
+            openAppDetailsSettings();
+        }
     }
 
     /** Hộp thoại xem, sao chép và xóa nhật ký chẩn đoán (bản thử). */
