@@ -432,7 +432,7 @@ public class MainActivity extends Activity {
     private final OpenTimer openTimer = new OpenTimer();
     /** Đã mở video YouTube nào kể từ lúc mở app chưa (để biết video đang đo có phải lần đầu không). */
     private boolean ytOpenedSinceLaunch;
-    /** Khởi động sẵn WebView YouTube lúc mở app: bật hay tắt (bản chính thức luôn bật), và lúc đã chạy (0 = chưa). */
+    /** Khởi động sẵn WebView YouTube lúc mở app (chỉ bản thử; bản chính thức luôn tắt), và lúc đã chạy (0 = chưa). */
     private boolean ytWarmEnabled = true;
     private long ytWarmAt;
     private static final String WARM_HTML = "<!doctype html><meta charset=\"utf-8\">"
@@ -704,7 +704,7 @@ public class MainActivity extends Activity {
         ytBgPlayEnabled = prefs.getBoolean(KEY_YT_BG_PLAY, true);
         autoNext = prefs.getBoolean(KEY_AUTO_NEXT, true);
         libraryGroupEnabled = prefs.getBoolean(KEY_LIBRARY_GROUP, true);
-        ytWarmEnabled = prefs.getBoolean(KEY_YT_WARM, true);
+        ytWarmEnabled = Updater.isDemoBuild(this) && prefs.getBoolean(KEY_YT_WARM, true); // bản chính thức không khởi động sẵn
         ytCutEnabled = prefs.getBoolean(KEY_YT_CUT, true);
         idleStopOn = prefs.getBoolean(KEY_IDLE_STOP_ON, true);
         idleStopMinutes = IdleStop.clampMinutes(prefs.getInt(KEY_IDLE_STOP_MINUTES, IdleStop.DEFAULT_MINUTES));
@@ -6482,7 +6482,8 @@ public class MainActivity extends Activity {
             }
         }
         String platformName = isYtTab ? "YouTube" : "Facebook";
-        final boolean historyAvail = isYtTab && YtExtractor.isLoggedIn(); // đã đăng nhập thì có thêm mục Lịch sử YouTube
+        // Bản thử: đã đăng nhập thì có thêm mục Lịch sử YouTube (bản chính thức chưa có)
+        final boolean historyAvail = isYtTab && Updater.isDemoBuild(this) && YtExtractor.isLoggedIn();
         final boolean historyOn = historyAvail && ytHistoryMode;
         historyShown = historyOn;
         String viewedTitle = filtered.isEmpty()
