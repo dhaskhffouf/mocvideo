@@ -394,7 +394,7 @@ public class MainActivity extends Activity {
     private final PlaybackWatch watch = new PlaybackWatch();
     private boolean adLabelShown;
     private boolean adProbed;   // bản thử: đã đọc dữ liệu quảng cáo của trang cho đợt quảng cáo này
-    /** Bản thử: cắt mốc quảng cáo khỏi dữ liệu trang (xem {@link YtAdCut}); chỉ bản thử mới có, mặc định bật. */
+    /** Cắt mốc quảng cáo khỏi dữ liệu trang (xem {@link YtAdCut}); mọi bản đều có công tắc trong Cài đặt, mặc định bật. */
     private boolean ytCutEnabled = true;
     private ScriptHandler ytCutHandler;      // script đầu trang đã nạp (null nếu WebView không hỗ trợ hoặc đang tắt)
     private final AdRequestCount adCount = new AdRequestCount();
@@ -600,9 +600,9 @@ public class MainActivity extends Activity {
         toast(ytWarmEnabled ? "Bật khởi động sẵn, áp dụng từ lần mở app sau" : "Tắt khởi động sẵn, áp dụng từ lần mở app sau");
     }
 
-    /** Chỉ bản thử và chỉ khi công tắc bật: cắt mốc quảng cáo khỏi dữ liệu trang YouTube. */
+    /** Chỉ khi công tắc bật: cắt mốc quảng cáo khỏi dữ liệu trang YouTube. */
     private boolean ytCutActive() {
-        return ytCutEnabled && Updater.isDemoBuild(this);
+        return ytCutEnabled;
     }
 
     /**
@@ -4079,6 +4079,15 @@ public class MainActivity extends Activity {
                 Updater.check(MainActivity.this, true);
             }
         }));
+        appCard.addView(settingsDivider());
+        setCutSwitch = new ToggleSwitch(this);
+        appCard.addView(settingsRow("Cắt mốc quảng cáo", "Bỏ mốc chèn quảng cáo của YouTube, áp dụng từ video kế tiếp", setCutSwitch, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleYtCut();
+                refreshSettings();
+            }
+        }));
         if (Updater.isDemoBuild(this)) {
             appCard.addView(settingsDivider());
             setWarmSwitch = new ToggleSwitch(this);
@@ -4086,15 +4095,6 @@ public class MainActivity extends Activity {
                 @Override
                 public void onClick(View v) {
                     toggleYtWarm();
-                    refreshSettings();
-                }
-            }));
-            appCard.addView(settingsDivider());
-            setCutSwitch = new ToggleSwitch(this);
-            appCard.addView(settingsRow("Cắt mốc quảng cáo (thử)", "Chỉ có ở bản thử, áp dụng từ video kế tiếp", setCutSwitch, new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    toggleYtCut();
                     refreshSettings();
                 }
             }));
