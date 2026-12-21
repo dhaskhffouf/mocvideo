@@ -141,6 +141,7 @@ public class MainActivity extends Activity {
     /** Bản thử: mốc giờ của lần thoát gần nhất đã ghi vào nhật ký (để không ghi trùng ở lần mở sau). */
     private static final String KEY_DIAG_EXIT_SEEN = "diag_exit_seen";
     private static final String KEY_YT_CUT = "yt_ad_cut";
+    private static final String KEY_SEARCH_HISTORY = "search_history";
     private static final String KEY_IDLE_STOP_ON = "idle_stop_on";
     private static final String KEY_IDLE_STOP_MINUTES = "idle_stop_minutes";
     private static final String IDLE_CHANNEL_ID = "idle_stop";
@@ -257,6 +258,9 @@ public class MainActivity extends Activity {
     private LinearLayout suggestBox;
     private int suggestSeq;
     private boolean suppressSuggest;
+    private static final int SUGGEST_MAX = 8;       // số dòng tối đa trong hộp gợi ý (lịch sử + gợi ý YouTube)
+    private SearchHistory searchHistory;            // từ khóa đã tìm ở tab YouTube (chỉ lưu trên máy)
+    private List<String> ytSuggest = new ArrayList<String>(); // gợi ý YouTube gần nhất cho chữ đang gõ
     private ThumbLoader thumbs;
     private final Runnable suggestRunnable = new Runnable() {
         @Override
@@ -706,6 +710,17 @@ public class MainActivity extends Activity {
         libraryGroupEnabled = prefs.getBoolean(KEY_LIBRARY_GROUP, true);
         ytWarmEnabled = Updater.isDemoBuild(this) && prefs.getBoolean(KEY_YT_WARM, true); // bản chính thức không khởi động sẵn
         ytCutEnabled = prefs.getBoolean(KEY_YT_CUT, true);
+        searchHistory = new SearchHistory(new WebHistory.Storage() {
+            @Override
+            public String load() {
+                return prefs.getString(KEY_SEARCH_HISTORY, null);
+            }
+
+            @Override
+            public void save(String json) {
+                prefs.edit().putString(KEY_SEARCH_HISTORY, json).apply();
+            }
+        });
         idleStopOn = prefs.getBoolean(KEY_IDLE_STOP_ON, true);
         idleStopMinutes = IdleStop.clampMinutes(prefs.getInt(KEY_IDLE_STOP_MINUTES, IdleStop.DEFAULT_MINUTES));
         idleStop = new IdleStop(idleStopOn ? idleStopMinutes : 0);
@@ -1666,6 +1681,14 @@ public class MainActivity extends Activity {
             @Override
             public void onFocusChange(View v, boolean hasFocus) {
                 if (!hasFocus) hideSuggestions();
+                else showHistoryWhenEmpty();
+            }
+        });
+        // Ô đã được chọn sẵn mà bấm lại (hộp đã đóng) thì hiện lại lịch sử
+        linkInput.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showHistoryWhenEmpty();
             }
         });
         inputRow.addView(withClearButton(this, linkInput, false), new LinearLayout.LayoutParams(0, dp(40), 1));
@@ -4935,12 +4958,33 @@ public class MainActivity extends Activity {
         suggestSeq++; // bỏ kết quả gợi ý của chữ cũ đang chờ về
         if (suppressSuggest) return;
         String t = text.trim();
-        if (!"yt".equals(activeTab) || t.length() < 2 || YtExtractor.findLink(t) != null
-                || FbExtractor.findLink(t) != null || YtExtractor.looksLikeUrl(t)) {
+        if (!"yt".equals(activeTab)) {
             hideSuggestions();
             return;
         }
-        handler.postDelayed(suggestRunnable, 250);
+        if (t.isEmpty()) {
+            // Ô vừa trống (xóa chữ): đang được chọn thì hiện lịch sử tìm kiếm, không thì ẩn hộp
+            ytSuggest = new ArrayList<String>();
+            if (linkInput != null && linkInput.hasFocus()) renderSuggestBox();
+            else hideSuggestions();
+            return;
+        }
+        if (YtExtractor.findLink(t) != null || FbExtractor.findLink(t) != null || YtExtractor.looksLikeUrl(t)) {
+            hideSuggestions();
+            return;
+        }
+        if (t.length() < 2) ytSuggest = new ArrayList<String>(); // chưa đủ chữ để hỏi YouTube, bỏ gợi ý của chữ cũ
+        renderSuggestBox(); // từ khóa đã tìm hiện ngay, gợi ý YouTube (nếu có) hiện cùng
+        if (t.length() >= 2) handler.postDelayed(suggestRunnable, 250);
+    }
+
+    /** Ô đang trống ở tab YouTube thì hiện các từ khóa đã tìm gần nhất. */
+    private void showHistoryWhenEmpty() {
+        if (linkInput == null || !"yt".equals(activeTab)) return;
+        if (linkInput.getText().toString().trim().isEmpty()) {
+            ytSuggest = new ArrayList<String>();
+            renderSuggestBox();
+        }
     }
 
     private void fetchSuggestions(final String text) {
@@ -4959,7 +5003,8 @@ public class MainActivity extends Activity {
                     @Override
                     public void run() {
                         if (isFinishing() || seq != suggestSeq || !"yt".equals(activeTab)) return;
-                        showSuggestions(list);
+                        ytSuggest = list;
+                        renderSuggestBox();
                     }
                 });
             }
@@ -4969,32 +5014,71 @@ public class MainActivity extends Activity {
     private void hideSuggestions() {
         suggestSeq++;
         handler.removeCallbacks(suggestRunnable);
+        ytSuggest = new ArrayList<String>();
         if (suggestBox == null) return;
         suggestBox.removeAllViews();
         suggestBox.setVisibility(View.GONE);
     }
 
-    private void showSuggestions(List<String> list) {
+    /**
+     * Dựng lại hộp dưới ô nhập theo chữ đang có trong ô: ô trống thì các từ khóa đã tìm gần nhất; đang gõ thì từ khóa
+     * đã tìm có chứa chữ đó, rồi tới gợi ý của YouTube. Từ khóa đã tìm có nút ✕ để xóa riêng dòng đó.
+     */
+    private void renderSuggestBox() {
+        if (suggestBox == null || linkInput == null || !"yt".equals(activeTab)) return;
+        String typed = linkInput.getText().toString().trim();
+        List<String> past = typed.isEmpty() ? searchHistory.recent(SUGGEST_MAX) : searchHistory.match(typed, SUGGEST_MAX);
+        List<SearchHistory.Row> rows = SearchHistory.mix(past, typed.isEmpty() ? null : ytSuggest, SUGGEST_MAX);
         suggestBox.removeAllViews();
-        if (list.isEmpty()) {
+        if (rows.isEmpty()) {
             suggestBox.setVisibility(View.GONE);
             return;
         }
-        for (final String suggestion : list) {
-            TextView row = label(this, suggestion, 14, TEXT);
-            row.setSingleLine(true);
-            row.setEllipsize(TextUtils.TruncateAt.END);
-            row.setPadding(dp(16), dp(11), dp(16), dp(11));
-            row.setBackground(pressable(this, PANEL, 14));
-            row.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    pickSuggestion(suggestion);
-                }
-            });
-            suggestBox.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        for (SearchHistory.Row r : rows) {
+            suggestBox.addView(suggestRow(r), new LinearLayout.LayoutParams(-1, -2));
         }
         suggestBox.setVisibility(View.VISIBLE);
+    }
+
+    private View suggestRow(final SearchHistory.Row r) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(42));
+        row.setPadding(dp(14), 0, r.fromHistory ? 0 : dp(14), 0);
+        row.setBackground(pressable(this, PANEL, 14));
+        ImageView lead = new ImageView(this);
+        lead.setImageResource(r.fromHistory ? R.drawable.ic_history : R.drawable.ic_search);
+        lead.setScaleType(ImageView.ScaleType.CENTER);
+        lead.setAlpha(r.fromHistory ? 0.75f : 0.4f);
+        row.addView(lead, new LinearLayout.LayoutParams(dp(22), dp(22)));
+        TextView text = label(this, r.text, 14, TEXT);
+        text.setSingleLine(true);
+        text.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams textParams = new LinearLayout.LayoutParams(0, -2, 1);
+        textParams.leftMargin = dp(12);
+        row.addView(text, textParams);
+        if (r.fromHistory) {
+            ImageView remove = new ImageView(this);
+            remove.setImageResource(R.drawable.ic_close);
+            remove.setScaleType(ImageView.ScaleType.CENTER);
+            remove.setContentDescription("Xóa khỏi lịch sử tìm kiếm: " + r.text);
+            remove.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    searchHistory.remove(r.text);
+                    renderSuggestBox();
+                }
+            });
+            row.addView(remove, new LinearLayout.LayoutParams(dp(46), dp(42)));
+        }
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pickSuggestion(r.text);
+            }
+        });
+        return row;
     }
 
     private void pickSuggestion(String suggestion) {
@@ -5008,6 +5092,7 @@ public class MainActivity extends Activity {
 
     private void startSearch(String query) {
         hideKeyboard();
+        searchHistory.record(query);
         searchQuery = query;
         searchItems = new ArrayList<YtExtractor.SearchItem>();
         searchToken = null;
