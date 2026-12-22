@@ -305,7 +305,7 @@ public class MainActivity extends Activity {
     private TextView seekHint, episodesButton, episodesTitle;
     private AutoNextSwitch autoNextSwitch;
     private WatchQueue queue; // hàng đợi "Xem sau"
-    private ImageView loopButton;
+    private ImageView loopButton, copyButton;
     private boolean loopEnabled; // lặp video đang xem; tự tắt khi mở video khác
     private final Set<String> expandedTitles = new HashSet<String>(); // dòng đang mở rộng tên trong danh sách tập
     private int libraryFilter = LibraryFilter.UNFINISHED; // Chưa xong hoặc Đã xong (không có mục Tất cả)
@@ -2715,6 +2715,7 @@ public class MainActivity extends Activity {
         pendingYtInfo.add(videoId);
         store.upsert(videoId, link,
                 titleHint != null && !titleHint.trim().isEmpty() ? titleHint.trim() : ytPlaceholderTitle(videoId), 0);
+        applyLinkStartTime(videoId, link);
         linkInput.setText("");
         openVideo(videoId);
         fetchYtInfo(link, videoId);
@@ -3376,6 +3377,15 @@ public class MainActivity extends Activity {
         buttons.addView(loopButton, size(this, 38, 38, 4));
 
         buttons.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+
+        copyButton = icon(this, R.drawable.ic_copy, PANEL, "Sao chép liên kết video", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                copyCurrentLink();
+            }
+        });
+        copyButton.setVisibility(View.GONE); // chỉ hiện khi video đang xem có liên kết
+        buttons.addView(copyButton, size(this, 38, 38, 4));
 
         speedButton = pill(this, speedButtonText(), PANEL, new View.OnClickListener() {
             @Override
@@ -5133,6 +5143,7 @@ public class MainActivity extends Activity {
         int clear = Color.TRANSPARENT;
         playButton.setBackground(pressable(this, overlay ? clear : ACCENT, 20));
         loopButton.setBackground(pressable(this, overlay ? clear : PANEL, 20));
+        copyButton.setBackground(pressable(this, overlay ? clear : PANEL, 20));
         speedButton.setBackground(pressable(this, overlay ? clear : PANEL, 20));
         qualityButton.setBackground(pressable(this, overlay ? clear : PANEL, 20));
         fullscreenButton.setBackground(pressable(this, overlay ? clear : PANEL, 20));
@@ -5773,6 +5784,7 @@ public class MainActivity extends Activity {
                         savePosition();
                         resolved.put(found.id, found);
                         store.upsert(found.id, link, found.title, found.durationMs);
+                        applyLinkStartTime(found.id, link);
                         fetchThumbnail(found.id, found.thumbnail);
                         linkInput.setText("");
                         openVideo(found.id);
@@ -5780,6 +5792,27 @@ public class MainActivity extends Activity {
                 });
             }
         }.start();
+    }
+
+    /** Link có ghi giây bắt đầu (t=48s...) thì lưu làm vị trí xem, để video mở đúng chỗ đó. */
+    private void applyLinkStartTime(String id, String link) {
+        long startMs = LinkTime.startMs(link);
+        if (startMs >= 0 && startMs <= Integer.MAX_VALUE) store.savePosition(id, (int) startMs, 0);
+    }
+
+    /** Nút sao chép: link video đang xem, kèm giây đang xem để mở ở app khác thì phát tiếp đúng chỗ. */
+    private void copyCurrentLink() {
+        if (currentId == null) return;
+        Store.Item item = store.item(currentId);
+        int at = ready ? position() : resumeAt;
+        String link = item == null ? null : LinkTime.shareLink(item.url, at);
+        ClipboardManager clip = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (link == null || clip == null) {
+            toast("Video này không có liên kết để sao chép");
+            return;
+        }
+        clip.setPrimaryClip(ClipData.newPlainText("Liên kết video", link));
+        toast(at >= LinkTime.MIN_SHARE_MS ? "Đã sao chép liên kết (đến " + time(at) + ")" : "Đã sao chép liên kết");
     }
 
     private void resetOpenButton() {
@@ -5823,6 +5856,7 @@ public class MainActivity extends Activity {
         if (!sameVideo) musicSpeed = 1.0f; // mỗi bài nhạc mới bắt đầu từ 1x
         refreshKind();
         if (speedButton != null) speedButton.setText(speedButtonText());
+        if (copyButton != null) copyButton.setVisibility(LinkTime.shareLink(item.url, 0) != null ? View.VISIBLE : View.GONE);
         titleLabel.setText(FbExtractor.cleanTitle(item.title));
         refreshMediaSession(false);
         hideSettings();
