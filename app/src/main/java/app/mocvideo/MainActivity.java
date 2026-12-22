@@ -35,7 +35,12 @@ import android.media.AudioPlaybackConfiguration;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.TrafficStats;
 import android.net.Uri;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -230,7 +235,7 @@ public class MainActivity extends Activity {
     private int idleStopMinutes = IdleStop.DEFAULT_MINUTES;
     private boolean idleNotified;
     private LinearLayout idleBanner, settingsScreen;
-    private TextView idleBannerText, setIdleValue, setUpdateValue, setYtAccountValue;
+    private TextView idleBannerText, setIdleValue, setUpdateValue, setYtAccountValue, setUsageValue;
     private View settingsGearDot, setIdleRow, setMinutesRow, setAutoNextRow, setBgRow, setGroupRow;
     private ToggleSwitch setIdleSwitch, setAutoNextSwitch, setBgSwitch, setGroupSwitch, setWarmSwitch, setCutSwitch;
     private ScrollView settingsScroll;
@@ -434,6 +439,13 @@ public class MainActivity extends Activity {
 
     /** Thời gian mở video YouTube (bản thử): ghi riêng vì nhật ký chung bị dòng "chặn lệnh dừng" tràn rất nhanh. */
     private static final DiagLog OPEN_LOG = new DiagLog(40);
+
+    /** Đo pin, thời gian và data theo phiên (chỉ bản thử, xem UsageMeter). Static để sống qua việc dựng lại màn hình. */
+    private static final UsageMeter USAGE_METER = new UsageMeter();
+    private static final DiagLog USAGE_LOG = new DiagLog(30);
+    private static final long USAGE_TICK_MS = 60_000L;
+    private ConnectivityManager.NetworkCallback usageNetCallback;
+    private boolean usageScreenListening;
     private final OpenTimer openTimer = new OpenTimer();
     /** Đã mở video YouTube nào kể từ lúc mở app chưa (để biết video đang đo có phải lần đầu không). */
     private boolean ytOpenedSinceLaunch;
@@ -487,6 +499,7 @@ public class MainActivity extends Activity {
             int oldLines = ANOM_LOG.attach(new File(getFilesDir(), "diag_anom.txt"));
             OPEN_LOG.attach(new File(getFilesDir(), "diag_open.txt"));
             DIAG_LOG.attach(new File(getFilesDir(), "diag_other.txt"));
+            USAGE_LOG.attach(new File(getFilesDir(), "diag_usage.txt"));
             if (oldLines < 0) return; // cùng tiến trình, đã gắn rồi
             anomLog(ProcessDiag.restartLine(oldLines));
             logPreviousExit();
@@ -689,6 +702,7 @@ public class MainActivity extends Activity {
         store = Store.get(this);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         startDiagPersistence();
+        resumeUsageMeterAfterRebuild();
         thumbs = new ThumbLoader();
         seriesMemory = new SeriesMemory(new SeriesMemory.Storage() {
             @Override
@@ -786,6 +800,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        usageSample();
         if (UpdatePolicy.shouldRecheck(System.currentTimeMillis(), prefs.getLong(KEY_UPDATE_LAST_CHECK, 0),
                 UpdatePolicy.RECHECK_INTERVAL_MS)) {
             checkUpdateNow(false);
@@ -836,6 +851,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        usageSample();
         handler.removeCallbacks(longPressRunnable);
         longPressActive = false;
         endHoldBoost();
@@ -1120,6 +1136,11 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(idleTick);
         handler.removeCallbacks(bgTipRunnable);
         handler.removeCallbacks(suggestRunnable);
+        if (Updater.isDemoBuild(this)) {
+            handler.removeCallbacks(usageTick);
+            if (isChangingConfigurations()) usageListen(false);
+            else stopUsageMeter("app đóng");
+        }
         if (thumbs != null) thumbs.shutdown();
         try {
             unregisterReceiver(noisyReceiver);
@@ -4139,6 +4160,14 @@ public class MainActivity extends Activity {
                 }
             }));
             appCard.addView(settingsDivider());
+            setUsageValue = label(this, "", 15, DIM);
+            appCard.addView(settingsRow("Đo pin và data", "Chỉ có ở bản thử. Bấm để bắt đầu hoặc dừng đo", setUsageValue, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    toggleUsageMeter();
+                }
+            }));
+            appCard.addView(settingsDivider());
             appCard.addView(settingsRow("Nhật ký chẩn đoán", "Chỉ có ở bản thử", label(this, "›", 22, DIM), new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -4246,6 +4275,187 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---------------------------------------------------------------- đo pin, thời gian và data (bản thử)
+
+    /** Vòng lấy mẫu định kỳ khi đang đo; còn lấy mẫu ngay lúc đổi hiện/nền, bật/tắt màn hình, đổi mạng. */
+    private final Runnable usageTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!USAGE_METER.isRunning()) return;
+            usageSample();
+            handler.postDelayed(this, USAGE_TICK_MS);
+        }
+    };
+
+    private final Runnable usageSampleRunnable = new Runnable() {
+        @Override
+        public void run() {
+            usageSample();
+        }
+    };
+
+    private final BroadcastReceiver usageScreenReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            usageSample();
+        }
+    };
+
+    /** Bấm ở Cài đặt: chưa đo thì bắt đầu; đang đo thì dừng, ghi kết quả vào nhật ký và mở nhật ký luôn. */
+    private void toggleUsageMeter() {
+        if (USAGE_METER.isRunning()) {
+            stopUsageMeter(null);
+            refreshSettings();
+            toast("Đã dừng đo, kết quả ở Nhật ký chẩn đoán");
+            showDiagLog();
+        } else {
+            startUsageMeter();
+            refreshSettings();
+            toast("Bắt đầu đo. Cứ dùng như bình thường, quay lại đây để dừng");
+        }
+    }
+
+    private void startUsageMeter() {
+        if (!Updater.isDemoBuild(this) || USAGE_METER.isRunning()) return;
+        USAGE_METER.start(System.currentTimeMillis(), usageReadSample());
+        usageListen(true);
+        handler.removeCallbacks(usageTick);
+        handler.postDelayed(usageTick, USAGE_TICK_MS);
+        USAGE_LOG.add(System.currentTimeMillis(), "Bắt đầu đo.");
+    }
+
+    private void stopUsageMeter(String note) {
+        if (!USAGE_METER.isRunning()) return;
+        USAGE_METER.sample(usageReadSample());
+        String report = USAGE_METER.stop(java.util.TimeZone.getDefault(), note);
+        USAGE_LOG.add(System.currentTimeMillis(), report);
+        usageListen(false);
+        handler.removeCallbacks(usageTick);
+    }
+
+    /** Màn hình bị dựng lại (xoay, đổi cỡ chữ...) giữa lúc đang đo: nghe lại và chạy tiếp, không mất số liệu. */
+    private void resumeUsageMeterAfterRebuild() {
+        if (!Updater.isDemoBuild(this) || !USAGE_METER.isRunning()) return;
+        usageListen(true);
+        handler.removeCallbacks(usageTick);
+        handler.postDelayed(usageTick, USAGE_TICK_MS);
+        usageSample();
+    }
+
+    private void usageSample() {
+        if (!USAGE_METER.isRunning()) return;
+        UsageMeter.Sample s = usageReadSample();
+        USAGE_METER.sample(s);
+        if (USAGE_METER.milestoneDue(s.atMs)) {
+            USAGE_METER.milestoneDone(s.atMs);
+            USAGE_LOG.add(System.currentTimeMillis(), USAGE_METER.compactLine());
+        }
+    }
+
+    /** Nghe bật/tắt màn hình và đổi mạng để lấy mẫu đúng lúc trạng thái đổi. */
+    private void usageListen(boolean on) {
+        try {
+            if (on && !usageScreenListening) {
+                IntentFilter f = new IntentFilter(Intent.ACTION_SCREEN_ON);
+                f.addAction(Intent.ACTION_SCREEN_OFF);
+                if (Build.VERSION.SDK_INT >= 33) registerReceiver(usageScreenReceiver, f, RECEIVER_NOT_EXPORTED_FLAG);
+                else registerReceiver(usageScreenReceiver, f);
+                usageScreenListening = true;
+            } else if (!on && usageScreenListening) {
+                unregisterReceiver(usageScreenReceiver);
+                usageScreenListening = false;
+            }
+        } catch (RuntimeException ignored) {
+        }
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            if (on && usageNetCallback == null) {
+                usageNetCallback = new ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onAvailable(Network network) {
+                        handler.post(usageSampleRunnable);
+                    }
+
+                    @Override
+                    public void onLost(Network network) {
+                        handler.post(usageSampleRunnable);
+                    }
+
+                    @Override
+                    public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                        handler.post(usageSampleRunnable);
+                    }
+                };
+                cm.registerDefaultNetworkCallback(usageNetCallback);
+            } else if (!on && usageNetCallback != null) {
+                ConnectivityManager.NetworkCallback cb = usageNetCallback;
+                usageNetCallback = null;
+                cm.unregisterNetworkCallback(cb);
+            }
+        } catch (RuntimeException e) {
+            usageNetCallback = null; // thiếu quyền hoặc hệ thống từ chối: vẫn đo được, chỉ không biết đổi mạng ngay lúc đó
+        }
+    }
+
+    /** Đọc số liệu hiện tại của máy. Mỗi nhóm đọc riêng, nhóm nào lỗi thì để "không biết". */
+    private UsageMeter.Sample usageReadSample() {
+        UsageMeter.Sample s = new UsageMeter.Sample();
+        s.atMs = SystemClock.elapsedRealtime();
+        try {
+            int uid = android.os.Process.myUid();
+            long rx = TrafficStats.getUidRxBytes(uid);
+            long tx = TrafficStats.getUidTxBytes(uid);
+            s.rxBytes = rx == TrafficStats.UNSUPPORTED ? -1 : rx;
+            s.txBytes = tx == TrafficStats.UNSUPPORTED ? -1 : tx;
+        } catch (RuntimeException ignored) {
+        }
+        s.net = usageNetType();
+        try {
+            Intent b = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (b != null) {
+                int level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                int scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+                if (level >= 0 && scale > 0) s.pct = Math.round(level * 100f / scale);
+                s.charging = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+            }
+        } catch (RuntimeException ignored) {
+        }
+        try {
+            BatteryManager bm = (BatteryManager) getSystemService(Context.BATTERY_SERVICE);
+            if (bm != null) {
+                int counter = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
+                if (counter > 0) s.chargeUah = counter;
+            }
+        } catch (RuntimeException ignored) {
+        }
+        boolean screenOn = true;
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) screenOn = pm.isInteractive();
+        } catch (RuntimeException ignored) {
+        }
+        s.state = UsageMeter.stateOf(resumed, screenOn);
+        s.playing = currentId != null && isPlayingNow();
+        return s;
+    }
+
+    private int usageNetType() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return UsageMeter.NET_NONE;
+            Network n = cm.getActiveNetwork();
+            if (n == null) return UsageMeter.NET_NONE;
+            NetworkCapabilities c = cm.getNetworkCapabilities(n);
+            if (c == null) return UsageMeter.NET_NONE;
+            if (c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return UsageMeter.NET_WIFI;
+            if (c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return UsageMeter.NET_MOBILE;
+            return UsageMeter.NET_OTHER;
+        } catch (RuntimeException e) {
+            return UsageMeter.NET_NONE;
+        }
+    }
+
     /** Hộp thoại xem, sao chép và xóa nhật ký chẩn đoán (bản thử). */
     private void showDiagLog() {
         String text = DIAG_LOG.dump(java.util.TimeZone.getDefault());
@@ -4253,6 +4463,13 @@ public class MainActivity extends Activity {
         String anomalies = ANOM_LOG.dump(java.util.TimeZone.getDefault());
         if (!open.isEmpty()) text = "NHẬT KÝ YOUTUBE: MỞ VIDEO, QUẢNG CÁO, LỊCH SỬ (mới nhất ở trên)\n" + open + (text.isEmpty() ? "" : "\n\nNHẬT KÝ KHÁC\n" + text);
         if (!anomalies.isEmpty()) text = "SỰ KIỆN KHI XEM (mới nhất ở trên; dòng có [!] là bất thường)\n" + anomalies + (text.isEmpty() ? "" : "\n\n" + text);
+        usageSample();
+        String usageNow = USAGE_METER.isRunning() ? USAGE_METER.report(java.util.TimeZone.getDefault()) : "";
+        String usageOld = USAGE_LOG.dump(java.util.TimeZone.getDefault());
+        if (!usageNow.isEmpty() || !usageOld.isEmpty()) {
+            text = "ĐO PIN VÀ DATA (kết quả mới nhất ở trên)\n" + (usageNow.isEmpty() ? "" : usageNow + "\n\n")
+                    + usageOld + (text.isEmpty() ? "" : "\n\n" + text);
+        }
         final String shown = text.isEmpty() ? "Chưa có dòng nào. Khi video bị dừng hoặc app tự xử lý, dòng chẩn đoán sẽ hiện ở đây." : text;
         TextView body = label(this, shown, 13, TEXT);
         body.setTextIsSelectable(true);
@@ -4276,6 +4493,7 @@ public class MainActivity extends Activity {
                         DIAG_LOG.clear();
                         OPEN_LOG.clear();
                         ANOM_LOG.clear();
+                        USAGE_LOG.clear();
                     }
                 })
                 .setNegativeButton("Đóng", null)
@@ -4342,6 +4560,11 @@ public class MainActivity extends Activity {
         setGroupSwitch.setChecked(libraryGroupEnabled);
         if (setWarmSwitch != null) setWarmSwitch.setChecked(ytWarmEnabled);
         if (setCutSwitch != null) setCutSwitch.setChecked(ytCutEnabled);
+        if (setUsageValue != null) {
+            boolean measuring = USAGE_METER.isRunning();
+            setUsageValue.setText((measuring ? "Đang đo" : "Bắt đầu") + "   ›");
+            setUsageValue.setTextColor(measuring ? 0xFF5CD68A : DIM);
+        }
         describeSwitchRow(setIdleRow, "Tự dừng khi ngủ quên", idleStopOn);
         describeSwitchRow(setAutoNextRow, "Tự phát video tiếp theo", autoNext);
         describeSwitchRow(setBgRow, "Chạy nền YouTube", ytBgPlayEnabled);
