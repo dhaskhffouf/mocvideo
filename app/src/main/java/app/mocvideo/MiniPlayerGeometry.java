@@ -58,12 +58,20 @@ final class MiniPlayerGeometry {
         return NONE;
     }
 
-    /** Quãng kéo xuống (dp) để khung đi hết đường vào góc. */
-    static final int DRAG_RANGE_DP = 220;
+    /** Quãng kéo xuống ngắn nhất (dp) để khung đi hết đường, phòng khi màn quá thấp. */
+    static final int MIN_RANGE_DP = 120;
     /** Kéo được chừng này (0..1) quãng đường thì nhả tay là thu nhỏ luôn. */
-    static final float COMMIT_PROGRESS = 0.3f;
+    static final float COMMIT_PROGRESS = 0.33f;
     /** Hất xuống nhanh hơn mức này (dp mỗi giây) thì nhả tay cũng thu nhỏ, dù kéo chưa xa. */
     static final int FLICK_DP_PER_S = 700;
+
+    /**
+     * Quãng ngón phải kéo để khung đi hết đường: bằng đúng quãng mép trên khung video phải dời xuống tới khung nhỏ,
+     * nên khung đi bao nhiêu thì ngón đi bấy nhiêu (1:1).
+     */
+    static float dragRange(float stageTopPx, float miniTopPx, float dpPx) {
+        return Math.max(MIN_RANGE_DP * dpPx, miniTopPx - stageTopPx);
+    }
 
     /** Tiến độ 0..1 của cú kéo xuống; downPx là quãng ngón đã kéo xuống (âm là kéo ngược lên). */
     static float dragProgress(float downPx, float rangePx) {

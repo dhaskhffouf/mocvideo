@@ -213,7 +213,7 @@ public class MainActivity extends Activity {
     private float miniDownX, miniDownY;
     /** Đang kéo (hoặc đang chạy hiệu ứng) giữa xem đầy đủ và khung nhỏ: khung video đi theo tay. */
     private boolean miniDragging;
-    private float miniProgress, miniVel, miniLastY, touchStartRawY;
+    private float miniProgress, miniVel, miniLastY, touchStartRawY, miniDragRange;
     private long miniLastT;
     private ValueAnimator miniAnim;
     private GlassBackground miniBackdrop;
@@ -3198,8 +3198,7 @@ public class MainActivity extends Activity {
                             float downPx = event.getRawY() - touchStartRawY;
                             float vel = event.getEventTime() - miniLastT > 120 ? 0f : miniVel; // ngón đã dừng thì không tính là hất
                             float density = getResources().getDisplayMetrics().density;
-                            boolean commit = up && MiniPlayerGeometry.shouldCommit(downPx,
-                                    dp(MiniPlayerGeometry.DRAG_RANGE_DP), vel, density);
+                            boolean commit = up && MiniPlayerGeometry.shouldCommit(downPx, miniDragRange, vel, density);
                             hudLabel.setVisibility(View.GONE);
                             isSwiping = false;
                             touchInDeadZone = false;
@@ -5465,6 +5464,11 @@ public class MainActivity extends Activity {
         stage.setTranslationZ(dp(4));
         stage.setPivotX(0f);
         stage.setPivotY(0f);
+        // Quãng kéo = quãng mép trên khung video phải đi tới khung nhỏ, để khung bám sát ngón tay
+        float density = getResources().getDisplayMetrics().density;
+        int[] size = MiniPlayerGeometry.sizeDp(videoWidth, videoHeight);
+        float miniTop = playerScreen.getHeight() - dp(24) - dp(size[1]);
+        miniDragRange = MiniPlayerGeometry.dragRange(stage.getTop(), miniTop, density);
     }
 
     /** Khung video đi theo ngón tay xuống, theo tọa độ màn hình. */
@@ -5478,7 +5482,7 @@ public class MainActivity extends Activity {
             miniLastY = rawY;
             miniLastT = now;
         }
-        float p = MiniPlayerGeometry.dragProgress(rawY - touchStartRawY, dp(MiniPlayerGeometry.DRAG_RANGE_DP));
+        float p = MiniPlayerGeometry.dragProgress(rawY - touchStartRawY, miniDragRange);
         applyMiniProgress(p);
     }
 

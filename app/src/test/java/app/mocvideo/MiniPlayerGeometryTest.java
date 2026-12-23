@@ -92,15 +92,15 @@ public class MiniPlayerGeometryTest {
 
     @Test
     public void releaseFarEnoughCommits() {
-        float range = MiniPlayerGeometry.DRAG_RANGE_DP * DP;
-        assertTrue(MiniPlayerGeometry.shouldCommit(range * 0.3f, range, 0, DP));
+        float range = 600 * DP;
+        assertTrue(MiniPlayerGeometry.shouldCommit(range * 0.34f, range, 0, DP));
         assertTrue(MiniPlayerGeometry.shouldCommit(range, range, 0, DP));
-        assertFalse(MiniPlayerGeometry.shouldCommit(range * 0.29f, range, 0, DP));
+        assertFalse(MiniPlayerGeometry.shouldCommit(range * 0.3f, range, 0, DP));
     }
 
     @Test
     public void quickFlickCommitsEvenWhenShort() {
-        float range = MiniPlayerGeometry.DRAG_RANGE_DP * DP;
+        float range = 600 * DP;
         float fast = MiniPlayerGeometry.FLICK_DP_PER_S * DP;
         assertTrue(MiniPlayerGeometry.shouldCommit(MiniPlayerGeometry.SWIPE_DP * DP, range, fast, DP));
         assertFalse(MiniPlayerGeometry.shouldCommit(MiniPlayerGeometry.SWIPE_DP * DP - 1, range, fast, DP));
@@ -127,5 +127,22 @@ public class MiniPlayerGeometryTest {
         float[] over = MiniPlayerGeometry.stageTransform(3f, 0, 0, 1000, 500, 800, 1000, 200, 100);
         assertEquals(0.2f, over[0], 0.0001f);
         assertArrayEquals(new float[]{1f, 1f, 0f, 0f}, MiniPlayerGeometry.stageTransform(1f, 0, 0, 0, 500, 800, 1000, 200, 100), 0.0001f);
+    }
+
+    @Test
+    public void dragRangeMatchesDistanceToMiniTop() {
+        assertEquals(1400f, MiniPlayerGeometry.dragRange(100, 1500, DP), 0.0001f);
+        assertEquals(MiniPlayerGeometry.MIN_RANGE_DP * DP, MiniPlayerGeometry.dragRange(100, 200, DP), 0.0001f);
+    }
+
+    @Test
+    public void stageTopFollowsFingerOneToOne() {
+        float stageTop = 120f;
+        float miniTop = 1500f;
+        float range = MiniPlayerGeometry.dragRange(stageTop, miniTop, DP);
+        float down = 350f;
+        float p = MiniPlayerGeometry.dragProgress(down, range);
+        float[] t = MiniPlayerGeometry.stageTransform(p, 0, stageTop, 1000, 560, 780, miniTop, 200, 113);
+        assertEquals(down, t[3], 0.01f);
     }
 }
