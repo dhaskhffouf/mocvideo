@@ -18,11 +18,13 @@ final class GlassBackground extends Drawable {
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private Shader[] shaders;
     private int shaderWidth, shaderHeight;
+    private int alpha = 255;
 
     @Override
     public void draw(Canvas canvas) {
         Rect b = getBounds();
-        if (b.isEmpty()) return;
+        if (b.isEmpty() || alpha <= 0) return;
+        int saved = alpha < 255 ? canvas.saveLayerAlpha(b.left, b.top, b.right, b.bottom, alpha) : -1;
         canvas.drawColor(Ui.BG);
         if (shaders == null || shaderWidth != b.width() || shaderHeight != b.height()) buildShaders(b);
         for (Shader shader : shaders) {
@@ -30,6 +32,7 @@ final class GlassBackground extends Drawable {
             canvas.drawRect(b, paint);
         }
         paint.setShader(null);
+        if (saved >= 0) canvas.restoreToCount(saved);
     }
 
     private void buildShaders(Rect b) {
@@ -49,6 +52,11 @@ final class GlassBackground extends Drawable {
 
     @Override
     public void setAlpha(int alpha) {
+        int a = Math.max(0, Math.min(255, alpha));
+        if (a != this.alpha) {
+            this.alpha = a;
+            invalidateSelf();
+        }
     }
 
     @Override
@@ -57,6 +65,6 @@ final class GlassBackground extends Drawable {
 
     @Override
     public int getOpacity() {
-        return PixelFormat.OPAQUE;
+        return alpha >= 255 ? PixelFormat.OPAQUE : PixelFormat.TRANSLUCENT;
     }
 }

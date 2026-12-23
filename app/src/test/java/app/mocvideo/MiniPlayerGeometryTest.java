@@ -80,4 +80,52 @@ public class MiniPlayerGeometryTest {
     public void nothingWhileAlreadyMini() {
         assertEquals(MiniPlayerGeometry.NONE, MiniPlayerGeometry.swipeAction(false, true, 500, 1000, -300, DP));
     }
+
+    @Test
+    public void dragProgressIsClamped() {
+        assertEquals(0f, MiniPlayerGeometry.dragProgress(-50, 600), 0.0001f);
+        assertEquals(0f, MiniPlayerGeometry.dragProgress(0, 600), 0.0001f);
+        assertEquals(0.5f, MiniPlayerGeometry.dragProgress(300, 600), 0.0001f);
+        assertEquals(1f, MiniPlayerGeometry.dragProgress(900, 600), 0.0001f);
+        assertEquals(0f, MiniPlayerGeometry.dragProgress(100, 0), 0.0001f);
+    }
+
+    @Test
+    public void releaseFarEnoughCommits() {
+        float range = MiniPlayerGeometry.DRAG_RANGE_DP * DP;
+        assertTrue(MiniPlayerGeometry.shouldCommit(range * 0.3f, range, 0, DP));
+        assertTrue(MiniPlayerGeometry.shouldCommit(range, range, 0, DP));
+        assertFalse(MiniPlayerGeometry.shouldCommit(range * 0.29f, range, 0, DP));
+    }
+
+    @Test
+    public void quickFlickCommitsEvenWhenShort() {
+        float range = MiniPlayerGeometry.DRAG_RANGE_DP * DP;
+        float fast = MiniPlayerGeometry.FLICK_DP_PER_S * DP;
+        assertTrue(MiniPlayerGeometry.shouldCommit(MiniPlayerGeometry.SWIPE_DP * DP, range, fast, DP));
+        assertFalse(MiniPlayerGeometry.shouldCommit(MiniPlayerGeometry.SWIPE_DP * DP - 1, range, fast, DP));
+        assertFalse(MiniPlayerGeometry.shouldCommit(MiniPlayerGeometry.SWIPE_DP * DP, range, fast - 1, DP));
+        assertTrue(MiniPlayerGeometry.shouldCommit(range, range, 0, DP));
+    }
+
+    @Test
+    public void stageTransformEndsOnMiniRect() {
+        float[] start = MiniPlayerGeometry.stageTransform(0f, 0, 100, 1000, 560, 780, 1500, 200, 113);
+        assertArrayEquals(new float[]{1f, 1f, 0f, 0f}, start, 0.0001f);
+        float[] end = MiniPlayerGeometry.stageTransform(1f, 0, 100, 1000, 560, 780, 1500, 200, 113);
+        assertEquals(0.2f, end[0], 0.0001f);
+        assertEquals(113f / 560f, end[1], 0.0001f);
+        assertEquals(780f, end[2], 0.0001f);
+        assertEquals(1400f, end[3], 0.0001f);
+        float[] mid = MiniPlayerGeometry.stageTransform(0.5f, 0, 100, 1000, 560, 780, 1500, 200, 113);
+        assertEquals(0.6f, mid[0], 0.0001f);
+        assertEquals(390f, mid[2], 0.0001f);
+    }
+
+    @Test
+    public void stageTransformClampsProgressAndBadSize() {
+        float[] over = MiniPlayerGeometry.stageTransform(3f, 0, 0, 1000, 500, 800, 1000, 200, 100);
+        assertEquals(0.2f, over[0], 0.0001f);
+        assertArrayEquals(new float[]{1f, 1f, 0f, 0f}, MiniPlayerGeometry.stageTransform(1f, 0, 0, 0, 500, 800, 1000, 200, 100), 0.0001f);
+    }
 }

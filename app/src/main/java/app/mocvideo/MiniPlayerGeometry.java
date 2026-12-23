@@ -57,4 +57,36 @@ final class MiniPlayerGeometry {
         if (upDyPx < -threshold) return fullscreen ? EXIT_FULLSCREEN : MINIMIZE;
         return NONE;
     }
+
+    /** Quãng kéo xuống (dp) để khung đi hết đường vào góc. */
+    static final int DRAG_RANGE_DP = 220;
+    /** Kéo được chừng này (0..1) quãng đường thì nhả tay là thu nhỏ luôn. */
+    static final float COMMIT_PROGRESS = 0.3f;
+    /** Hất xuống nhanh hơn mức này (dp mỗi giây) thì nhả tay cũng thu nhỏ, dù kéo chưa xa. */
+    static final int FLICK_DP_PER_S = 700;
+
+    /** Tiến độ 0..1 của cú kéo xuống; downPx là quãng ngón đã kéo xuống (âm là kéo ngược lên). */
+    static float dragProgress(float downPx, float rangePx) {
+        if (rangePx <= 0f || downPx <= 0f) return 0f;
+        return Math.min(1f, downPx / rangePx);
+    }
+
+    /** Nhả tay: thu nhỏ hẳn hay bật về lại. velDownPxPerS dương là đang đi xuống. */
+    static boolean shouldCommit(float downPx, float rangePx, float velDownPxPerS, float dpPx) {
+        if (dragProgress(downPx, rangePx) >= COMMIT_PROGRESS) return true;
+        return downPx >= SWIPE_DP * dpPx && velDownPxPerS >= FLICK_DP_PER_S * dpPx;
+    }
+
+    /**
+     * Khung video chạy từ chỗ cũ (p = 0) tới khung nhỏ (p = 1), pivot ở góc trên trái của khung video.
+     * Trả {scaleX, scaleY, translationX, translationY}, nội suy tuyến tính theo p.
+     */
+    static float[] stageTransform(float p, float stageLeft, float stageTop, float stageW, float stageH,
+                                  float miniLeft, float miniTop, float miniW, float miniH) {
+        if (stageW <= 0f || stageH <= 0f) return new float[]{1f, 1f, 0f, 0f};
+        float q = Math.max(0f, Math.min(1f, p));
+        float sx = 1f + q * (miniW / stageW - 1f);
+        float sy = 1f + q * (miniH / stageH - 1f);
+        return new float[]{sx, sy, q * (miniLeft - stageLeft), q * (miniTop - stageTop)};
+    }
 }

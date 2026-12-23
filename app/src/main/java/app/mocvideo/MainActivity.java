@@ -61,6 +61,11 @@ import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.ViewTreeObserver;
+import android.view.animation.DecelerateInterpolator;
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.view.ViewOutlineProvider;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
@@ -206,6 +211,12 @@ public class MainActivity extends Activity {
     private ImageView miniChevron, miniPlayButton;
     private boolean miniMode;
     private float miniDownX, miniDownY;
+    /** Đang kéo (hoặc đang chạy hiệu ứng) giữa xem đầy đủ và khung nhỏ: khung video đi theo tay. */
+    private boolean miniDragging;
+    private float miniProgress, miniVel, miniLastY, touchStartRawY;
+    private long miniLastT;
+    private ValueAnimator miniAnim;
+    private GlassBackground miniBackdrop;
     private SeekBar seekBar;
     private ProgressBar progressBar;
     private ImageView playButton, centerPlayButton;
@@ -3064,6 +3075,7 @@ public class MainActivity extends Activity {
                 int height = v.getHeight();
                 if (width <= 0 || height <= 0) return false;
                 if (miniMode) return miniTouch(event);
+                if (miniDragging && miniAnim != null && miniAnim.isRunning()) return true; // đang trượt vào khung nhỏ
 
                 int actionType = event.getActionMasked();
                 if (actionType == MotionEvent.ACTION_DOWN) pinching = false;
@@ -3082,6 +3094,10 @@ public class MainActivity extends Activity {
                     case MotionEvent.ACTION_DOWN:
                         touchStartX = event.getX();
                         touchStartY = event.getY();
+                        touchStartRawY = event.getRawY();
+                        miniLastY = touchStartRawY;
+                        miniLastT = event.getEventTime();
+                        miniVel = 0f;
                         isSwiping = false;
                         isSeekSwiping = false;
                         longPressActive = false;
@@ -3101,7 +3117,7 @@ public class MainActivity extends Activity {
                         if (touchInDeadZone) return true; // vùng chết: bỏ qua vuốt, chạm nhẹ vẫn bật/tắt nút điều khiển
                         if (longPressActive) return true; // đang giữ để tua nhanh: ngón di chuyển cũng không làm gì
                         float dx = event.getX() - touchStartX;
-                        float dy = touchStartY - event.getY();
+                        float dy = touchStartRawY - event.getRawY(); // tọa độ màn hình: khung video dời theo tay cũng không làm lệch
                         if (!isSwiping && !isSeekSwiping) {
                             if (Math.abs(dx) > touchSlop || Math.abs(dy) > touchSlop) {
                                 handler.removeCallbacks(longPressRunnable); // đã di chuyển nên không phải giữ yên
@@ -3114,6 +3130,14 @@ public class MainActivity extends Activity {
                         }
                         if (isSeekSwiping) {
                             updateSeekSwipe(dx, width);
+                            return true;
+                        }
+                        if (isSwiping && !miniDragging && dy < 0 && !fullscreen && currentId != null && ready
+                                && MiniPlayerGeometry.isMiddleZone(touchStartX, width)) {
+                            beginMiniDrag();
+                        }
+                        if (isSwiping && miniDragging) {
+                            updateMiniDrag(event);
                             return true;
                         }
                         if (isSwiping) {
@@ -3167,6 +3191,25 @@ public class MainActivity extends Activity {
                             finishSeekSwipe(event.getActionMasked() == MotionEvent.ACTION_UP);
                             isSwiping = false;
                             touchInDeadZone = false;
+                            return true;
+                        }
+                        if (miniDragging) {
+                            boolean up = event.getActionMasked() == MotionEvent.ACTION_UP;
+                            float downPx = event.getRawY() - touchStartRawY;
+                            float vel = event.getEventTime() - miniLastT > 120 ? 0f : miniVel; // ngón đã dừng thì không tính là hất
+                            float density = getResources().getDisplayMetrics().density;
+                            boolean commit = up && MiniPlayerGeometry.shouldCommit(downPx,
+                                    dp(MiniPlayerGeometry.DRAG_RANGE_DP), vel, density);
+                            hudLabel.setVisibility(View.GONE);
+                            isSwiping = false;
+                            touchInDeadZone = false;
+                            if (commit) finishMiniDragToMini();
+                            else animateMini(miniProgress, 0f, new Runnable() {
+                                @Override
+                                public void run() {
+                                    endMiniDrag(false);
+                                }
+                            });
                             return true;
                         }
                         if (touchInDeadZone) {
@@ -3228,6 +3271,14 @@ public class MainActivity extends Activity {
             endHoldBoost();
         }
         if (isSeekSwiping) finishSeekSwipe(false);
+        if (miniDragging && (miniAnim == null || !miniAnim.isRunning())) {
+            animateMini(miniProgress, 0f, new Runnable() {
+                @Override
+                public void run() {
+                    endMiniDrag(false);
+                }
+            });
+        }
         isSwiping = false;
         touchInDeadZone = false;
         if (!HOLD_HUD.contentEquals(hudLabel.getText())) hudLabel.setVisibility(View.GONE);
@@ -5331,7 +5382,7 @@ public class MainActivity extends Activity {
     }
 
     private void setFullscreen(boolean on) {
-        if (on && miniMode) exitMini();
+        if (on && miniMode) exitMini(false);
         fullscreen = on;
         if (on) maybeShowGestureGuide();
         else handler.removeCallbacks(gestureGuideRunnable);
@@ -5365,6 +5416,7 @@ public class MainActivity extends Activity {
     }
 
     private void showHome() {
+        abortMiniAnim();
         if (miniMode) leaveMiniLayout();
         savePosition();
         cancelSleep(false);
@@ -5389,7 +5441,135 @@ public class MainActivity extends Activity {
     // ---------------------------------------------------------------- khung xem thu nhỏ
 
     /** Vuốt xuống ở giữa video hoặc bấm ˅: video thu nhỏ thành khung nổi góc dưới phải, phía sau hiện danh sách. */
+    /** Thu nhỏ có hiệu ứng (bấm nút ˅): khung video trượt về góc dưới bên phải. */
     private void enterMini() {
+        if (miniMode || miniDragging || currentId == null || fullscreen || playerScreen.getVisibility() != View.VISIBLE) return;
+        beginMiniDrag();
+        finishMiniDragToMini();
+    }
+
+    /** Bắt đầu kéo: trang phía sau là màn chính, nền trang xem mờ dần theo tay. */
+    private void beginMiniDrag() {
+        if (miniDragging || miniMode) return;
+        cancelMiniAnim();
+        miniDragging = true;
+        miniProgress = 0f;
+        closeEpisodes(false);
+        if (idleBanner != null) idleBanner.setVisibility(View.GONE);
+        hudLabel.setVisibility(View.GONE);
+        handler.removeCallbacks(hideControlsRunnable);
+        if (miniBackdrop == null) miniBackdrop = new GlassBackground();
+        miniBackdrop.setAlpha(255);
+        playerScreen.setBackground(miniBackdrop);
+        homeScreen.setVisibility(View.VISIBLE);
+        stage.setTranslationZ(dp(4));
+        stage.setPivotX(0f);
+        stage.setPivotY(0f);
+    }
+
+    /** Khung video đi theo ngón tay xuống, theo tọa độ màn hình. */
+    private void updateMiniDrag(MotionEvent event) {
+        float rawY = event.getRawY();
+        long now = event.getEventTime();
+        long dt = now - miniLastT;
+        if (dt > 0) {
+            float inst = (rawY - miniLastY) / dt * 1000f;
+            miniVel = miniVel * 0.5f + inst * 0.5f;
+            miniLastY = rawY;
+            miniLastT = now;
+        }
+        float p = MiniPlayerGeometry.dragProgress(rawY - touchStartRawY, dp(MiniPlayerGeometry.DRAG_RANGE_DP));
+        applyMiniProgress(p);
+    }
+
+    /** Đặt khung video, độ mờ các phần khác và nền theo tiến độ p (0 là xem đầy đủ, 1 là khung nhỏ). */
+    private void applyMiniProgress(float p) {
+        miniProgress = p;
+        int pw = playerScreen.getWidth();
+        int ph = playerScreen.getHeight();
+        if (pw <= 0 || ph <= 0 || stage.getWidth() <= 0 || stage.getHeight() <= 0) return;
+        int[] size = MiniPlayerGeometry.sizeDp(videoWidth, videoHeight);
+        int mw = dp(size[0]);
+        int mh = dp(size[1]);
+        float[] t = MiniPlayerGeometry.stageTransform(p, stage.getLeft(), stage.getTop(), stage.getWidth(), stage.getHeight(),
+                pw - dp(12) - mw, ph - dp(24) - mh, mw, mh);
+        stage.setScaleX(t[0]);
+        stage.setScaleY(t[1]);
+        stage.setTranslationX(t[2]);
+        stage.setTranslationY(t[3]);
+        float fade = Math.max(0f, 1f - p * 1.6f); // các phần khác mờ nhanh hơn, khung video còn rõ
+        topBar.setAlpha(fade);
+        detailScroll.setAlpha(fade);
+        controls.setAlpha(fade);
+        overlayLayer.setAlpha(fade);
+        if (miniBackdrop != null) miniBackdrop.setAlpha(Math.round(255f * (1f - p)));
+    }
+
+    private void cancelMiniAnim() {
+        if (miniAnim != null) {
+            miniAnim.removeAllListeners();
+            miniAnim.cancel();
+            miniAnim = null;
+        }
+    }
+
+    /** Chạy tiến độ từ from tới to rồi gọi end (không gọi nếu bị hủy giữa chừng). */
+    private void animateMini(float from, float to, final Runnable end) {
+        cancelMiniAnim();
+        ValueAnimator a = ValueAnimator.ofFloat(from, to);
+        a.setDuration(Math.round(110 + 150 * Math.abs(to - from)));
+        a.setInterpolator(new DecelerateInterpolator());
+        a.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator animation) {
+                applyMiniProgress((Float) animation.getAnimatedValue());
+            }
+        });
+        a.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                miniAnim = null;
+                end.run();
+            }
+        });
+        miniAnim = a;
+        a.start();
+    }
+
+    private void finishMiniDragToMini() {
+        animateMini(miniProgress, 1f, new Runnable() {
+            @Override
+            public void run() {
+                endMiniDrag(true);
+                enterMiniNow();
+            }
+        });
+    }
+
+    /** Trả khung video, độ mờ và nền về như cũ. toMini: sắp vào khung nhỏ nên màn chính vẫn hiện. */
+    private void endMiniDrag(boolean toMini) {
+        miniDragging = false;
+        miniProgress = 0f;
+        stage.setScaleX(1f);
+        stage.setScaleY(1f);
+        stage.setTranslationX(0f);
+        stage.setTranslationY(0f);
+        stage.setTranslationZ(0f);
+        topBar.setAlpha(1f);
+        detailScroll.setAlpha(1f);
+        controls.setAlpha(1f);
+        overlayLayer.setAlpha(1f);
+        playerScreen.setBackground(null);
+        if (!toMini && !miniMode && playerScreen.getVisibility() == View.VISIBLE) homeScreen.setVisibility(View.GONE);
+    }
+
+    /** Dừng hiệu ứng đang chạy và trả mọi thứ về như cũ (về màn chính, mở video khác...). */
+    private void abortMiniAnim() {
+        cancelMiniAnim();
+        if (miniDragging) endMiniDrag(false);
+    }
+
+    private void enterMiniNow() {
         if (miniMode || currentId == null || fullscreen || playerScreen.getVisibility() != View.VISIBLE) return;
         savePosition();
         closeEpisodes(false);
@@ -5425,11 +5605,45 @@ public class MainActivity extends Activity {
 
     /** Bấm vào khung nhỏ hoặc vuốt lên: về xem đầy đủ. */
     private void exitMini() {
+        exitMini(true);
+    }
+
+    /** animate: khung video trượt từ góc ra đầy màn hình; không thì đổi ngay. */
+    private void exitMini(boolean animate) {
         if (!miniMode) return;
+        cancelMiniAnim();
         leaveMiniLayout();
-        homeScreen.setVisibility(View.GONE);
         sizeStage();
         updateMiniUi();
+        if (!animate) {
+            homeScreen.setVisibility(View.GONE);
+            return;
+        }
+        miniDragging = true;
+        if (miniBackdrop == null) miniBackdrop = new GlassBackground();
+        miniBackdrop.setAlpha(0);
+        playerScreen.setBackground(miniBackdrop);
+        stage.setPivotX(0f);
+        stage.setPivotY(0f);
+        // Đợi khung đo xong để biết khung video đầy đủ nằm ở đâu, rồi đặt nó ở góc và cho trượt ra
+        final ViewTreeObserver vto = playerScreen.getViewTreeObserver();
+        vto.addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override
+            public boolean onPreDraw() {
+                ViewTreeObserver now = playerScreen.getViewTreeObserver();
+                if (now.isAlive()) now.removeOnPreDrawListener(this);
+                if (!miniDragging || miniMode) return true;
+                stage.setTranslationZ(dp(4));
+                applyMiniProgress(1f);
+                animateMini(1f, 0f, new Runnable() {
+                    @Override
+                    public void run() {
+                        endMiniDrag(false);
+                    }
+                });
+                return true;
+            }
+        });
     }
 
     /** Trả màn xem về bố cục đầy đủ (chưa đổi ẩn hiện hai màn, chưa đo lại khung). */
@@ -6047,6 +6261,7 @@ public class MainActivity extends Activity {
     }
 
     private void openVideo(String id) {
+        abortMiniAnim();
         savePosition();
         Store.Item item = store.item(id);
         if (item == null) return;
