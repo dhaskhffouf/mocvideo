@@ -223,6 +223,12 @@ final class SeriesMemory {
      */
     static List<FbExtractor.RelatedItem> arrange(List<FbExtractor.RelatedItem> found, List<Ep> remembered,
                                                  String currentId, String currentTitle) {
+        return arrange(found, remembered, currentId, currentTitle, 0);
+    }
+
+    /** Như trên; {@code currentDurationMs} (0 là chưa biết) dùng để bỏ gợi ý lạc đề quá ngắn, xem {@link RelatedFilter}. */
+    static List<FbExtractor.RelatedItem> arrange(List<FbExtractor.RelatedItem> found, List<Ep> remembered,
+                                                 String currentId, String currentTitle, long currentDurationMs) {
         EpisodeTitle curT = EpisodeTitle.parse(currentTitle);
         String base = curT.base;
         int cur = curT.episode;
@@ -252,7 +258,7 @@ final class SeriesMemory {
                     next.add(copy(it, true, false)); // không có số tập (full, cuối...)
                 } else if (p > 0 && it.title != null && SeriesMatch.level(currentTitle, it.title) == SeriesMatch.WEAK) {
                     weak.add(it); // xét sau khi các tập chắc chắn đã chiếm số tập của chúng
-                } else {
+                } else if (RelatedFilter.keep(currentTitle, currentDurationMs, it.title, it.durationMs)) {
                     others.add(copy(it, false, false));
                 }
             }

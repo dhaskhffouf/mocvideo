@@ -6497,6 +6497,7 @@ public class MainActivity extends Activity {
         relatedHeader.setText(deep ? "Đang quét kỹ các phần tiếp theo…"
                 : (isYoutube ? "Đang tìm video YouTube tiếp theo…" : "Đang tìm các phần Facebook tiếp theo…"));
         final int seq = sourceSequence;
+        final long curDurMs = currentDurationForRelated(found); // đọc ở luồng chính, vì trình phát chỉ cho đọc ở đây
         new Thread() {
             @Override
             public void run() {
@@ -6504,7 +6505,7 @@ public class MainActivity extends Activity {
                 List<FbExtractor.RelatedItem> raw = isYoutube
                         ? YtExtractor.findRelatedVideos(found, deep)
                         : FbExtractor.findRelatedVideos(found, deep);
-                final List<FbExtractor.RelatedItem> list = withSeriesMemory(found, isYoutube ? "yt" : "fb", raw);
+                final List<FbExtractor.RelatedItem> list = withSeriesMemory(found, isYoutube ? "yt" : "fb", raw, curDurMs);
                 handler.post(new Runnable() {
                     @Override
                     public void run() {
@@ -6908,8 +6909,19 @@ public class MainActivity extends Activity {
      * Nhớ các tập của series đang xem và gộp với những tập đã thấy trước đó, để chuyển từ tập 1 sang tập 2
      * vẫn còn tập 3, 4, 5... trong danh sách. Chạy ở luồng nền.
      */
+    /** Độ dài video đang xem (mili giây) để lọc gợi ý lạc đề; 0 là chưa biết. Gọi ở luồng chính. */
+    private long currentDurationForRelated(FbExtractor.Video found) {
+        if (found != null && found.durationMs > 0) return found.durationMs;
+        if (usingYtWeb) return Math.max(0, ytWebDurMs);
+        if (exoPlayer != null) {
+            long d = exoPlayer.getDuration();
+            if (d > 0) return d; // chưa biết thì là số âm (TIME_UNSET)
+        }
+        return 0;
+    }
+
     private List<FbExtractor.RelatedItem> withSeriesMemory(FbExtractor.Video found, String platform,
-                                                           List<FbExtractor.RelatedItem> raw) {
+                                                           List<FbExtractor.RelatedItem> raw, long curDurMs) {
         try {
             String title = found.title;
             if (title != null && found.id != null && found.sourceUrl != null
@@ -6918,7 +6930,7 @@ public class MainActivity extends Activity {
                 seriesMemory.rememberFound(platform, title, raw);
             }
             return SeriesMemory.arrange(raw, title == null ? null : seriesMemory.episodes(platform, title),
-                    found.id, title);
+                    found.id, title, curDurMs);
         } catch (Throwable e) {
             return raw;
         }
