@@ -1,0 +1,83 @@
+package app.mocvideo;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+import org.junit.Test;
+
+public class MiniPlayerGeometryTest {
+    private static final float DP = 3f;
+
+    @Test
+    public void landscapeVideoIs200Wide() {
+        assertArrayEquals(new int[]{200, 113}, MiniPlayerGeometry.sizeDp(1920, 1080));
+        assertArrayEquals(new int[]{200, 150}, MiniPlayerGeometry.sizeDp(640, 480));
+    }
+
+    @Test
+    public void unknownSizeIsSixteenByNine() {
+        assertArrayEquals(new int[]{200, 113}, MiniPlayerGeometry.sizeDp(0, 0));
+        assertArrayEquals(new int[]{200, 113}, MiniPlayerGeometry.sizeDp(-1, 720));
+    }
+
+    @Test
+    public void portraitVideoIs200Tall() {
+        assertArrayEquals(new int[]{113, 200}, MiniPlayerGeometry.sizeDp(1080, 1920));
+    }
+
+    @Test
+    public void veryNarrowAndVeryFlatAreClamped() {
+        assertEquals(MiniPlayerGeometry.MIN_SIDE_DP, MiniPlayerGeometry.sizeDp(100, 1000)[0]);
+        assertEquals(200, MiniPlayerGeometry.sizeDp(100, 1000)[1]);
+        assertEquals(MiniPlayerGeometry.MIN_HEIGHT_DP, MiniPlayerGeometry.sizeDp(1000, 100)[1]);
+        assertEquals(200, MiniPlayerGeometry.sizeDp(1000, 100)[0]);
+    }
+
+    @Test
+    public void squareVideoIsSquare() {
+        assertArrayEquals(new int[]{200, 200}, MiniPlayerGeometry.sizeDp(500, 500));
+    }
+
+    @Test
+    public void middleZoneIsThirtyToSeventyPercent() {
+        assertFalse(MiniPlayerGeometry.isMiddleZone(299, 1000));
+        assertTrue(MiniPlayerGeometry.isMiddleZone(300, 1000));
+        assertTrue(MiniPlayerGeometry.isMiddleZone(700, 1000));
+        assertFalse(MiniPlayerGeometry.isMiddleZone(701, 1000));
+    }
+
+    @Test
+    public void swipeDownInPortraitMinimizes() {
+        assertEquals(MiniPlayerGeometry.MINIMIZE,
+                MiniPlayerGeometry.swipeAction(false, false, 500, 1000, -100, DP));
+    }
+
+    @Test
+    public void swipeUpInPortraitGoesFullscreen() {
+        assertEquals(MiniPlayerGeometry.FULLSCREEN,
+                MiniPlayerGeometry.swipeAction(false, false, 500, 1000, 100, DP));
+    }
+
+    @Test
+    public void swipeDownInFullscreenOnlyLeavesFullscreen() {
+        assertEquals(MiniPlayerGeometry.EXIT_FULLSCREEN,
+                MiniPlayerGeometry.swipeAction(true, false, 500, 1000, -100, DP));
+        assertEquals(MiniPlayerGeometry.NONE,
+                MiniPlayerGeometry.swipeAction(true, false, 500, 1000, 100, DP));
+    }
+
+    @Test
+    public void shortSwipeAndSidesDoNothing() {
+        assertEquals(MiniPlayerGeometry.NONE, MiniPlayerGeometry.swipeAction(false, false, 500, 1000, -89, DP));
+        assertEquals(MiniPlayerGeometry.MINIMIZE, MiniPlayerGeometry.swipeAction(false, false, 500, 1000, -91, DP));
+        assertEquals(MiniPlayerGeometry.NONE, MiniPlayerGeometry.swipeAction(false, false, 100, 1000, -300, DP));
+        assertEquals(MiniPlayerGeometry.NONE, MiniPlayerGeometry.swipeAction(false, false, 900, 1000, -300, DP));
+    }
+
+    @Test
+    public void nothingWhileAlreadyMini() {
+        assertEquals(MiniPlayerGeometry.NONE, MiniPlayerGeometry.swipeAction(false, true, 500, 1000, -300, DP));
+    }
+}

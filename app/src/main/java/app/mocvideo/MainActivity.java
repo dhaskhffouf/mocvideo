@@ -26,6 +26,7 @@ import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.Outline;
 import android.graphics.PorterDuff;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -60,6 +61,7 @@ import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.ViewOutlineProvider;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -143,6 +145,7 @@ public class MainActivity extends Activity {
     private static final String KEY_AUTO_NEXT = "auto_next";
     private static final String KEY_LIBRARY_GROUP = "library_group";
     private static final String KEY_YT_WARM = "yt_warm";
+    private static final String KEY_BG_LOW = "bg_low_quality";
     /** Bản thử: mốc giờ của lần thoát gần nhất đã ghi vào nhật ký (để không ghi trùng ở lần mở sau). */
     private static final String KEY_DIAG_EXIT_SEEN = "diag_exit_seen";
     private static final String KEY_YT_CUT = "yt_ad_cut";
@@ -198,6 +201,11 @@ public class MainActivity extends Activity {
     private SurfaceView videoSurface;
     private WebView ytWebPlayer;
     private View touchShield;
+    /** Khung xem thu nhỏ (vuốt xuống như app YouTube): video thu nhỏ thành khung nổi, phía sau hiện danh sách. */
+    private FrameLayout overlayLayer, miniLayer;
+    private ImageView miniChevron, miniPlayButton;
+    private boolean miniMode;
+    private float miniDownX, miniDownY;
     private SeekBar seekBar;
     private ProgressBar progressBar;
     private ImageView playButton, centerPlayButton;
@@ -237,7 +245,7 @@ public class MainActivity extends Activity {
     private LinearLayout idleBanner, settingsScreen;
     private TextView idleBannerText, setIdleValue, setUpdateValue, setYtAccountValue, setUsageValue;
     private View settingsGearDot, setIdleRow, setMinutesRow, setAutoNextRow, setBgRow, setGroupRow;
-    private ToggleSwitch setIdleSwitch, setAutoNextSwitch, setBgSwitch, setGroupSwitch, setWarmSwitch, setCutSwitch;
+    private ToggleSwitch setIdleSwitch, setAutoNextSwitch, setBgSwitch, setGroupSwitch, setWarmSwitch, setCutSwitch, setBgLowSwitch;
     private ScrollView settingsScroll;
     private static final long SLEEP_FADE_MS = 30000; // âm lượng nhỏ dần trong 30 giây cuối
     private boolean sleepFading;
@@ -451,6 +459,10 @@ public class MainActivity extends Activity {
     private boolean ytOpenedSinceLaunch;
     /** Khởi động sẵn WebView YouTube lúc mở app (chỉ bản thử; bản chính thức luôn tắt), và lúc đã chạy (0 = chưa). */
     private boolean ytWarmEnabled = true;
+    /** Bản thử: nghe nền thì hạ hình xuống thấp nhất để đỡ tốn data; quay lại app thì trả về mức đã chọn. */
+    private boolean ytBgLowEnabled;
+    private boolean bgLowApplied;
+    private int bgLowLogs;
     private long ytWarmAt;
     private static final String WARM_HTML = "<!doctype html><meta charset=\"utf-8\">"
             + "<link rel=\"preconnect\" href=\"https://m.youtube.com\">"
@@ -619,6 +631,13 @@ public class MainActivity extends Activity {
         openLog(adTimeline.abandon(SystemClock.elapsedRealtime(), java.util.TimeZone.getDefault()));
     }
 
+    private void toggleBgLow() {
+        ytBgLowEnabled = !ytBgLowEnabled;
+        prefs.edit().putBoolean(KEY_BG_LOW, ytBgLowEnabled).apply();
+        if (!ytBgLowEnabled) restoreFromBgLow();
+        toast(ytBgLowEnabled ? "Bật giảm chất lượng khi nghe nền, áp dụng từ lần vào nền sau" : "Tắt giảm chất lượng khi nghe nền");
+    }
+
     private void toggleYtWarm() {
         ytWarmEnabled = !ytWarmEnabled;
         prefs.edit().putBoolean(KEY_YT_WARM, ytWarmEnabled).apply();
@@ -732,6 +751,7 @@ public class MainActivity extends Activity {
         libraryGroupEnabled = prefs.getBoolean(KEY_LIBRARY_GROUP, true);
         ytWarmEnabled = Updater.isDemoBuild(this) && prefs.getBoolean(KEY_YT_WARM, true); // bản chính thức không khởi động sẵn
         ytCutEnabled = prefs.getBoolean(KEY_YT_CUT, true);
+        ytBgLowEnabled = Updater.isDemoBuild(this) && prefs.getBoolean(KEY_BG_LOW, true);
         searchHistory = new SearchHistory(new WebHistory.Storage() {
             @Override
             public String load() {
@@ -824,6 +844,7 @@ public class MainActivity extends Activity {
         }
         handler.removeCallbacks(bgKeepAliveRunnable);
         handler.removeCallbacks(bgIdleRunnable);
+        restoreFromBgLow();
         if (ytWebPlayer != null) {
             ytWebPlayer.onResume();
             ytWebPlayer.resumeTimers();
@@ -871,6 +892,7 @@ public class MainActivity extends Activity {
                 evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;if(v.paused)v.play();}");
                 handler.removeCallbacks(bgKeepAliveRunnable);
                 handler.postDelayed(bgKeepAliveRunnable, 250);
+                startBgLowQuality();
             } else if (exoPlayer != null) {
                 exoPlayer.clearVideoSurface();
             }
@@ -897,6 +919,58 @@ public class MainActivity extends Activity {
      * Theo dõi video khi chạy nền: lưu vị trí, cập nhật thông báo. Chỉ nhắc phát lại trong vài giây đầu
      * (lúc vừa rời app); sau đó để yên, tránh phát đè lên cuộc gọi hay app khác.
      */
+    /** Đang nghe nền YouTube và bật giảm chất lượng. */
+    private boolean bgLowQualityActive() {
+        return ytBgLowEnabled && inBackgroundMode && usingYtWeb && currentIsYoutube && ytWebPlayer != null;
+    }
+
+    /**
+     * Cứ vài giây kiểm tra: hình đang cao hơn 144p thì hạ xuống (trang chuyển video mới hoặc tự đẩy lên lại cũng hạ lại).
+     * Tiếng nằm ở luồng riêng nên không đổi. Mỗi lần hạ ghi nhật ký (tối đa vài dòng một phiên nền) để biết YouTube có nghe không.
+     */
+    private final Runnable bgLowQualityRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!bgLowQualityActive()) return;
+            String js = "(function(){var p=document.getElementById('movie_player')||document.querySelector('.html5-video-player');"
+                    + "if(!p||!p.getPlaybackQuality)return '';var c=p.getPlaybackQuality();"
+                    + "if(c&&c!=='tiny'&&c!=='unknown'){if(p.setPlaybackQualityRange)p.setPlaybackQualityRange('tiny','tiny');"
+                    + "if(p.setPlaybackQuality)p.setPlaybackQuality('tiny');}return c||'';})();";
+            ytWebPlayer.evaluateJavascript(js, new ValueCallback<String>() {
+                @Override
+                public void onReceiveValue(String value) {
+                    String before = value == null ? "" : value.replace("\"", "");
+                    if (before.isEmpty() || "null".equals(before) || "tiny".equals(before) || "unknown".equals(before)) return;
+                    bgLowApplied = true;
+                    if (bgLowLogs < 6) {
+                        bgLowLogs++;
+                        diag("Nghe nền: hạ chất lượng hình " + ytQualityLabel(before) + " → 144p (lần " + bgLowLogs
+                                + "; nếu dòng này lặp lại liên tục là YouTube không nghe theo)");
+                    }
+                }
+            });
+            handler.postDelayed(this, 10_000);
+        }
+    };
+
+    private void startBgLowQuality() {
+        if (!ytBgLowEnabled) return;
+        bgLowLogs = 0;
+        handler.removeCallbacks(bgLowQualityRunnable);
+        handler.postDelayed(bgLowQualityRunnable, 1500);
+    }
+
+    /** Quay lại app (hoặc tắt công tắc): trả chất lượng hình về mức bạn đã chọn, Tự động thì để YouTube tự chọn lại. */
+    private void restoreFromBgLow() {
+        handler.removeCallbacks(bgLowQualityRunnable);
+        if (!bgLowApplied) return;
+        bgLowApplied = false;
+        if (usingYtWeb && ytWebPlayer != null) {
+            applyYtQuality(ytSelectedQuality);
+            diag("Quay lại app: trả chất lượng hình về " + ("auto".equals(ytSelectedQuality) ? "Tự động" : ytQualityLabel(ytSelectedQuality)));
+        }
+    }
+
     private final Runnable bgKeepAliveRunnable = new Runnable() {
         @Override
         public void run() {
@@ -1873,6 +1947,10 @@ public class MainActivity extends Activity {
         touchShield.setBackgroundColor(Color.TRANSPARENT);
         stage.addView(touchShield, new FrameLayout.LayoutParams(-1, -1));
 
+        // Chữ và nút phủ trên video gom vào một lớp, để ẩn một lần khi thu nhỏ thành khung nổi
+        overlayLayer = new FrameLayout(this);
+        stage.addView(overlayLayer, new FrameLayout.LayoutParams(-1, -1));
+
         // Tên phim ở góc trên khi xem toàn màn hình, nền mờ dần như YouTube; hiện và ẩn cùng hàng điều khiển
         stageTopBar = row(this);
         stageTopBar.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
@@ -1898,7 +1976,7 @@ public class MainActivity extends Activity {
         stageGuide.setMinWidth(dp(36));
         stageGuide.setPadding(0, 0, 0, 0);
         stageTopBar.addView(stageGuide, size(this, 36, 36, 8));
-        stage.addView(stageTopBar, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+        overlayLayer.addView(stageTopBar, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
 
         hudLabel = label(this, "", 14, Color.WHITE);
         hudLabel.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1907,7 +1985,7 @@ public class MainActivity extends Activity {
         hudLabel.setVisibility(View.GONE);
         FrameLayout.LayoutParams hudParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         hudParams.topMargin = dp(16);
-        stage.addView(hudLabel, hudParams);
+        overlayLayer.addView(hudLabel, hudParams);
 
         centerOverlay = row(this);
         centerOverlay.setGravity(Gravity.CENTER);
@@ -1922,7 +2000,7 @@ public class MainActivity extends Activity {
         centerPlayButton.setBackground(pressable(this, 0x88000000, 32));
         centerOverlay.addView(centerPlayButton, new LinearLayout.LayoutParams(dp(64), dp(64)));
 
-        stage.addView(centerOverlay, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+        overlayLayer.addView(centerOverlay, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
 
         // Số giây vừa tua khi bấm đúp, hiện ở bên vừa bấm
         seekHint = label(this, "", 15, Color.WHITE);
@@ -1930,7 +2008,7 @@ public class MainActivity extends Activity {
         seekHint.setBackground(round(this, 0x99000000, 22));
         seekHint.setPadding(dp(16), dp(9), dp(16), dp(9));
         seekHint.setVisibility(View.GONE);
-        stage.addView(seekHint, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL | Gravity.LEFT));
+        overlayLayer.addView(seekHint, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL | Gravity.LEFT));
 
         // Vòng quay đệm: cùng cỡ và cùng chỗ với nút ▶/⏸ giữa (nút đó tạm ẩn khi vòng hiện)
         bufferSpinner = new FrameLayout(this);
@@ -1945,7 +2023,7 @@ public class MainActivity extends Activity {
         bufferInfo.setBackground(round(this, 0x88000000, 10));
         bufferInfo.setPadding(dp(10), dp(4), dp(10), dp(4));
         bufferInfo.setVisibility(View.GONE);
-        stage.addView(bufferInfo, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        overlayLayer.addView(bufferInfo, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
 
         // Công tắc tự phát video tiếp theo, ở góc trên bên phải như YouTube; hiện cùng các nút điều khiển
         autoNextSwitch = new AutoNextSwitch(this);
@@ -1959,7 +2037,7 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams autoNextParams = new FrameLayout.LayoutParams(dp(58), dp(40), Gravity.TOP | Gravity.RIGHT);
         autoNextParams.topMargin = dp(2);
         autoNextParams.rightMargin = dp(5);
-        stage.addView(autoNextSwitch, autoNextParams);
+        overlayLayer.addView(autoNextSwitch, autoNextParams);
         updateAutoNextButton();
 
         // Nút "Danh sách tập" ở góc dưới bên phải, chỉ hiện khi xem toàn màn hình, cùng nhịp với các nút điều khiển
@@ -1976,7 +2054,45 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams episodesButtonParams = new FrameLayout.LayoutParams(-2, dp(34), Gravity.BOTTOM | Gravity.RIGHT);
         episodesButtonParams.bottomMargin = dp(8);
         episodesButtonParams.rightMargin = dp(8);
-        stage.addView(episodesButton, episodesButtonParams);
+        overlayLayer.addView(episodesButton, episodesButtonParams);
+
+        // Nút ˅ ở góc trên trái (như YouTube): bấm để thu nhỏ video thành khung nổi
+        miniChevron = icon(this, R.drawable.ic_minimize, 0x66000000, "Thu nhỏ video", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                enterMini();
+            }
+        });
+        miniChevron.setVisibility(View.GONE);
+        FrameLayout.LayoutParams chevronParams = new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.TOP | Gravity.LEFT);
+        chevronParams.topMargin = dp(6);
+        chevronParams.leftMargin = dp(6);
+        overlayLayer.addView(miniChevron, chevronParams);
+
+        // Lớp nút của khung nhỏ: tạm dừng/phát ở góc dưới trái, đóng ở góc trên phải; chạm chỗ khác thì phóng to
+        miniLayer = new FrameLayout(this);
+        miniLayer.setVisibility(View.GONE);
+        miniPlayButton = icon(this, R.drawable.ic_play, 0x99000000, "Phát hoặc tạm dừng", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                togglePlay();
+            }
+        });
+        FrameLayout.LayoutParams miniPlayParams = new FrameLayout.LayoutParams(dp(32), dp(32), Gravity.BOTTOM | Gravity.LEFT);
+        miniPlayParams.leftMargin = dp(6);
+        miniPlayParams.bottomMargin = dp(6);
+        miniLayer.addView(miniPlayButton, miniPlayParams);
+        ImageView miniClose = icon(this, R.drawable.ic_mini_close, 0x99000000, "Đóng video", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showHome();
+            }
+        });
+        FrameLayout.LayoutParams miniCloseParams = new FrameLayout.LayoutParams(dp(28), dp(28), Gravity.TOP | Gravity.RIGHT);
+        miniCloseParams.topMargin = dp(6);
+        miniCloseParams.rightMargin = dp(6);
+        miniLayer.addView(miniClose, miniCloseParams);
+        stage.addView(miniLayer, new FrameLayout.LayoutParams(-1, -1));
         buildIdleBanner();
 
         buildEpisodesPanel();
@@ -2360,6 +2476,7 @@ public class MainActivity extends Activity {
         bgStopReset();
         ytConfirmSeen = 0;
         ytSelectedQuality = "auto";
+        bgLowApplied = false; // trang mới tải lại, chất lượng về mặc định
 
         if (exoPlayer != null) {
             exoPlayer.stop();
@@ -2946,6 +3063,7 @@ public class MainActivity extends Activity {
                 int width = v.getWidth();
                 int height = v.getHeight();
                 if (width <= 0 || height <= 0) return false;
+                if (miniMode) return miniTouch(event);
 
                 int actionType = event.getActionMasked();
                 if (actionType == MotionEvent.ACTION_DOWN) pinching = false;
@@ -3007,6 +3125,9 @@ public class MainActivity extends Activity {
                                     hudLabel.setVisibility(View.VISIBLE);
                                 } else if (dy < -dp(30) && fullscreen) {
                                     hudLabel.setText("Thu nhỏ màn hình");
+                                    hudLabel.setVisibility(View.VISIBLE);
+                                } else if (dy < -dp(30) && currentId != null) {
+                                    hudLabel.setText("Thu nhỏ thành khung nhỏ");
                                     hudLabel.setVisibility(View.VISIBLE);
                                 } else {
                                     hudLabel.setVisibility(View.GONE);
@@ -3074,13 +3195,12 @@ public class MainActivity extends Activity {
                             float upDy = touchStartY - event.getY();
                             float leftZone = width * 0.3f;
                             float rightZone = width * 0.7f;
-                            if (event.getActionMasked() == MotionEvent.ACTION_UP
-                                    && touchStartX >= leftZone && touchStartX <= rightZone) {
-                                if (upDy > dp(30) && !fullscreen) {
-                                    setFullscreen(true);
-                                } else if (upDy < -dp(30) && fullscreen) {
-                                    setFullscreen(false);
-                                }
+                            if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+                                int action = MiniPlayerGeometry.swipeAction(fullscreen, miniMode, touchStartX, width, upDy,
+                                        getResources().getDisplayMetrics().density);
+                                if (action == MiniPlayerGeometry.FULLSCREEN) setFullscreen(true);
+                                else if (action == MiniPlayerGeometry.EXIT_FULLSCREEN) setFullscreen(false);
+                                else if (action == MiniPlayerGeometry.MINIMIZE && currentId != null) enterMini();
                             }
                         } else if (event.getActionMasked() == MotionEvent.ACTION_UP) {
                             boolean still = Math.abs(event.getX() - touchStartX) <= touchSlop * 2
@@ -3317,6 +3437,7 @@ public class MainActivity extends Activity {
         showingPause = isPlaying;
         playButton.setImageResource(isPlaying ? R.drawable.ic_pause : R.drawable.ic_play);
         centerPlayButton.setImageResource(isPlaying ? R.drawable.ic_pause : R.drawable.ic_play);
+        if (miniPlayButton != null) miniPlayButton.setImageResource(isPlaying ? R.drawable.ic_pause : R.drawable.ic_play);
         if (showOverlay) {
             showControlsTemporarily(isPlaying);
         }
@@ -4170,6 +4291,15 @@ public class MainActivity extends Activity {
                 }
             }));
             appCard.addView(settingsDivider());
+            setBgLowSwitch = new ToggleSwitch(this);
+            appCard.addView(settingsRow("Giảm chất lượng khi nghe nền", "Chỉ có ở bản thử. Nghe nền thì hạ hình xuống thấp nhất để đỡ tốn data", setBgLowSwitch, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    toggleBgLow();
+                    refreshSettings();
+                }
+            }));
+            appCard.addView(settingsDivider());
             setUsageValue = label(this, "", 15, DIM);
             appCard.addView(settingsRow("Đo pin và data", "Chỉ có ở bản thử. Bấm để bắt đầu hoặc dừng đo", setUsageValue, new View.OnClickListener() {
                 @Override
@@ -4569,6 +4699,7 @@ public class MainActivity extends Activity {
         setBgSwitch.setChecked(ytBgPlayEnabled);
         setGroupSwitch.setChecked(libraryGroupEnabled);
         if (setWarmSwitch != null) setWarmSwitch.setChecked(ytWarmEnabled);
+        if (setBgLowSwitch != null) setBgLowSwitch.setChecked(ytBgLowEnabled);
         if (setCutSwitch != null) setCutSwitch.setChecked(ytCutEnabled);
         if (setUsageValue != null) {
             boolean measuring = USAGE_METER.isRunning();
@@ -5026,7 +5157,7 @@ public class MainActivity extends Activity {
 
     private void sizeStage() {
         LinearLayout.LayoutParams p = (LinearLayout.LayoutParams) stage.getLayoutParams();
-        if (fullscreen) {
+        if (fullscreen || miniMode) {
             p.height = 0;
             p.weight = 1;
             stage.setLayoutParams(p);
@@ -5188,6 +5319,7 @@ public class MainActivity extends Activity {
     }
 
     private void setControlsVisible(boolean visible) {
+        if (miniMode) visible = false; // khung nhỏ chỉ có nút tạm dừng và đóng
         controls.setVisibility(visible ? View.VISIBLE : View.GONE);
         updateStageTitleBar();
     }
@@ -5199,6 +5331,7 @@ public class MainActivity extends Activity {
     }
 
     private void setFullscreen(boolean on) {
+        if (on && miniMode) exitMini();
         fullscreen = on;
         if (on) maybeShowGestureGuide();
         else handler.removeCallbacks(gestureGuideRunnable);
@@ -5211,6 +5344,7 @@ public class MainActivity extends Activity {
         applySystemBars();
         sizeStage();
         showControlsTemporarily(isPlayingNow());
+        updateMiniUi();
     }
 
     private void applySystemBars() {
@@ -5231,6 +5365,7 @@ public class MainActivity extends Activity {
     }
 
     private void showHome() {
+        if (miniMode) leaveMiniLayout();
         savePosition();
         cancelSleep(false);
         playHistory.clear();
@@ -5246,8 +5381,100 @@ public class MainActivity extends Activity {
         currentIsYoutube = false;
         playerScreen.setVisibility(View.GONE);
         homeScreen.setVisibility(View.VISIBLE);
+        updateMiniUi();
         refreshLibrary();
         updateLoginVisuals();
+    }
+
+    // ---------------------------------------------------------------- khung xem thu nhỏ
+
+    /** Vuốt xuống ở giữa video hoặc bấm ˅: video thu nhỏ thành khung nổi góc dưới phải, phía sau hiện danh sách. */
+    private void enterMini() {
+        if (miniMode || currentId == null || fullscreen || playerScreen.getVisibility() != View.VISIBLE) return;
+        savePosition();
+        closeEpisodes(false);
+        if (idleBanner != null) idleBanner.setVisibility(View.GONE);
+        hudLabel.setVisibility(View.GONE);
+        handler.removeCallbacks(hideControlsRunnable);
+        int[] size = MiniPlayerGeometry.sizeDp(videoWidth, videoHeight);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(size[0]), dp(size[1]), Gravity.BOTTOM | Gravity.RIGHT);
+        lp.rightMargin = dp(12);
+        lp.bottomMargin = dp(24);
+        miniMode = true;
+        playerScreen.setLayoutParams(lp);
+        final int radius = dp(10);
+        playerScreen.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
+            }
+        });
+        playerScreen.setClipToOutline(true);
+        playerScreen.setElevation(dp(10));
+        topBar.setVisibility(View.GONE);
+        detailScroll.setVisibility(View.GONE);
+        controls.setVisibility(View.GONE);
+        overlayLayer.setVisibility(View.GONE);
+        miniLayer.setVisibility(View.VISIBLE);
+        homeScreen.setVisibility(View.VISIBLE);
+        sizeStage();
+        updateMiniPlayIcon();
+        updateMiniUi();
+        refreshLibrary();
+    }
+
+    /** Bấm vào khung nhỏ hoặc vuốt lên: về xem đầy đủ. */
+    private void exitMini() {
+        if (!miniMode) return;
+        leaveMiniLayout();
+        homeScreen.setVisibility(View.GONE);
+        sizeStage();
+        updateMiniUi();
+    }
+
+    /** Trả màn xem về bố cục đầy đủ (chưa đổi ẩn hiện hai màn, chưa đo lại khung). */
+    private void leaveMiniLayout() {
+        miniMode = false;
+        playerScreen.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
+        playerScreen.setClipToOutline(false);
+        playerScreen.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+        playerScreen.setElevation(0);
+        miniLayer.setVisibility(View.GONE);
+        overlayLayer.setVisibility(View.VISIBLE);
+        topBar.setVisibility(fullscreen ? View.GONE : View.VISIBLE);
+        detailScroll.setVisibility(fullscreen ? View.GONE : View.VISIBLE);
+        setControlsVisible(true);
+    }
+
+    private void updateMiniUi() {
+        if (miniChevron != null) {
+            miniChevron.setVisibility(!fullscreen && !miniMode && currentId != null ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private void updateMiniPlayIcon() {
+        if (miniPlayButton != null) {
+            miniPlayButton.setImageResource(isPlayingNow() ? R.drawable.ic_pause : R.drawable.ic_play);
+        }
+    }
+
+    /** Chạm vào khung nhỏ: bấm hoặc vuốt lên thì phóng to; nút tạm dừng và đóng tự xử lý. */
+    private boolean miniTouch(MotionEvent event) {
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                miniDownX = event.getX();
+                miniDownY = event.getY();
+                return true;
+            case MotionEvent.ACTION_UP:
+                float dx = event.getX() - miniDownX;
+                float dy = event.getY() - miniDownY;
+                boolean tap = Math.abs(dx) <= touchSlop * 2 && Math.abs(dy) <= touchSlop * 2;
+                boolean swipeUp = -dy > dp(MiniPlayerGeometry.SWIPE_DP) && Math.abs(dx) < Math.abs(dy);
+                if (tap || swipeUp) exitMini();
+                return true;
+            default:
+                return true;
+        }
     }
 
     // ---------------------------------------------------------------- mở video (tách riêng Facebook & YouTube)
@@ -5823,6 +6050,12 @@ public class MainActivity extends Activity {
         savePosition();
         Store.Item item = store.item(id);
         if (item == null) return;
+        if (miniMode && id.equals(currentId) && !autoNextOpening) { // chọn đúng video đang ở khung nhỏ: chỉ phóng to lại
+            exitMini();
+            return;
+        }
+        boolean keepMini = miniMode && autoNextOpening; // tự phát tiếp khi đang ở khung nhỏ thì giữ nguyên khung nhỏ
+        if (miniMode && !keepMini) leaveMiniLayout();
         queue.remove(id); // video đã được phát thì rời hàng đợi
         if (sleepMode == SLEEP_END && !id.equals(currentId)) cancelSleep(true); // "hết video" chỉ áp cho video đang xem
         if (currentId != null && !id.equals(currentId) && !skippingBack) pushHistory(currentId);
@@ -5861,10 +6094,13 @@ public class MainActivity extends Activity {
         refreshMediaSession(false);
         hideSettings();
         closeBrowser();
-        homeScreen.setVisibility(View.GONE);
-        playerScreen.setVisibility(View.VISIBLE);
-        setControlsVisible(true);
+        if (!keepMini) {
+            homeScreen.setVisibility(View.GONE);
+            playerScreen.setVisibility(View.VISIBLE);
+            setControlsVisible(true);
+        }
         sizeStage();
+        updateMiniUi();
         seekBar.setMax(Math.max(1, item.duration));
         seekBar.setProgress(resumeAt);
         seekBar.setSecondaryProgress(0);
@@ -6735,6 +6971,7 @@ public class MainActivity extends Activity {
                         ytWebPlayer.onResume();
                         ytWebPlayer.resumeTimers();
                     }
+                    startBgLowQuality();
                 }
                 evalYtJs("var v=document.querySelector('video');if(v){v.muted=false;v.play();}");
                 ytWebPlaying = true;
@@ -6813,6 +7050,7 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             boolean playing = false;
+            if (miniMode) updateHomeJobs(); // khung nhỏ: phía sau là danh sách, tiến độ tải vẫn cần cập nhật
             if (currentId == null) {
                 updateHomeJobs();
                 boolean busy = Downloader.anyRunning();
