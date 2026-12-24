@@ -473,6 +473,7 @@ public class MainActivity extends Activity {
     /** Bản thử: nghe nền thì hạ hình xuống thấp nhất để đỡ tốn data; quay lại app thì trả về mức đã chọn. */
     private boolean ytBgLowEnabled;
     private boolean bgLowApplied;
+    private boolean bgLowTouched;
     private int bgLowLogs;
     private long ytWarmAt;
     private static final String WARM_HTML = "<!doctype html><meta charset=\"utf-8\">"
@@ -942,7 +943,11 @@ public class MainActivity extends Activity {
     private final Runnable bgLowQualityRunnable = new Runnable() {
         @Override
         public void run() {
-            if (!bgLowQualityActive()) return;
+            if (!bgLowQualityActive()) {
+                // Đang chuyển video (tự phát tiếp) nên trình phát tạm chưa sẵn sàng: đợi rồi kiểm tra lại, đừng bỏ vòng lặp
+                if (ytBgLowEnabled && inBackgroundMode) handler.postDelayed(this, 3000);
+                return;
+            }
             String js = "(function(){var p=document.getElementById('movie_player')||document.querySelector('.html5-video-player');"
                     + "if(!p||!p.getPlaybackQuality)return '';var c=p.getPlaybackQuality();"
                     + "if(c&&c!=='tiny'&&c!=='unknown'){if(p.setPlaybackQualityRange)p.setPlaybackQualityRange('tiny','tiny');"
@@ -966,6 +971,7 @@ public class MainActivity extends Activity {
 
     private void startBgLowQuality() {
         if (!ytBgLowEnabled) return;
+        bgLowTouched = true;
         bgLowLogs = 0;
         handler.removeCallbacks(bgLowQualityRunnable);
         handler.postDelayed(bgLowQualityRunnable, 1500);
@@ -974,8 +980,10 @@ public class MainActivity extends Activity {
     /** Quay lại app (hoặc tắt công tắc): trả chất lượng hình về mức bạn đã chọn, Tự động thì để YouTube tự chọn lại. */
     private void restoreFromBgLow() {
         handler.removeCallbacks(bgLowQualityRunnable);
-        if (!bgLowApplied) return;
+        // Dù video đã đổi sang trang mới trong lúc nghe nền, YouTube có thể nhớ mức thấp: luôn trả về mức đã chọn
+        if (!bgLowApplied && !bgLowTouched) return;
         bgLowApplied = false;
+        bgLowTouched = false;
         if (usingYtWeb && ytWebPlayer != null) {
             applyYtQuality(ytSelectedQuality);
             diag("Quay lại app: trả chất lượng hình về " + ("auto".equals(ytSelectedQuality) ? "Tự động" : ytQualityLabel(ytSelectedQuality)));
