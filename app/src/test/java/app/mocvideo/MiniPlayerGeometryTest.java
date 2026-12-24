@@ -69,11 +69,25 @@ public class MiniPlayerGeometryTest {
     }
 
     @Test
-    public void shortSwipeAndSidesDoNothing() {
+    public void shortSwipeDoesNothing() {
         assertEquals(MiniPlayerGeometry.NONE, MiniPlayerGeometry.swipeAction(false, false, 500, 1000, -89, DP));
         assertEquals(MiniPlayerGeometry.MINIMIZE, MiniPlayerGeometry.swipeAction(false, false, 500, 1000, -91, DP));
-        assertEquals(MiniPlayerGeometry.NONE, MiniPlayerGeometry.swipeAction(false, false, 100, 1000, -300, DP));
-        assertEquals(MiniPlayerGeometry.NONE, MiniPlayerGeometry.swipeAction(false, false, 900, 1000, -300, DP));
+    }
+
+    @Test
+    public void portraitSwipeWorksAnywhere() {
+        assertEquals(MiniPlayerGeometry.MINIMIZE, MiniPlayerGeometry.swipeAction(false, false, 100, 1000, -300, DP));
+        assertEquals(MiniPlayerGeometry.MINIMIZE, MiniPlayerGeometry.swipeAction(false, false, 900, 1000, -300, DP));
+        assertEquals(MiniPlayerGeometry.FULLSCREEN, MiniPlayerGeometry.swipeAction(false, false, 100, 1000, 300, DP));
+        assertEquals(MiniPlayerGeometry.FULLSCREEN, MiniPlayerGeometry.swipeAction(false, false, 900, 1000, 300, DP));
+    }
+
+    @Test
+    public void fullscreenSidesAreBrightnessAndVolumeNotActions() {
+        assertEquals(MiniPlayerGeometry.NONE, MiniPlayerGeometry.swipeAction(true, false, 100, 1000, -300, DP));
+        assertEquals(MiniPlayerGeometry.NONE, MiniPlayerGeometry.swipeAction(true, false, 900, 1000, -300, DP));
+        assertEquals(MiniPlayerGeometry.NONE, MiniPlayerGeometry.swipeAction(true, false, 100, 1000, 300, DP));
+        assertEquals(MiniPlayerGeometry.EXIT_FULLSCREEN, MiniPlayerGeometry.swipeAction(true, false, 500, 1000, -300, DP));
     }
 
     @Test

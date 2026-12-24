@@ -46,12 +46,13 @@ final class MiniPlayerGeometry {
     }
 
     /**
-     * Cú vuốt dọc vừa nhả tay ở giữa khung video. upDyPx dương là vuốt lên, âm là vuốt xuống (tính bằng px).
+     * Cú vuốt dọc vừa nhả tay trên khung video. upDyPx dương là vuốt lên, âm là vuốt xuống (tính bằng px).
      * Đang xem dọc: vuốt lên thì toàn màn hình, vuốt xuống thì thu nhỏ thành khung nổi.
      * Đang toàn màn hình: vuốt xuống thì về xem dọc (vuốt thêm lần nữa mới thu nhỏ).
      */
     static int swipeAction(boolean fullscreen, boolean mini, float startX, float width, float upDyPx, float dpPx) {
-        if (mini || !isMiddleZone(startX, width)) return NONE;
+        // Xem dọc: vuốt ở đâu cũng được (hai bên không có chỉnh sáng, âm lượng). Toàn màn hình: chỉ vùng giữa, hai bên là sáng và âm lượng.
+        if (mini || (fullscreen && !isMiddleZone(startX, width))) return NONE;
         float threshold = SWIPE_DP * dpPx;
         if (upDyPx > threshold) return fullscreen ? NONE : FULLSCREEN;
         if (upDyPx < -threshold) return fullscreen ? EXIT_FULLSCREEN : MINIMIZE;

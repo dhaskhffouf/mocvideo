@@ -3132,8 +3132,7 @@ public class MainActivity extends Activity {
                             updateSeekSwipe(dx, width);
                             return true;
                         }
-                        if (isSwiping && !miniDragging && dy < 0 && !fullscreen && currentId != null && ready
-                                && MiniPlayerGeometry.isMiddleZone(touchStartX, width)) {
+                        if (isSwiping && !miniDragging && dy < 0 && !fullscreen && currentId != null && ready) { // xem dọc: vuốt xuống ở đâu cũng thu nhỏ
                             beginMiniDrag();
                         }
                         if (isSwiping && miniDragging) {
@@ -3143,7 +3142,8 @@ public class MainActivity extends Activity {
                         if (isSwiping) {
                             float leftZone = width * 0.3f;
                             float rightZone = width * 0.7f;
-                            if (touchStartX >= leftZone && touchStartX <= rightZone) {
+                            // Xem dọc: không có vuốt chỉnh sáng hay âm lượng, vuốt ở đâu cũng như vùng giữa. Chỉ toàn màn hình mới chia ba vùng
+                            if (!fullscreen || (touchStartX >= leftZone && touchStartX <= rightZone)) {
                                 if (dy > dp(30) && !fullscreen) {
                                     hudLabel.setText("Phóng to toàn màn hình");
                                     hudLabel.setVisibility(View.VISIBLE);
@@ -3224,7 +3224,9 @@ public class MainActivity extends Activity {
                             // Hệ thống giành cử chỉ (ví dụ kéo thanh thông báo): trả sáng/âm lượng về như lúc chạm xuống
                             float zoneLeft = width * 0.3f;
                             float zoneRight = width * 0.7f;
-                            if (touchStartX < zoneLeft) {
+                            if (!fullscreen) {
+                                // xem dọc không chỉnh sáng hay âm lượng nên không có gì để trả lại
+                            } else if (touchStartX < zoneLeft) {
                                 WindowManager.LayoutParams back = getWindow().getAttributes();
                                 back.screenBrightness = touchStartBrightnessRaw;
                                 getWindow().setAttributes(back);
