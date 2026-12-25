@@ -763,7 +763,7 @@ public class MainActivity extends Activity {
         libraryGroupEnabled = prefs.getBoolean(KEY_LIBRARY_GROUP, true);
         ytWarmEnabled = Updater.isDemoBuild(this) && prefs.getBoolean(KEY_YT_WARM, true); // bản chính thức không khởi động sẵn
         ytCutEnabled = prefs.getBoolean(KEY_YT_CUT, true);
-        ytBgLowEnabled = Updater.isDemoBuild(this) && prefs.getBoolean(KEY_BG_LOW, true);
+        ytBgLowEnabled = prefs.getBoolean(KEY_BG_LOW, true);
         searchHistory = new SearchHistory(new WebHistory.Storage() {
             @Override
             public String load() {
@@ -4340,6 +4340,15 @@ public class MainActivity extends Activity {
                 showBackgroundGuide(false);
             }
         }));
+        appCard.addView(settingsDivider());
+        setBgLowSwitch = new ToggleSwitch(this);
+        appCard.addView(settingsRow("Giảm chất lượng khi nghe nền", "Nghe nền thì hạ hình xuống thấp nhất để đỡ tốn data, quay lại app thì trả về như cũ", setBgLowSwitch, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleBgLow();
+                refreshSettings();
+            }
+        }));
         if (Updater.isDemoBuild(this)) {
             appCard.addView(settingsDivider());
             setWarmSwitch = new ToggleSwitch(this);
@@ -4347,15 +4356,6 @@ public class MainActivity extends Activity {
                 @Override
                 public void onClick(View v) {
                     toggleYtWarm();
-                    refreshSettings();
-                }
-            }));
-            appCard.addView(settingsDivider());
-            setBgLowSwitch = new ToggleSwitch(this);
-            appCard.addView(settingsRow("Giảm chất lượng khi nghe nền", "Chỉ có ở bản thử. Nghe nền thì hạ hình xuống thấp nhất để đỡ tốn data", setBgLowSwitch, new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    toggleBgLow();
                     refreshSettings();
                 }
             }));
