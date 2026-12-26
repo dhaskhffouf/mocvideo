@@ -1,0 +1,64 @@
+package app.mocvideo;
+
+/**
+ * Cú vuốt chỉnh độ sáng khi xem ngang: vuốt lên sáng hơn, vuốt xuống tối hơn, và vuốt xuống hết cỡ (qua mức thấp nhất
+ * một đoạn) thì về chế độ Tự động, tức độ sáng do hệ thống quyết định. Không dùng Android nên kiểm thử được.
+ *
+ * Giá trị độ sáng dùng như WindowManager.LayoutParams.screenBrightness: từ 0.01 đến 1.0, và âm (AUTO) là theo hệ thống.
+ */
+final class BrightnessGesture {
+    private BrightnessGesture() {
+    }
+
+    /** Theo độ sáng của hệ thống (BRIGHTNESS_OVERRIDE_NONE của Android). */
+    static final float AUTO = -1f;
+    /** Mức tối thấp nhất khi chỉnh tay, không để màn hình tắt hẳn. */
+    static final float MIN = 0.01f;
+    /** Phải vuốt xuống thêm chừng này (tính theo thang 0 đến 1) qua mức thấp nhất mới chuyển sang Tự động. */
+    static final float AUTO_MARGIN = 0.08f;
+    /** Đang ở Tự động, phải vuốt lên ít nhất chừng này mới rời Tự động, để chạm nhẹ không làm đổi chế độ. */
+    static final float LEAVE_AUTO = 0.03f;
+
+    static boolean isAuto(float value) {
+        return value < 0f;
+    }
+
+    /**
+     * Độ sáng mới sau một cú vuốt.
+     *
+     * @param startRaw    giá trị độ sáng của cửa sổ lúc bắt đầu chạm (âm là đang Tự động)
+     * @param systemLevel mức sáng hiện tại của hệ thống, từ 0 đến 1; dùng làm điểm xuất phát khi rời Tự động
+     * @param percent     quãng vuốt tính theo thang 0 đến 1 (dương là vuốt lên)
+     */
+    static float resolve(float startRaw, float systemLevel, float percent) {
+        boolean wasAuto = isAuto(startRaw);
+        if (wasAuto && percent < LEAVE_AUTO) return AUTO;
+        float base = wasAuto ? clamp(systemLevel) : startRaw;
+        float raw = base + percent;
+        if (raw < MIN - AUTO_MARGIN) return AUTO;
+        return clamp(raw);
+    }
+
+    private static float clamp(float v) {
+        if (v < MIN) return MIN;
+        if (v > 1f) return 1f;
+        return v;
+    }
+
+    /** Chữ hiện trên màn hình khi chỉnh độ sáng. */
+    static String hudText(float value) {
+        if (isAuto(value)) return "Độ sáng: Tự động";
+        return "Độ sáng: " + Math.round(value * 100f) + "%";
+    }
+
+    /**
+     * Đổi giá trị cài đặt độ sáng của hệ thống (Settings.System.SCREEN_BRIGHTNESS) thành thang 0 đến 1. Giá trị này là
+     * thang tuyến tính, cùng thang với độ sáng của cửa sổ, nhưng mỗi hãng đặt mức tối đa khác nhau (255, 2047, 4095...).
+     * Không đọc được thì trả 0.5.
+     */
+    static float systemLevel(int setting, int min, int max) {
+        if (setting < 0 || max <= min) return 0.5f;
+        float v = (setting - min) / (float) (max - min);
+        return clamp(v);
+    }
+}

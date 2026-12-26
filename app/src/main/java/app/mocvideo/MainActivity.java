@@ -151,6 +151,8 @@ public class MainActivity extends Activity {
     private static final String KEY_LIBRARY_GROUP = "library_group";
     private static final String KEY_YT_WARM = "yt_warm";
     private static final String KEY_BG_LOW = "bg_low_quality";
+    private static final String KEY_BLUE_ON = "blue_light_on";
+    private static final String KEY_BLUE_LEVEL = "blue_light_level";
     /** Bản thử: mốc giờ của lần thoát gần nhất đã ghi vào nhật ký (để không ghi trùng ở lần mở sau). */
     private static final String KEY_DIAG_EXIT_SEEN = "diag_exit_seen";
     private static final String KEY_YT_CUT = "yt_ad_cut";
@@ -256,7 +258,13 @@ public class MainActivity extends Activity {
     private LinearLayout idleBanner, settingsScreen;
     private TextView idleBannerText, setIdleValue, setUpdateValue, setYtAccountValue, setUsageValue;
     private View settingsGearDot, setIdleRow, setMinutesRow, setAutoNextRow, setBgRow, setGroupRow;
-    private ToggleSwitch setIdleSwitch, setAutoNextSwitch, setBgSwitch, setGroupSwitch, setWarmSwitch, setCutSwitch, setBgLowSwitch;
+    private ToggleSwitch setIdleSwitch, setAutoNextSwitch, setBgSwitch, setGroupSwitch, setWarmSwitch, setCutSwitch, setBgLowSwitch, setBlueSwitch;
+    private View blueLightOverlay; // lớp phủ màu hổ phách của bộ lọc ánh sáng xanh, nằm trên cùng cửa sổ
+    private boolean blueLightOn;
+    private int blueLightLevel = BlueLight.DEFAULT_LEVEL;
+    private LinearLayout setBlueSliderRow;
+    private SeekBar setBlueSeek;
+    private TextView setBlueValue;
     private ScrollView settingsScroll;
     private static final long SLEEP_FADE_MS = 30000; // âm lượng nhỏ dần trong 30 giây cuối
     private boolean sleepFading;
@@ -650,6 +658,55 @@ public class MainActivity extends Activity {
         toast(ytBgLowEnabled ? "Bật giảm chất lượng khi nghe nền, áp dụng từ lần vào nền sau" : "Tắt giảm chất lượng khi nghe nền");
     }
 
+    /** Bật hoặc tắt bộ lọc ánh sáng xanh. Lần đầu bật mà độ mạnh đang bằng 0 thì đặt về mức mặc định. */
+    private void toggleBlueLight() {
+        blueLightOn = !blueLightOn;
+        if (blueLightOn && blueLightLevel <= BlueLight.MIN_LEVEL) blueLightLevel = BlueLight.DEFAULT_LEVEL;
+        prefs.edit().putBoolean(KEY_BLUE_ON, blueLightOn).putInt(KEY_BLUE_LEVEL, blueLightLevel).apply();
+        applyBlueLight();
+    }
+
+    /** Đặt độ mạnh mới của bộ lọc (kéo thanh trượt trong Cài đặt), áp dụng ngay để xem thử. */
+    private void setBlueLightLevel(int level, boolean save) {
+        blueLightLevel = BlueLight.clamp(level);
+        if (save) prefs.edit().putInt(KEY_BLUE_LEVEL, blueLightLevel).apply();
+        applyBlueLight();
+    }
+
+    /** Đặt màu và hiện hoặc ẩn lớp phủ theo cài đặt hiện tại. */
+    private void applyBlueLight() {
+        if (blueLightOverlay == null) return;
+        if (BlueLight.isActive(blueLightOn, blueLightLevel)) {
+            blueLightOverlay.setBackgroundColor(BlueLight.overlayColor(blueLightLevel));
+            blueLightOverlay.setVisibility(View.VISIBLE);
+        } else {
+            blueLightOverlay.setVisibility(View.GONE);
+        }
+    }
+
+    /** Mức sáng hiện tại theo cài đặt của máy, từ 0 đến 1 (xấp xỉ; mỗi hãng đặt thang tối đa khác nhau). */
+    private float systemBrightnessLevel() {
+        int setting = -1;
+        try {
+            setting = android.provider.Settings.System.getInt(getContentResolver(), android.provider.Settings.System.SCREEN_BRIGHTNESS);
+        } catch (Exception e) {
+            setting = -1;
+        }
+        int min = 0;
+        int max = 255;
+        try {
+            android.content.res.Resources sys = android.content.res.Resources.getSystem();
+            int maxId = sys.getIdentifier("config_screenBrightnessSettingMaximum", "integer", "android");
+            if (maxId != 0) max = sys.getInteger(maxId);
+            int minId = sys.getIdentifier("config_screenBrightnessSettingMinimum", "integer", "android");
+            if (minId != 0) min = sys.getInteger(minId);
+        } catch (Exception e) {
+            min = 0;
+            max = 255;
+        }
+        return BrightnessGesture.systemLevel(setting, min, max);
+    }
+
     private void toggleYtWarm() {
         ytWarmEnabled = !ytWarmEnabled;
         prefs.edit().putBoolean(KEY_YT_WARM, ytWarmEnabled).apply();
@@ -764,6 +821,8 @@ public class MainActivity extends Activity {
         ytWarmEnabled = Updater.isDemoBuild(this) && prefs.getBoolean(KEY_YT_WARM, true); // bản chính thức không khởi động sẵn
         ytCutEnabled = prefs.getBoolean(KEY_YT_CUT, true);
         ytBgLowEnabled = prefs.getBoolean(KEY_BG_LOW, true);
+        blueLightOn = prefs.getBoolean(KEY_BLUE_ON, false);
+        blueLightLevel = BlueLight.clamp(prefs.getInt(KEY_BLUE_LEVEL, BlueLight.DEFAULT_LEVEL));
         searchHistory = new SearchHistory(new WebHistory.Storage() {
             @Override
             public String load() {
@@ -1680,6 +1739,14 @@ public class MainActivity extends Activity {
         settingsScreen.setVisibility(View.GONE);
         root.addView(settingsScreen, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
+        // Lớp phủ lọc ánh sáng xanh: nằm trên mọi màn hình, không nhận chạm nên thao tác bên dưới vẫn như cũ
+        blueLightOverlay = new View(this);
+        blueLightOverlay.setClickable(false);
+        blueLightOverlay.setFocusable(false);
+        blueLightOverlay.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        ((ViewGroup) getWindow().getDecorView()).addView(blueLightOverlay,
+                new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        applyBlueLight();
     }
 
     private LinearLayout buildHome() {
@@ -3118,7 +3185,8 @@ public class MainActivity extends Activity {
                         startVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
                         WindowManager.LayoutParams lp = getWindow().getAttributes();
                         touchStartBrightnessRaw = lp.screenBrightness;
-                        startBrightness = lp.screenBrightness < 0 ? 0.5f : lp.screenBrightness;
+                        // Đang Tự động (âm) thì lấy mức sáng hiện tại của máy làm điểm xuất phát, không nhảy về 50%
+                        startBrightness = lp.screenBrightness < 0 ? systemBrightnessLevel() : lp.screenBrightness;
                         return true;
 
                     case MotionEvent.ACTION_MOVE:
@@ -3166,11 +3234,12 @@ public class MainActivity extends Activity {
                                 }
                             } else if (touchStartX < leftZone) {
                                 float percent = dy / (height * 0.75f);
-                                float newBright = Math.max(0.01f, Math.min(1.0f, startBrightness + percent));
+                                // Vuốt xuống hết cỡ thì về Tự động (theo độ sáng hệ thống), xem BrightnessGesture
+                                float newBright = BrightnessGesture.resolve(touchStartBrightnessRaw, startBrightness, percent);
                                 WindowManager.LayoutParams params = getWindow().getAttributes();
                                 params.screenBrightness = newBright;
                                 getWindow().setAttributes(params);
-                                hudLabel.setText("Độ sáng: " + Math.round(newBright * 100) + "%");
+                                hudLabel.setText(BrightnessGesture.hudText(newBright));
                                 hudLabel.setVisibility(View.VISIBLE);
                             } else {
                                 float percent = dy / (height * 0.75f);
@@ -4349,6 +4418,50 @@ public class MainActivity extends Activity {
                 refreshSettings();
             }
         }));
+        appCard.addView(settingsDivider());
+        setBlueSwitch = new ToggleSwitch(this);
+        appCard.addView(settingsRow("Lọc ánh sáng xanh", "Phủ màu ấm lên cả app cho đỡ chói mắt buổi tối. Chỉ có tác dụng trong Mốc Video, hình sẽ ngả vàng và hơi tối", setBlueSwitch, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleBlueLight();
+                refreshSettings();
+            }
+        }));
+        setBlueSliderRow = row(this);
+        setBlueSliderRow.setGravity(Gravity.CENTER_VERTICAL);
+        setBlueSliderRow.setPadding(dp(16), 0, dp(16), dp(12));
+        setBlueSeek = new SeekBar(this);
+        setBlueSeek.setMax(BlueLight.MAX_LEVEL);
+        setBlueSeek.setProgress(blueLightLevel);
+        android.content.res.ColorStateList blueTint = android.content.res.ColorStateList.valueOf(ACCENT);
+        setBlueSeek.setProgressTintList(blueTint);
+        setBlueSeek.setThumbTintList(blueTint);
+        setBlueSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                if (!fromUser) return;
+                setBlueLightLevel(value, false); // áp dụng ngay để xem thử khi đang kéo
+                setBlueValue.setText(BlueLight.label(value));
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar bar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar bar) {
+                setBlueLightLevel(bar.getProgress(), true);
+            }
+        });
+        setBlueSliderRow.addView(setBlueSeek, new LinearLayout.LayoutParams(0, -2, 1));
+        setBlueValue = label(this, BlueLight.label(blueLightLevel), 15, DIM);
+        setBlueValue.setMinWidth(dp(48));
+        setBlueValue.setGravity(Gravity.END);
+        LinearLayout.LayoutParams blueValueParams = new LinearLayout.LayoutParams(-2, -2);
+        blueValueParams.leftMargin = dp(12);
+        setBlueSliderRow.addView(setBlueValue, blueValueParams);
+        setBlueSliderRow.setVisibility(blueLightOn ? View.VISIBLE : View.GONE);
+        appCard.addView(setBlueSliderRow);
         if (Updater.isDemoBuild(this)) {
             appCard.addView(settingsDivider());
             setWarmSwitch = new ToggleSwitch(this);
@@ -4760,6 +4873,12 @@ public class MainActivity extends Activity {
         setGroupSwitch.setChecked(libraryGroupEnabled);
         if (setWarmSwitch != null) setWarmSwitch.setChecked(ytWarmEnabled);
         if (setBgLowSwitch != null) setBgLowSwitch.setChecked(ytBgLowEnabled);
+        if (setBlueSwitch != null) setBlueSwitch.setChecked(blueLightOn);
+        if (setBlueSliderRow != null) {
+            setBlueSliderRow.setVisibility(blueLightOn ? View.VISIBLE : View.GONE);
+            setBlueSeek.setProgress(blueLightLevel);
+            setBlueValue.setText(BlueLight.label(blueLightLevel));
+        }
         if (setCutSwitch != null) setCutSwitch.setChecked(ytCutEnabled);
         if (setUsageValue != null) {
             boolean measuring = USAGE_METER.isRunning();
