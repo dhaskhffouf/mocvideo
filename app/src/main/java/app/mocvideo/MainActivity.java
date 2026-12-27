@@ -415,6 +415,7 @@ public class MainActivity extends Activity {
     private boolean ready, autoPlay, playingLocal, fullscreen, dragging;
     private boolean jobWasRunning, homeWasBusy, showingPause;
     private int resumeAt, videoWidth, videoHeight;
+    private int fsOrientation; // hướng màn hình đã yêu cầu gần nhất (FullscreenOrientation.*), 0 là chưa yêu cầu
     private long lastSave;
     // Thẻ điều khiển phát nhạc của hệ thống (màn hình khóa, thanh thông báo): ảnh bìa đã đọc và lần làm mới gần nhất
     private Bitmap cardArt;
@@ -2677,6 +2678,7 @@ public class MainActivity extends Activity {
                     if (vw > 0 && vh > 0 && (vw != videoWidth || vh != videoHeight)) {
                         videoWidth = vw;
                         videoHeight = vh;
+                        if (fullscreen) applyFullscreenOrientation(); // video khác chiều thì xoay theo
                         sizeStage();
                     }
 
@@ -5477,18 +5479,19 @@ public class MainActivity extends Activity {
     /** Chừa lề theo tai thỏ (camera) ở hai bên khi hàng điều khiển và tên phim nổi trên video. */
     private void applyControlsInsets() {
         if (!fullscreen || !controlsOverlay) return;
-        int left = 0, right = 0;
+        int left = 0, right = 0, top = 0;
         if (Build.VERSION.SDK_INT >= 28) {
             WindowInsets insets = getWindow().getDecorView().getRootWindowInsets();
             DisplayCutout cutout = insets == null ? null : insets.getDisplayCutout();
             if (cutout != null) {
                 left = cutout.getSafeInsetLeft();
                 right = cutout.getSafeInsetRight();
+                top = cutout.getSafeInsetTop(); // xem video dọc toàn màn hình: tai thỏ nằm ở đầu màn hình
             }
         }
         int side = dp(16);
         controls.setPadding(Math.max(side, left + dp(8)), dp(26), Math.max(side, right + dp(8)), dp(8));
-        stageTopBar.setPadding(Math.max(side, left + dp(8)), dp(10), right + dp(72), dp(26));
+        stageTopBar.setPadding(Math.max(side, left + dp(8)), Math.max(dp(10), top + dp(6)), right + dp(72), dp(26));
         FrameLayout.LayoutParams ep = (FrameLayout.LayoutParams) episodesButton.getLayoutParams();
         int rightMargin = Math.max(dp(8), right + dp(8));
         if (ep.rightMargin != rightMargin) { // chỉ đổi khi khác: hàm này chạy mỗi lần bố cục khung video đổi, đừng gây bố cục lại liên tục
@@ -5518,12 +5521,24 @@ public class MainActivity extends Activity {
         topBar.setVisibility(on ? View.GONE : View.VISIBLE);
         detailScroll.setVisibility(on ? View.GONE : View.VISIBLE);
         placeControls(on);
-        setRequestedOrientation(on ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        applyFullscreenOrientation();
         applySystemBars();
         sizeStage();
         showControlsTemporarily(isPlayingNow());
         updateMiniUi();
+    }
+
+    /**
+     * Chọn hướng màn hình: không toàn màn hình thì dọc. Toàn màn hình thì video dọc giữ màn dọc (khóa, không xoay), video
+     * ngang xoay ngang (cả hai chiều). Gọi lại khi biết kích thước video hoặc chuyển sang video khác chiều.
+     */
+    private void applyFullscreenOrientation() {
+        int want = fullscreen ? FullscreenOrientation.forVideo(videoWidth, videoHeight) : FullscreenOrientation.PORTRAIT;
+        if (want == fsOrientation) return;
+        fsOrientation = want;
+        setRequestedOrientation(want == FullscreenOrientation.LANDSCAPE
+                ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
     }
 
     private void applySystemBars() {
@@ -7178,6 +7193,7 @@ public class MainActivity extends Activity {
                 if (size.width > 0 && size.height > 0) {
                     videoWidth = size.width;
                     videoHeight = size.height;
+                    if (fullscreen) applyFullscreenOrientation(); // video khác chiều thì xoay theo
                     sizeStage();
                 }
             }
