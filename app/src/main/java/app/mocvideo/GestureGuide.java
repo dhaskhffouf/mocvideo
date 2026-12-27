@@ -57,7 +57,7 @@ final class GestureGuide {
                             new Zone("Toàn màn hình", "Vào toàn màn hình", "Thoát"),
                             new Zone("Âm lượng", "To hơn", "Nhỏ hơn")},
                     new Row[0],
-                    "Đặt ngón vào đúng vùng rồi vuốt lên hoặc xuống. Vuốt xuống hết cỡ ở vùng Độ sáng thì về Tự động (theo độ sáng của máy). Sát mép trên màn hình không nhận vuốt, để kéo thanh thông báo không chỉnh nhầm."),
+                    "Đặt ngón vào đúng vùng rồi vuốt lên hoặc xuống. Đã tối nhất thì nhấc tay, vuốt xuống thêm một lần nữa ở vùng Độ sáng để về Tự động (theo độ sáng của máy). Sát mép trên màn hình không nhận vuốt, để kéo thanh thông báo không chỉnh nhầm."),
             new Page("Tua và tăng tốc", null,
                     new Row[]{
                             new Row("Chạm đúp bên trái hoặc phải", "Tua lùi hoặc tới 10 giây, chạm thêm để tua tiếp", ICON_TAP),

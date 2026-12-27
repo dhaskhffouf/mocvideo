@@ -25,25 +25,41 @@ public class BrightnessGestureTest {
     }
 
     @Test
-    public void justPastMinimumStillManualAtMinimum() {
-        // xuống tới mức thấp nhất rồi vuốt thêm một ít: vẫn là mức thấp nhất, chưa sang Tự động
-        float v = BrightnessGesture.resolve(0.2f, 0.3f, -0.25f);
+    public void swipeFromHighLevelStopsAtMinimumNeverAuto() {
+        // vuốt từ 20% xuống rất xa (cả vuốt nhanh nhảy một phát): chỉ dừng ở mức thấp nhất, không sang Tự động
+        float v = BrightnessGesture.resolve(0.2f, 0.3f, -0.60f);
         assertEquals(BrightnessGesture.MIN, v, EPS);
         assertFalse(BrightnessGesture.isAuto(v));
     }
 
     @Test
-    public void farPastMinimumSwitchesToAuto() {
-        float v = BrightnessGesture.resolve(0.2f, 0.3f, -0.40f);
-        assertTrue(BrightnessGesture.isAuto(v));
-        assertEquals(BrightnessGesture.AUTO, v, EPS);
+    public void swipeFrom100DownToOneEverywhereIsManual() {
+        for (int pct = 100; pct >= 1; pct--) {
+            float percent = (pct - 100) / 100f;
+            float v = BrightnessGesture.resolve(1f, 0.3f, percent);
+            assertFalse("pct " + pct, BrightnessGesture.isAuto(v));
+            assertEquals(pct / 100f, v, EPS);
+        }
+        // và dù kéo hết quãng, không sang Tự động
+        assertFalse(BrightnessGesture.isAuto(BrightnessGesture.resolve(1f, 0.3f, -1.5f)));
     }
 
     @Test
-    public void autoMarginBoundary() {
-        // vuốt xuống tới -0.05 (chưa qua MIN - AUTO_MARGIN = -0.07) vẫn là mức thấp nhất; tới -0.10 thì Tự động
-        assertEquals(BrightnessGesture.MIN, BrightnessGesture.resolve(0.5f, 0.3f, -0.55f), EPS);
-        assertTrue(BrightnessGesture.isAuto(BrightnessGesture.resolve(0.5f, 0.3f, -0.60f)));
+    public void swipeStartingAtMinimumGoesAutoAfterMargin() {
+        float start = BrightnessGesture.MIN;
+        assertEquals(BrightnessGesture.MIN, BrightnessGesture.resolve(start, 0.3f, -0.05f), EPS);
+        assertFalse(BrightnessGesture.isAuto(BrightnessGesture.resolve(start, 0.3f, -0.07f)));
+        assertTrue(BrightnessGesture.isAuto(BrightnessGesture.resolve(start, 0.3f, -0.10f)));
+    }
+
+    @Test
+    public void swipeStartingJustAboveMinimumStillNotAuto() {
+        assertFalse(BrightnessGesture.isAuto(BrightnessGesture.resolve(0.05f, 0.3f, -0.50f)));
+    }
+
+    @Test
+    public void swipeUpFromMinimumNeverAuto() {
+        assertEquals(0.31f, BrightnessGesture.resolve(BrightnessGesture.MIN, 0.3f, 0.30f), EPS);
     }
 
     @Test

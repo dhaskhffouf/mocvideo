@@ -1,8 +1,9 @@
 package app.mocvideo;
 
 /**
- * Cú vuốt chỉnh độ sáng khi xem ngang: vuốt lên sáng hơn, vuốt xuống tối hơn, và vuốt xuống hết cỡ (qua mức thấp nhất
- * một đoạn) thì về chế độ Tự động, tức độ sáng do hệ thống quyết định. Không dùng Android nên kiểm thử được.
+ * Cú vuốt chỉnh độ sáng khi xem ngang: vuốt lên sáng hơn, vuốt xuống tối hơn. Một lần vuốt từ mức cao chỉ xuống tới mức
+ * thấp nhất rồi dừng, để chọn được mọi mức từ 100% đến 1%. Muốn về chế độ Tự động (độ sáng do hệ thống quyết định) thì
+ * phải nhấc tay, rồi vuốt xuống thêm một lần nữa khi đang ở mức thấp nhất. Không dùng Android nên kiểm thử được.
  *
  * Giá trị độ sáng dùng như WindowManager.LayoutParams.screenBrightness: từ 0.01 đến 1.0, và âm (AUTO) là theo hệ thống.
  */
@@ -14,7 +15,9 @@ final class BrightnessGesture {
     static final float AUTO = -1f;
     /** Mức tối thấp nhất khi chỉnh tay, không để màn hình tắt hẳn. */
     static final float MIN = 0.01f;
-    /** Phải vuốt xuống thêm chừng này (tính theo thang 0 đến 1) qua mức thấp nhất mới chuyển sang Tự động. */
+    /** Lần vuốt bắt đầu ở mức này trở xuống thì coi là đang ở mức thấp nhất (chừa chút sai số của số thực). */
+    static final float AT_MIN_TOLERANCE = 0.005f;
+    /** Từ mức thấp nhất, phải vuốt xuống thêm chừng này (tính theo thang 0 đến 1) mới chuyển sang Tự động. */
     static final float AUTO_MARGIN = 0.08f;
     /** Đang ở Tự động, phải vuốt lên ít nhất chừng này mới rời Tự động, để chạm nhẹ không làm đổi chế độ. */
     static final float LEAVE_AUTO = 0.03f;
@@ -35,7 +38,10 @@ final class BrightnessGesture {
         if (wasAuto && percent < LEAVE_AUTO) return AUTO;
         float base = wasAuto ? clamp(systemLevel) : startRaw;
         float raw = base + percent;
-        if (raw < MIN - AUTO_MARGIN) return AUTO;
+        // Chỉ lần vuốt bắt đầu ngay ở mức thấp nhất mới được sang Tự động. Vuốt từ mức cao, kể cả vuốt rất nhanh, chỉ
+        // dừng ở mức thấp nhất, nên không bao giờ nhảy thẳng sang Tự động bỏ qua các mức ở giữa.
+        boolean startedAtMin = !wasAuto && startRaw <= MIN + AT_MIN_TOLERANCE;
+        if (startedAtMin && raw < MIN - AUTO_MARGIN) return AUTO;
         return clamp(raw);
     }
 
