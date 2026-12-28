@@ -326,6 +326,7 @@ public class MainActivity extends Activity {
     private MediaSession mediaSession;
     private float touchStartX, touchStartY, startBrightness;
     private float touchStartBrightnessRaw = -1f; // giá trị screenBrightness gốc (âm = theo hệ thống)
+    private boolean brightnessLeftAuto; // lần vuốt độ sáng này đã rời chế độ Tự động (không quay về Tự động giữa chừng)
     private boolean touchInDeadZone;
     // Bấm đúp hai bên khung video để tua
     private final TapGesture tapGesture = new TapGesture(ViewConfiguration.getDoubleTapTimeout(), 750, 0.4f);
@@ -3187,6 +3188,7 @@ public class MainActivity extends Activity {
                         startVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
                         WindowManager.LayoutParams lp = getWindow().getAttributes();
                         touchStartBrightnessRaw = lp.screenBrightness;
+                        brightnessLeftAuto = false;
                         // Đang Tự động (âm) thì lấy mức sáng hiện tại của máy làm điểm xuất phát, không nhảy về 50%
                         startBrightness = lp.screenBrightness < 0 ? systemBrightnessLevel() : lp.screenBrightness;
                         return true;
@@ -3237,7 +3239,8 @@ public class MainActivity extends Activity {
                             } else if (touchStartX < leftZone) {
                                 float percent = dy / (height * 0.75f);
                                 // Vuốt xuống hết cỡ thì về Tự động (theo độ sáng hệ thống), xem BrightnessGesture
-                                float newBright = BrightnessGesture.resolve(touchStartBrightnessRaw, startBrightness, percent);
+                                float newBright = BrightnessGesture.resolve(touchStartBrightnessRaw, startBrightness, percent, brightnessLeftAuto);
+                                if (!BrightnessGesture.isAuto(newBright)) brightnessLeftAuto = true;
                                 WindowManager.LayoutParams params = getWindow().getAttributes();
                                 params.screenBrightness = newBright;
                                 getWindow().setAttributes(params);

@@ -19,7 +19,7 @@ final class BrightnessGesture {
     static final float AT_MIN_TOLERANCE = 0.005f;
     /** Từ mức thấp nhất, phải vuốt xuống thêm chừng này (tính theo thang 0 đến 1) mới chuyển sang Tự động. */
     static final float AUTO_MARGIN = 0.08f;
-    /** Đang ở Tự động, phải vuốt lên ít nhất chừng này mới rời Tự động, để chạm nhẹ không làm đổi chế độ. */
+    /** Đang ở Tự động, phải vuốt (lên hoặc xuống) ít nhất chừng này mới rời Tự động, để chạm nhẹ không làm đổi chế độ. */
     static final float LEAVE_AUTO = 0.03f;
 
     static boolean isAuto(float value) {
@@ -32,10 +32,12 @@ final class BrightnessGesture {
      * @param startRaw    giá trị độ sáng của cửa sổ lúc bắt đầu chạm (âm là đang Tự động)
      * @param systemLevel mức sáng hiện tại của hệ thống, từ 0 đến 1; dùng làm điểm xuất phát khi rời Tự động
      * @param percent     quãng vuốt tính theo thang 0 đến 1 (dương là vuốt lên)
+     * @param leftAuto    trong lần vuốt này đã rời Tự động rồi (đã có kết quả chỉnh tay); đã rời thì không về Tự động
+     *                    nữa, kể cả khi ngón tay quay lại đúng chỗ bắt đầu
      */
-    static float resolve(float startRaw, float systemLevel, float percent) {
+    static float resolve(float startRaw, float systemLevel, float percent, boolean leftAuto) {
         boolean wasAuto = isAuto(startRaw);
-        if (wasAuto && percent < LEAVE_AUTO) return AUTO;
+        if (wasAuto && !leftAuto && Math.abs(percent) < LEAVE_AUTO) return AUTO;
         float base = wasAuto ? clamp(systemLevel) : startRaw;
         float raw = base + percent;
         // Chỉ lần vuốt bắt đầu ngay ở mức thấp nhất mới được sang Tự động. Vuốt từ mức cao, kể cả vuốt rất nhanh, chỉ
