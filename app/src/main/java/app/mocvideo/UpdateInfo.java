@@ -6,7 +6,7 @@ import org.json.JSONObject;
 /** Nội dung file version.json trên GitHub. */
 final class UpdateInfo {
     /** Chỉ chấp nhận APK nằm trong mục Releases của chính kho này. */
-    static final String APK_PREFIX = "https://github.com/dhaskhffouf/mocvideo/releases/download/";
+    static final String APK_PREFIX = "https://github.com/tieu-kaka/mocvideo/releases/download/";
 
     final int versionCode;
     final String versionName, apkUrl, notes;

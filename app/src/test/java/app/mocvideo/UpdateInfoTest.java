@@ -31,7 +31,7 @@ public class UpdateInfoTest {
 
     @Test
     public void rejectsApkFromElsewhere() throws Exception {
-        for (String url : new String[]{"https://evil.com/a.apk", "http://github.com/dhaskhffouf/mocvideo/releases/download/a.apk",
+        for (String url : new String[]{"https://evil.com/a.apk", "http://github.com/tieu-kaka/mocvideo/releases/download/a.apk",
                 "https://github.com/someone/else/releases/download/v1/a.apk"}) {
             try {
                 UpdateInfo.parse(json(url));

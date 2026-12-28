@@ -98,7 +98,7 @@ final class WebTab extends LinearLayout {
             K_ABP_ON = "abp_on", K_YT_ADS_ON = "yt_ads_on", K_CLEAN_URL = "clean_url", K_SAFE_ON = "safe_on";
     /** Danh sách thương hiệu cá độ mới nhất, nằm cùng file với bản đi kèm app. Chưa có trên main thì tải sẽ bị bỏ qua. */
     private static final String BRANDS_URL =
-            "https://raw.githubusercontent.com/dhaskhffouf/mocvideo/main/app/src/main/assets/banner_brands.txt";
+            "https://raw.githubusercontent.com/tieu-kaka/mocvideo/main/app/src/main/assets/banner_brands.txt";
     private static final int GREEN = 0xff5cd68a;
     private static final int ORANGE = 0xffffa726, DANGER = 0xffe5484d;
     /** Mã yêu cầu của màn hình nhận dạng giọng nói; MainActivity chuyển kết quả về onVoiceResult. */

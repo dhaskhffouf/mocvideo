@@ -23,11 +23,11 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 
-/** Kiểm tra và cài đặt bản cập nhật mới từ GitHub Releases (dhaskhffouf/mocvideo). */
+/** Kiểm tra và cài đặt bản cập nhật mới từ GitHub Releases (tieu-kaka/mocvideo). */
 public final class Updater {
 
     private static final String LATEST_RELEASE_API =
-            "https://api.github.com/repos/dhaskhffouf/mocvideo/releases/latest";
+            "https://api.github.com/repos/tieu-kaka/mocvideo/releases/latest";
 
     /** Bản build debug (applicationId có đuôi .demo): cài song song với bản chính thức để thử. */
     public static boolean isDemoBuild(Activity activity) {

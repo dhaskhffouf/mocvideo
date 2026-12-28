@@ -8,7 +8,7 @@ import java.security.MessageDigest
 
 // SHA-256 của khóa đã ký các bản đang cài trên điện thoại. Ký khóa khác thì không cài đè được.
 def khoaDung = 'cf50a7e4acd8c036f9624ee903e9d1a2e79cd414213a1adc8a53b74d5ac30b98'
-def repo = 'dhaskhffouf/mocvideo'
+def repo = 'tieu-kaka/mocvideo'
 
 def thuMuc = rootProject.projectDir
 def fileKhoa = rootProject.file('keystore.properties')
