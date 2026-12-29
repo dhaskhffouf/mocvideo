@@ -56,7 +56,7 @@ final class SeriesMemory {
     static final int MAX_SERIES = 24;
     static final int MAX_EPISODES = 40;
     /** Số mục tối đa của danh sách hiển thị sau khi gộp. */
-    static final int MAX_LIST = 25;
+    static final int MAX_LIST = 40;
 
     private final Storage storage;
 
@@ -286,6 +286,7 @@ final class SeriesMemory {
             }
             FbExtractor.RelatedItem item = new FbExtractor.RelatedItem(
                     it.id, it.url, it.title, it.thumbnail, it.durationMs, false, false, true);
+            item.channel = it.channel;
             if (cur > 0 && !et.isLaterThan(curT)) prev.add(item);
             else next.add(item);
         }
@@ -313,7 +314,10 @@ final class SeriesMemory {
     }
 
     private static FbExtractor.RelatedItem copy(FbExtractor.RelatedItem it, boolean next, boolean prev) {
-        return new FbExtractor.RelatedItem(it.id, it.url, it.title, it.thumbnail, it.durationMs, next, prev);
+        FbExtractor.RelatedItem c = new FbExtractor.RelatedItem(it.id, it.url, it.title, it.thumbnail, it.durationMs,
+                next, prev);
+        c.channel = it.channel;
+        return c;
     }
 
     /**

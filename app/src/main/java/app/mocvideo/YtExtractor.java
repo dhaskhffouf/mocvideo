@@ -160,6 +160,8 @@ public final class YtExtractor {
         }
 
         video.isMusic = MediaKind.isMusic(video.title, category, channel);
+        video.channel = channel;
+        video.playlistId = SeriesScanPlan.playlistIdFromUrl(link);
         return video;
     }
 
@@ -176,59 +178,346 @@ public final class YtExtractor {
         List<FbExtractor.RelatedItem> results = new ArrayList<FbExtractor.RelatedItem>();
         if (current == null || current.id == null) return results;
 
-        String payload = "{"
-                + "\"videoId\":\"" + current.id + "\","
-                + "\"context\":{\"client\":{"
-                + "\"clientName\":\"WEB\","
-                + "\"clientVersion\":\"2.20261201.00.00\","
-                + "\"hl\":\"vi\",\"gl\":\"VN\""
-                + "}}}";
+        String payload;
+        try {
+            JSONObject client = new JSONObject().put("clientName", "WEB")
+                    .put("clientVersion", CLIENT_VERSION).put("hl", "vi").put("gl", "VN");
+            JSONObject body = new JSONObject().put("videoId", current.id)
+                    .put("context", new JSONObject().put("client", client));
+            // Link có kèm danh sách phát thì YouTube trả luôn các video trong danh sách đó
+            if (current.playlistId != null && !current.playlistId.isEmpty()) body.put("playlistId", current.playlistId);
+            payload = body.toString();
+        } catch (JSONException e) {
+            return results;
+        }
 
         try {
             String raw = postJson(
                     "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
-                    payload, WEB_UA, "1", "2.20261201.00.00");
+                    payload, WEB_UA, "1", CLIENT_VERSION);
             JSONObject root = new JSONObject(raw);
 
             Set<String> seenIds = new HashSet<String>();
             seenIds.add(current.id);
             String title = current.title;
+            String channel = current.channel == null ? "" : current.channel;
             EpisodeTitle cur = EpisodeTitle.parse(title);
 
             walkRelated(root, title, seenIds, results, 0);
 
-            // Tìm bù: YouTube hay chỉ gợi ý vài tập, nên tìm thêm theo tên series để lấp các tập còn thiếu.
-            // Thử lần lượt: tên đầy đủ, vài từ khóa chính, "tên + tập kế tiếp", tên không dấu... (cho tới khi đủ)
-            if (cur.episode > 0 && !cur.finalEp) {
-                int budget = (deep ? SeriesQueries.DEEP_CALLS : SeriesQueries.NORMAL_CALLS) - 1; // 1 lần đã gọi ở trên
+            // Tìm bù: YouTube hay chỉ gợi ý vài tập. Quét thường chỉ chạy khi tiêu đề có số tập; quét sâu (nút "Quét lại")
+            // chạy cả khi không có số tập. Thứ tự: danh sách phát của phim (nhanh và đủ nhất), rồi các câu tìm, mỗi câu
+            // đọc nhiều trang kết quả; cho tới khi đủ hoặc hết lượt gọi mạng.
+            if (!cur.finalEp && (cur.episode > 0 || deep)) {
+                int budget = (deep ? SeriesScanPlan.YT_DEEP_CALLS : SeriesScanPlan.YT_NORMAL_CALLS) - 1; // 1 lần đã gọi ở trên
                 int enough = deep ? 6 : 3;
-                for (String query : SeriesQueries.build(title, deep)) {
-                    if (budget <= 0 || !FbExtractor.needMore(results, cur, enough)) break;
-                    budget--;
-                    try {
-                        SearchPage page = search(query, null);
-                        for (SearchItem si : page.items) {
-                            if (si.id == null || seenIds.contains(si.id)) continue;
-                            if (!FbExtractor.isSameSeries(cur.base, si.title)
-                                    && SeriesMatch.level(title, si.title) != SeriesMatch.STRONG) continue;
-                            seenIds.add(si.id);
-                            results.add(new FbExtractor.RelatedItem(si.id, si.url(), si.title, null, si.durationMs,
-                                    FbExtractor.isNextOf(title, si.title)));
+                if (SeriesScanPlan.needMoreWide(results, cur, title, enough, deep)) {
+                    budget = scanPlaylist(current, title, channel, cur, results, seenIds, budget, deep);
+                }
+                int pages = deep ? SeriesScanPlan.YT_DEEP_PAGES : SeriesScanPlan.YT_NORMAL_PAGES;
+                for (String query : SeriesScanPlan.scanQueries(title, channel, deep)) {
+                    if (budget <= 0 || !SeriesScanPlan.needMoreWide(results, cur, title, enough, deep)) break;
+                    String token = null;
+                    for (int p = 0; p < pages && budget > 0; p++) {
+                        budget--;
+                        try {
+                            SearchPage page = search(query, token);
+                            addSeriesMatches(page.items, title, cur, seenIds, results);
+                            token = page.continuation;
+                        } catch (Exception e) {
+                            break;
                         }
-                    } catch (Exception ignored) {
+                        if (token == null || !SeriesScanPlan.needMoreWide(results, cur, title, enough, deep)) break;
                     }
                 }
             }
 
-            return FbExtractor.sortScanResults(results, cur, 30);
+            return FbExtractor.sortScanResults(SeriesScanPlan.channelFirst(results, channel), cur, SCAN_CAP);
         } catch (Exception ignored) {
             return results;
         }
     }
 
+    /** Số mục tối đa giữ lại sau khi quét (phim dài có thể cả chục tập trước và sau). */
+    static final int SCAN_CAP = 60;
+
+    /** Thêm các kết quả tìm kiếm thuộc cùng phim vào danh sách quét (bỏ mục đã có). */
+    private static void addSeriesMatches(List<SearchItem> items, String title, EpisodeTitle cur,
+                                         Set<String> seenIds, List<FbExtractor.RelatedItem> results) {
+        for (SearchItem si : items) {
+            if (si.id == null || seenIds.contains(si.id)) continue;
+            if (!FbExtractor.isSameSeries(cur.base, si.title)
+                    && SeriesMatch.level(title, si.title) != SeriesMatch.STRONG) continue;
+            seenIds.add(si.id);
+            FbExtractor.RelatedItem item = new FbExtractor.RelatedItem(si.id, si.url(), si.title, null,
+                    si.durationMs, FbExtractor.isNextOf(title, si.title));
+            item.channel = si.channel == null ? "" : si.channel;
+            results.add(item);
+        }
+    }
+
+    /**
+     * Tìm danh sách phát (playlist) của phim và đọc các video trong đó. Lỗi mạng hay không tìm thấy thì bỏ qua.
+     * Trả về số lượt gọi mạng còn lại.
+     */
+    private static int scanPlaylist(FbExtractor.Video current, String title, String channel, EpisodeTitle cur,
+                                    List<FbExtractor.RelatedItem> results, Set<String> seenIds, int budget,
+                                    boolean deep) {
+        if (budget < 2) return budget;
+        try {
+            String base = cur.queryBase;
+            if (MediaKind.flat(base).trim().length() < 4) return budget;
+            budget--;
+            List<SeriesScanPlan.PlaylistRef> refs = parsePlaylistRefs(searchRaw(base, null, PLAYLIST_FILTER));
+            SeriesScanPlan.PlaylistRef pick = SeriesScanPlan.pickPlaylist(refs, title, channel);
+            if (pick == null && !channel.isEmpty() && budget >= 2) { // thêm tên kênh cho bớt lẫn phim khác
+                budget--;
+                refs = parsePlaylistRefs(searchRaw(base + " " + channel, null, PLAYLIST_FILTER));
+                pick = SeriesScanPlan.pickPlaylist(refs, title, channel);
+            }
+            if (pick == null || budget <= 0) return budget;
+
+            List<SearchItem> videos = new ArrayList<SearchItem>();
+            String token = null;
+            int pages = deep ? SeriesScanPlan.PLAYLIST_MAX_PAGES : 1;
+            for (int p = 0; p < pages && budget > 0; p++) {
+                budget--;
+                SearchPage page = parsePlaylistVideos(browseRaw(token == null ? "VL" + pick.id : null, token));
+                videos.addAll(page.items);
+                token = page.continuation;
+                if (token == null) break;
+            }
+            List<FbExtractor.RelatedItem> asItems = new ArrayList<FbExtractor.RelatedItem>();
+            for (SearchItem si : videos) {
+                FbExtractor.RelatedItem it = new FbExtractor.RelatedItem(si.id, si.url(), si.title, null, si.durationMs, false);
+                it.channel = si.channel == null ? "" : si.channel;
+                asItems.add(it);
+            }
+            // Chỉ nhận khi đúng là danh sách của phim này, để một danh sách lạc đề không làm bẩn kết quả
+            if (SeriesScanPlan.playlistLooksRight(current.id, title, asItems)) {
+                addSeriesMatches(videos, title, cur, seenIds, results);
+            }
+        } catch (Exception ignored) {
+        }
+        return budget;
+    }
+
+    /** Giá trị {@code params} của YouTube để chỉ tìm danh sách phát (bộ lọc "Danh sách phát"). */
+    static final String PLAYLIST_FILTER = "EgIQAw==";
+
+    private static String searchRaw(String query, String continuation, String params) throws IOException {
+        String q = query == null ? "" : query.trim();
+        if (q.length() > 200) q = q.substring(0, 200);
+        String payload;
+        try {
+            JSONObject client = new JSONObject().put("clientName", "WEB")
+                    .put("clientVersion", CLIENT_VERSION).put("hl", "vi").put("gl", "VN");
+            JSONObject body = new JSONObject().put("context", new JSONObject().put("client", client));
+            if (continuation != null) body.put("continuation", continuation);
+            else {
+                body.put("query", q);
+                if (params != null) body.put("params", params);
+            }
+            payload = body.toString();
+        } catch (JSONException e) {
+            throw new IOException("Không tạo được yêu cầu tìm kiếm");
+        }
+        String raw = postJson("https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+                payload, WEB_UA, "1", CLIENT_VERSION);
+        if (raw == null || raw.trim().isEmpty()) throw new IOException("YouTube không trả kết quả, kiểm tra kết nối mạng");
+        return raw;
+    }
+
+    private static String browseRaw(String browseId, String continuation) throws IOException {
+        String payload;
+        try {
+            JSONObject client = new JSONObject().put("clientName", "WEB")
+                    .put("clientVersion", CLIENT_VERSION).put("hl", "vi").put("gl", "VN");
+            JSONObject body = new JSONObject().put("context", new JSONObject().put("client", client));
+            if (continuation != null) body.put("continuation", continuation);
+            else body.put("browseId", browseId);
+            payload = body.toString();
+        } catch (JSONException e) {
+            throw new IOException("Không tạo được yêu cầu");
+        }
+        String raw = postJson("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                payload, WEB_UA, "1", CLIENT_VERSION);
+        if (raw == null || raw.trim().isEmpty()) throw new IOException("YouTube không trả kết quả");
+        return raw;
+    }
+
+    /**
+     * Tìm đúng tập {@code episode} của phim đang xem (nút "Tìm tập N"): thử vài câu tìm, mỗi câu đọc hai trang kết quả,
+     * dừng khi thấy. Trả về các video có số tập đó thuộc cùng phim (cùng kênh lên trước); rỗng nếu không thấy.
+     */
+    public static List<FbExtractor.RelatedItem> findEpisode(FbExtractor.Video current, int episode) {
+        List<FbExtractor.RelatedItem> found = new ArrayList<FbExtractor.RelatedItem>();
+        if (current == null || current.title == null || episode <= 0) return found;
+        String title = current.title;
+        String channel = current.channel == null ? "" : current.channel;
+        EpisodeTitle cur = EpisodeTitle.parse(title);
+        Set<String> seen = new HashSet<String>();
+        if (current.id != null) seen.add(current.id);
+        int budget = 6;
+        for (String query : SeriesScanPlan.episodeQueries(title, channel, episode)) {
+            String token = null;
+            for (int p = 0; p < 2 && budget > 0; p++) {
+                budget--;
+                try {
+                    SearchPage page = search(query, token);
+                    List<FbExtractor.RelatedItem> batch = new ArrayList<FbExtractor.RelatedItem>();
+                    addSeriesMatches(page.items, title, cur, seen, batch);
+                    for (FbExtractor.RelatedItem it : batch) {
+                        if (SeriesScanPlan.coversEpisode(title, it.title, episode)) found.add(it);
+                    }
+                    token = page.continuation;
+                } catch (Exception e) {
+                    break;
+                }
+                if (!found.isEmpty() || token == null) break;
+            }
+            if (!found.isEmpty() || budget <= 0) break;
+        }
+        return SeriesScanPlan.channelFirst(found, channel);
+    }
+
+    // ==================== DANH SÁCH PHÁT ====================
+
+    /** Đọc kết quả tìm kiếm có lọc "Danh sách phát": mã, tên, kênh, số video. */
+    static List<SeriesScanPlan.PlaylistRef> parsePlaylistRefs(String raw) {
+        List<SeriesScanPlan.PlaylistRef> out = new ArrayList<SeriesScanPlan.PlaylistRef>();
+        try {
+            walkPlaylistRefs(new JSONObject(raw), out, new HashSet<String>(), 0);
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    private static void walkPlaylistRefs(Object node, List<SeriesScanPlan.PlaylistRef> out, Set<String> seen, int depth) {
+        if (depth > 40 || out.size() >= 20) return;
+        if (node instanceof JSONArray) {
+            JSONArray arr = (JSONArray) node;
+            for (int i = 0; i < arr.length(); i++) walkPlaylistRefs(arr.opt(i), out, seen, depth + 1);
+            return;
+        }
+        if (!(node instanceof JSONObject)) return;
+        JSONObject o = (JSONObject) node;
+        Iterator<?> keys = o.keys();
+        while (keys.hasNext()) {
+            String key = (String) keys.next();
+            Object child = o.opt(key);
+            if (key.equals("playlistRenderer") && child instanceof JSONObject) {
+                JSONObject r = (JSONObject) child;
+                String id = r.optString("playlistId", "");
+                String title = readText(r.optJSONObject("title"));
+                String channel = readText(r.optJSONObject("longBylineText"));
+                if (channel.isEmpty()) channel = readText(r.optJSONObject("shortBylineText"));
+                int count = digits(r.optString("videoCount", ""));
+                if (count < 0) count = digits(readText(r.optJSONObject("videoCountText")));
+                if (!id.isEmpty() && seen.add(id)) out.add(new SeriesScanPlan.PlaylistRef(id, title, channel, count));
+            } else if (key.equals("lockupViewModel") && child instanceof JSONObject) {
+                JSONObject lvm = (JSONObject) child;
+                if ("LOCKUP_CONTENT_TYPE_PLAYLIST".equals(lvm.optString("contentType", ""))) {
+                    String id = lvm.optString("contentId", "");
+                    String title = findFirstText(lvm);
+                    List<String> texts = new ArrayList<String>();
+                    collectContent(lvm.optJSONObject("metadata"), texts, 0);
+                    String channel = texts.size() > 1 ? texts.get(1) : "";
+                    int count = -1;
+                    for (String t : texts) {
+                        if (t.toLowerCase(Locale.ROOT).contains("video")) {
+                            count = digits(t);
+                            if (count >= 0) break;
+                        }
+                    }
+                    if (!id.isEmpty() && seen.add(id)) out.add(new SeriesScanPlan.PlaylistRef(id, title, channel, count));
+                }
+            } else if (child instanceof JSONObject || child instanceof JSONArray) {
+                walkPlaylistRefs(child, out, seen, depth + 1);
+            }
+        }
+    }
+
+    /** Lấy dãy chữ số đầu tiên trong chuỗi ("1.234 video" -> 1234); -1 nếu không có. */
+    private static int digits(String s) {
+        if (s == null) return -1;
+        StringBuilder sb = new StringBuilder();
+        boolean started = false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= '0' && c <= '9') {
+                sb.append(c);
+                started = true;
+            } else if (started && (c == '.' || c == ',')) {
+                continue; // dấu ngăn cách hàng nghìn
+            } else if (started) {
+                break;
+            }
+            if (sb.length() > 6) break;
+        }
+        if (sb.length() == 0) return -1;
+        try {
+            return Integer.parseInt(sb.toString());
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    /** Đọc các video trong trang danh sách phát (browse) hoặc trang tiếp theo của nó; continuation khác null là còn trang sau. */
+    static SearchPage parsePlaylistVideos(String raw) {
+        List<SearchItem> items = new ArrayList<SearchItem>();
+        String[] token = new String[1];
+        try {
+            walkPlaylistVideos(new JSONObject(raw), items, new HashSet<String>(), token, 0);
+        } catch (Exception ignored) {
+        }
+        return new SearchPage(items, token[0]);
+    }
+
+    private static void walkPlaylistVideos(Object node, List<SearchItem> out, Set<String> seen, String[] token, int depth) {
+        if (depth > 40 || out.size() >= 250) return;
+        if (node instanceof JSONArray) {
+            JSONArray arr = (JSONArray) node;
+            for (int i = 0; i < arr.length(); i++) walkPlaylistVideos(arr.opt(i), out, seen, token, depth + 1);
+            return;
+        }
+        if (!(node instanceof JSONObject)) return;
+        JSONObject o = (JSONObject) node;
+        Iterator<?> keys = o.keys();
+        while (keys.hasNext()) {
+            String key = (String) keys.next();
+            Object child = o.opt(key);
+            if ((key.equals("playlistVideoRenderer") || key.equals("playlistPanelVideoRenderer"))
+                    && child instanceof JSONObject) {
+                JSONObject r = (JSONObject) child;
+                String vid = r.optString("videoId", "");
+                String title = readText(r.optJSONObject("title"));
+                if (vid.length() == 11 && !title.isEmpty() && seen.add(vid)) {
+                    long dur = parseDurationText(readText(r.optJSONObject("lengthText")));
+                    out.add(new SearchItem(vid, title, channelOf(r), "", dur));
+                }
+            } else if (key.equals("continuationItemRenderer") && child instanceof JSONObject) {
+                JSONObject cmd = ((JSONObject) child).optJSONObject("continuationEndpoint");
+                cmd = cmd == null ? null : cmd.optJSONObject("continuationCommand");
+                String t = cmd == null ? "" : cmd.optString("token", "");
+                if (!t.isEmpty() && token[0] == null) token[0] = t;
+            } else if (child instanceof JSONObject || child instanceof JSONArray) {
+                walkPlaylistVideos(child, out, seen, token, depth + 1);
+            }
+        }
+    }
+
+    /** Tên kênh trong một renderer video (ownerText, longBylineText hoặc shortBylineText). */
+    private static String channelOf(JSONObject r) {
+        String c = readText(r.optJSONObject("ownerText"));
+        if (c.isEmpty()) c = readText(r.optJSONObject("longBylineText"));
+        if (c.isEmpty()) c = readText(r.optJSONObject("shortBylineText"));
+        return c;
+    }
+
     private static void walkRelated(Object node, String currentTitle,
                                     Set<String> seenIds, List<FbExtractor.RelatedItem> out, int depth) {
-        if (depth > 40 || out.size() >= 30) return;
+        if (depth > 40 || out.size() >= 90) return;
         if (node instanceof JSONArray) {
             JSONArray arr = (JSONArray) node;
             for (int i = 0; i < arr.length(); i++) {
@@ -239,8 +528,9 @@ public final class YtExtractor {
         if (!(node instanceof JSONObject)) return;
         JSONObject o = (JSONObject) node;
 
-        if (o.has("compactVideoRenderer")) {
-            JSONObject r = o.optJSONObject("compactVideoRenderer");
+        for (String rendererKey : new String[]{"compactVideoRenderer", "playlistPanelVideoRenderer"}) {
+            if (!o.has(rendererKey)) continue;
+            JSONObject r = o.optJSONObject(rendererKey);
             if (r != null) {
                 String vid = r.optString("videoId", null);
                 String title = readText(r.optJSONObject("title"));
@@ -248,14 +538,16 @@ public final class YtExtractor {
                 if (vid != null && vid.length() == 11 && !seenIds.contains(vid) && title.length() >= 3) {
                     seenIds.add(vid);
                     boolean isNext = FbExtractor.isNextOf(currentTitle, title);
-                    out.add(new FbExtractor.RelatedItem(
+                    FbExtractor.RelatedItem item = new FbExtractor.RelatedItem(
                             vid,
                             "https://www.youtube.com/watch?v=" + vid,
                             title,
                             null,
                             durMs,
                             isNext
-                    ));
+                    );
+                    item.channel = channelOf(r);
+                    out.add(item);
                 }
             }
         }
@@ -268,14 +560,18 @@ public final class YtExtractor {
                 if (vid != null && vid.length() == 11 && !seenIds.contains(vid) && title.length() >= 3) {
                     seenIds.add(vid);
                     boolean isNext = FbExtractor.isNextOf(currentTitle, title);
-                    out.add(new FbExtractor.RelatedItem(
+                    FbExtractor.RelatedItem item = new FbExtractor.RelatedItem(
                             vid,
                             "https://www.youtube.com/watch?v=" + vid,
                             title,
                             null,
                             0,
                             isNext
-                    ));
+                    );
+                    List<String> texts = new ArrayList<String>();
+                    collectContent(lvm.optJSONObject("metadata"), texts, 0);
+                    item.channel = texts.size() > 1 ? texts.get(1) : "";
+                    out.add(item);
                 }
             }
         }

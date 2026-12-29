@@ -59,6 +59,8 @@ public final class FbExtractor {
          * nhưng nhãn là "Liên quan" và nút "Tiếp" không bao giờ tự chọn.
          */
         public final boolean weakSeries;
+        /** Tên kênh đăng video khi biết (YouTube); rỗng là không biết. Gán sau khi tạo, dùng để ưu tiên/lọc cùng kênh. */
+        public String channel = "";
 
         public RelatedItem(String id, String url, String title, String thumbnail, long durationMs, boolean isNextPart) {
             this(id, url, title, thumbnail, durationMs, isNextPart, false);
@@ -89,6 +91,10 @@ public final class FbExtractor {
         public String hdUrl, sdUrl;
         public String thumbnail;
         public long durationMs;
+        /** Tên kênh (YouTube) khi biết; null nếu không. */
+        public String channel;
+        /** Mã danh sách phát (YouTube) nếu link mở video có kèm {@code list=}; null nếu không. */
+        public String playlistId;
         public boolean isMusic; // YouTube: đoán từ danh mục, kênh và tiêu đề (xem MediaKind)
         public String sourceUrl;
         public String rawHtml;
@@ -371,8 +377,8 @@ public final class FbExtractor {
             // Tìm theo tên phim lần lượt: tên đầy đủ, vài từ khóa chính, "tên + tập kế tiếp", tên không dấu...
             // Dừng khi đã thấy tập kế tiếp và đủ phần tiếp, hoặc hết lượt gọi mạng
             int enough = deep ? 6 : 3;
-            for (String query : SeriesQueries.build(title, deep)) {
-                if (budget <= 0 || !needMore(results, cur, enough)) break;
+            for (String query : SeriesScanPlan.scanQueries(title, "", deep)) {
+                if (budget <= 0 || !SeriesScanPlan.needMoreWide(results, cur, title, enough, deep)) break;
                 budget--;
                 try {
                     String searchUrl = "https://www.facebook.com/watch/search/?q=" + URLEncoder.encode(query, "UTF-8");
@@ -383,7 +389,35 @@ public final class FbExtractor {
             }
         }
 
-        return sortScanResults(results, cur, 15);
+        return sortScanResults(results, cur, 40);
+    }
+
+    /**
+     * Tìm đúng tập {@code episode} của phim đang xem (nút "Tìm tập N"): thử vài câu tìm trên Facebook, dừng khi thấy.
+     * Facebook không cho đọc trang kế tiếp nên mỗi câu chỉ đọc kết quả đầu.
+     */
+    public static List<RelatedItem> findEpisode(Video current, int episode) {
+        List<RelatedItem> found = new ArrayList<RelatedItem>();
+        if (current == null || current.title == null || episode <= 0) return found;
+        String title = current.title;
+        Set<String> seen = new HashSet<String>();
+        if (current.id != null) seen.add(current.id);
+        int budget = 4;
+        for (String query : SeriesScanPlan.episodeQueries(title, "", episode)) {
+            if (budget <= 0) break;
+            budget--;
+            try {
+                List<RelatedItem> batch = new ArrayList<RelatedItem>();
+                Http.Page page = Http.getPage("https://www.facebook.com/watch/search/?q=" + URLEncoder.encode(query, "UTF-8"));
+                parseCandidatesFromHtml(page.body, title, seen, batch);
+                for (RelatedItem it : batch) {
+                    if (SeriesScanPlan.coversEpisode(title, it.title, episode)) found.add(it);
+                }
+            } catch (Exception ignored) {
+            }
+            if (!found.isEmpty()) break;
+        }
+        return found;
     }
 
     /**
