@@ -212,7 +212,9 @@ public class MainActivity extends Activity {
     private FrameLayout overlayLayer, miniLayer;
     private ImageView miniChevron, miniPlayButton;
     private boolean miniMode;
-    private float miniDownX, miniDownY;
+    // Vị trí khung nhỏ do người dùng kéo: hít mép trái/phải, độ cao theo tỉ lệ (âm là chưa kéo, dùng chỗ mặc định)
+    private boolean miniSnapRight = true, miniMoving;
+    private float miniYFrac = -1f, miniDownRawX, miniDownRawY, miniStartTx, miniStartTy;
     /** Đang kéo (hoặc đang chạy hiệu ứng) giữa xem đầy đủ và khung nhỏ: khung video đi theo tay. */
     private boolean miniDragging;
     private float miniProgress, miniVel, miniLastY, touchStartRawY, miniDragRange;
@@ -1364,6 +1366,14 @@ public class MainActivity extends Activity {
         if (currentId != null) {
             applySystemBars();
             sizeStage();
+        }
+        if (miniMode) { // khung nhỏ phải nằm gọn trong màn hình mới: đợi bố cục xong rồi đặt lại
+            handler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    placeMini();
+                }
+            }, 150);
         }
     }
 
@@ -5622,7 +5632,7 @@ public class MainActivity extends Activity {
         // Quãng kéo = quãng mép trên khung video phải đi tới khung nhỏ, để khung bám sát ngón tay
         float density = getResources().getDisplayMetrics().density;
         int[] size = MiniPlayerGeometry.sizeDp(videoWidth, videoHeight);
-        float miniTop = playerScreen.getHeight() - dp(24) - dp(size[1]);
+        float miniTop = miniTarget(dp(size[0]), dp(size[1]), playerScreen.getWidth(), playerScreen.getHeight())[1];
         miniDragRange = MiniPlayerGeometry.dragRange(stage.getTop(), miniTop, density);
     }
 
@@ -5650,8 +5660,9 @@ public class MainActivity extends Activity {
         int[] size = MiniPlayerGeometry.sizeDp(videoWidth, videoHeight);
         int mw = dp(size[0]);
         int mh = dp(size[1]);
+        float[] target = miniTarget(mw, mh, pw, ph);
         float[] t = MiniPlayerGeometry.stageTransform(p, stage.getLeft(), stage.getTop(), stage.getWidth(), stage.getHeight(),
-                pw - dp(12) - mw, ph - dp(24) - mh, mw, mh);
+                target[0], target[1], mw, mh);
         stage.setScaleX(t[0]);
         stage.setScaleY(t[1]);
         stage.setTranslationX(t[2]);
@@ -5736,11 +5747,13 @@ public class MainActivity extends Activity {
         hudLabel.setVisibility(View.GONE);
         handler.removeCallbacks(hideControlsRunnable);
         int[] size = MiniPlayerGeometry.sizeDp(videoWidth, videoHeight);
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(size[0]), dp(size[1]), Gravity.BOTTOM | Gravity.RIGHT);
-        lp.rightMargin = dp(12);
-        lp.bottomMargin = dp(24);
+        float[] pos = miniTarget(dp(size[0]), dp(size[1]), playerScreen.getWidth(), playerScreen.getHeight());
+        // Khung đặt ở góc trên trái rồi dời bằng translation, để kéo theo ngón tay không phải đo lại bố cục
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(size[0]), dp(size[1]), Gravity.TOP | Gravity.LEFT);
         miniMode = true;
         playerScreen.setLayoutParams(lp);
+        playerScreen.setTranslationX(pos[0]);
+        playerScreen.setTranslationY(pos[1]);
         final int radius = dp(10);
         playerScreen.setOutlineProvider(new ViewOutlineProvider() {
             @Override
@@ -5808,6 +5821,10 @@ public class MainActivity extends Activity {
     /** Trả màn xem về bố cục đầy đủ (chưa đổi ẩn hiện hai màn, chưa đo lại khung). */
     private void leaveMiniLayout() {
         miniMode = false;
+        miniMoving = false;
+        playerScreen.animate().cancel();
+        playerScreen.setTranslationX(0f);
+        playerScreen.setTranslationY(0f);
         playerScreen.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
         playerScreen.setClipToOutline(false);
         playerScreen.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
@@ -5831,23 +5848,88 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Chạm vào khung nhỏ: bấm hoặc vuốt lên thì phóng to; nút tạm dừng và đóng tự xử lý. */
+    /** Góc trên trái (px) của khung nhỏ cỡ mw x mh trong khung chứa pw x ph, theo vị trí người dùng đã kéo (hoặc mặc định). */
+    private float[] miniTarget(int mw, int mh, int pw, int ph) {
+        float top = dp(MiniPlacement.TOP_MARGIN_DP);
+        float bottom = dp(MiniPlacement.BOTTOM_MARGIN_DP);
+        float frac = miniYFrac;
+        if (frac < 0f) {
+            frac = MiniPlacement.fractionOfY(ph - mh - dp(MiniPlacement.DEFAULT_BOTTOM_DP), mh, ph, top, bottom);
+        }
+        float y = MiniPlacement.yFromFraction(frac, mh, ph, top, bottom);
+        float x = MiniPlacement.snappedX(miniSnapRight, mw, pw, dp(MiniPlacement.SIDE_MARGIN_DP));
+        return new float[]{x, y};
+    }
+
+    /** Đặt lại khung nhỏ theo vị trí đã nhớ (sau khi xoay màn hình, màn hình đổi cỡ). */
+    private void placeMini() {
+        if (!miniMode || !(playerScreen.getParent() instanceof View)) return;
+        View parent = (View) playerScreen.getParent();
+        if (parent.getWidth() <= 0 || parent.getHeight() <= 0) return;
+        float[] pos = miniTarget(playerScreen.getWidth(), playerScreen.getHeight(), parent.getWidth(), parent.getHeight());
+        playerScreen.animate().cancel();
+        playerScreen.setTranslationX(pos[0]);
+        playerScreen.setTranslationY(pos[1]);
+    }
+
+    /**
+     * Chạm vào khung nhỏ: chạm nhẹ thì phóng to; đặt ngón rồi kéo thì khung đi theo tay và thả ra thì hít vào mép trái
+     * hoặc phải gần nhất. Nút tạm dừng và đóng tự xử lý.
+     */
     private boolean miniTouch(MotionEvent event) {
+        View parent = playerScreen.getParent() instanceof View ? (View) playerScreen.getParent() : null;
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
-                miniDownX = event.getX();
-                miniDownY = event.getY();
+                playerScreen.animate().cancel();
+                miniMoving = false;
+                miniDownRawX = event.getRawX();
+                miniDownRawY = event.getRawY();
+                miniStartTx = playerScreen.getTranslationX();
+                miniStartTy = playerScreen.getTranslationY();
                 return true;
+            case MotionEvent.ACTION_MOVE: {
+                if (parent == null) return true;
+                float dx = event.getRawX() - miniDownRawX;
+                float dy = event.getRawY() - miniDownRawY;
+                if (!miniMoving && MiniPlacement.isDrag(dx, dy, touchSlop)) {
+                    miniMoving = true;
+                    playerScreen.getParent().requestDisallowInterceptTouchEvent(true);
+                }
+                if (miniMoving) {
+                    int w = playerScreen.getWidth();
+                    int h = playerScreen.getHeight();
+                    playerScreen.setTranslationX(MiniPlacement.clampX(miniStartTx + dx, w, parent.getWidth(), 0f));
+                    playerScreen.setTranslationY(MiniPlacement.clampY(miniStartTy + dy, h, parent.getHeight(),
+                            dp(MiniPlacement.TOP_MARGIN_DP), dp(MiniPlacement.BOTTOM_MARGIN_DP)));
+                }
+                return true;
+            }
             case MotionEvent.ACTION_UP:
-                float dx = event.getX() - miniDownX;
-                float dy = event.getY() - miniDownY;
-                boolean tap = Math.abs(dx) <= touchSlop * 2 && Math.abs(dy) <= touchSlop * 2;
-                boolean swipeUp = -dy > dp(MiniPlayerGeometry.SWIPE_DP) && Math.abs(dx) < Math.abs(dy);
-                if (tap || swipeUp) exitMini();
+            case MotionEvent.ACTION_CANCEL:
+                if (miniMoving) {
+                    miniMoving = false;
+                    if (parent != null) snapMini(parent);
+                } else if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+                    exitMini();
+                }
                 return true;
             default:
                 return true;
         }
+    }
+
+    /** Thả tay sau khi kéo: ghi nhớ bên và độ cao rồi cho khung trượt vào mép gần nhất. */
+    private void snapMini(View parent) {
+        int w = playerScreen.getWidth();
+        int h = playerScreen.getHeight();
+        float top = dp(MiniPlacement.TOP_MARGIN_DP);
+        float bottom = dp(MiniPlacement.BOTTOM_MARGIN_DP);
+        float y = MiniPlacement.clampY(playerScreen.getTranslationY(), h, parent.getHeight(), top, bottom);
+        miniSnapRight = MiniPlacement.snapRight(playerScreen.getTranslationX(), w, parent.getWidth());
+        miniYFrac = MiniPlacement.fractionOfY(y, h, parent.getHeight(), top, bottom);
+        float x = MiniPlacement.snappedX(miniSnapRight, w, parent.getWidth(), dp(MiniPlacement.SIDE_MARGIN_DP));
+        playerScreen.animate().translationX(x).translationY(y).setDuration(180)
+                .setInterpolator(new DecelerateInterpolator()).start();
     }
 
     // ---------------------------------------------------------------- mở video (tách riêng Facebook & YouTube)
