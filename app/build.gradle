@@ -18,8 +18,8 @@ android {
         minSdk 26
         targetSdk 34
         // .\gradlew phatHanh tự tăng hai số này (muốn nhảy số thì sửa tay trước khi chạy)
-        versionCode 58
-        versionName '6.7'
+        versionCode 59
+        versionName '6.8'
         manifestPlaceholders = [appLabel: 'Mốc Video']
     }
 
