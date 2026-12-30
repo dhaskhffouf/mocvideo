@@ -54,6 +54,7 @@ import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.view.DisplayCutout;
+import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
@@ -1928,7 +1929,25 @@ public class MainActivity extends Activity {
         libraryHeader.setPadding(dp(2), dp(16), 0, 0);
         screen.addView(libraryHeader);
 
-        ScrollView scroll = new ScrollView(this);
+        // Danh sách thư viện: vuốt ngang để đổi qua lại giữa tab Facebook và YouTube (cuộn dọc vẫn như thường)
+        final GestureDetector tabSwipeDetector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override
+            public boolean onFling(MotionEvent down, MotionEvent up, float vx, float vy) {
+                if (down == null || up == null) return false;
+                int dir = TabSwipe.direction(up.getX() - down.getX(), up.getY() - down.getY(), vx,
+                        getResources().getDisplayMetrics().density);
+                if (dir == 0) return false;
+                swipeToTab(dir);
+                return true;
+            }
+        });
+        ScrollView scroll = new ScrollView(this) {
+            @Override
+            public boolean dispatchTouchEvent(MotionEvent ev) {
+                tabSwipeDetector.onTouchEvent(ev);
+                return super.dispatchTouchEvent(ev);
+            }
+        };
         libraryBox = column(this);
         libraryBox.setPadding(0, 0, 0, dp(16));
         scroll.addView(libraryBox);
@@ -1938,6 +1957,37 @@ public class MainActivity extends Activity {
         updateBgPlayVisuals();
         updateLoginVisuals();
         return screen;
+    }
+
+    private boolean tabSwiping;
+
+    /** Vuốt ngang trên danh sách: dir +1 sang tab bên phải, -1 sang tab bên trái; danh sách trượt ra rồi tab mới trượt vào. */
+    private void swipeToTab(final int dir) {
+        final String target = TabSwipe.target(activeTab, dir);
+        if (target == null || tabSwiping || libraryScroll == null || browserOpen()) return;
+        tabSwiping = true;
+        handler.postDelayed(new Runnable() { // phòng hiệu ứng bị hủy giữa chừng (app tạm dừng) làm kẹt cờ
+            @Override
+            public void run() {
+                tabSwiping = false;
+            }
+        }, 500);
+        hideKeyboard();
+        final View list = libraryScroll;
+        final float shift = dp(48);
+        list.animate().translationX(-dir * shift).alpha(0f).setDuration(90).withEndAction(new Runnable() {
+            @Override
+            public void run() {
+                switchTab(target);
+                list.setTranslationX(dir * shift);
+                list.animate().translationX(0f).alpha(1f).setDuration(110).withEndAction(new Runnable() {
+                    @Override
+                    public void run() {
+                        tabSwiping = false;
+                    }
+                }).start();
+            }
+        }).start();
     }
 
     private void switchTab(String platform) {
