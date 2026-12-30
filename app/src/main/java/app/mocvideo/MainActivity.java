@@ -153,6 +153,9 @@ public class MainActivity extends Activity {
     private static final String KEY_YT_WARM = "yt_warm";
     private static final String KEY_BG_LOW = "bg_low_quality";
     private static final String KEY_BLUE_ON = "blue_light_on";
+    private static final String KEY_COUNTDOWN = "auto_next_countdown";
+    private static final String KEY_NEW_EP = "new_episode_alerts_on";
+    private static final String KEY_NEW_EP_LAST = "new_episode_last_check";
     private static final String KEY_BLUE_LEVEL = "blue_light_level";
     /** Bản thử: mốc giờ của lần thoát gần nhất đã ghi vào nhật ký (để không ghi trùng ở lần mở sau). */
     private static final String KEY_DIAG_EXIT_SEEN = "diag_exit_seen";
@@ -264,6 +267,33 @@ public class MainActivity extends Activity {
     private ToggleSwitch setIdleSwitch, setAutoNextSwitch, setBgSwitch, setGroupSwitch, setWarmSwitch, setCutSwitch, setBgLowSwitch, setBlueSwitch;
     private View blueLightOverlay; // lớp phủ màu hổ phách của bộ lọc ánh sáng xanh, nằm trên cùng cửa sổ
     private boolean blueLightOn;
+    // Đếm ngược trước khi tự sang tập tiếp theo
+    private boolean countdownOn = true;
+    private LinearLayout autoNextBar;
+    private TextView autoNextBarText;
+    private FbExtractor.RelatedItem countdownItem;
+    private int countdownLeft;
+    private final Runnable countdownTick = new Runnable() {
+        @Override
+        public void run() {
+            if (countdownItem == null) return;
+            countdownLeft--;
+            // Hết giờ, hoặc app vừa rời màn hình (không ai nhìn để bấm Hủy): sang tập sau
+            if (countdownLeft <= 0 || !resumed || inBackgroundMode || miniMode) {
+                finishAutoNextCountdown(true);
+            } else {
+                autoNextBarText.setText(AutoNextCountdown.label(FbExtractor.cleanTitle(countdownItem.title), countdownLeft));
+                handler.postDelayed(this, 1000);
+            }
+        }
+    };
+    // Báo tập mới của phim đang xem dở
+    private boolean newEpOn = true;
+    private boolean newEpChecking;
+    private NewEpisodes.AlertStore newEpStore;
+    private LinearLayout newEpBox;
+    private ToggleSwitch setCountdownSwitch, setNewEpSwitch;
+    private View setCountdownRow, setNewEpRow;
     private int blueLightLevel = BlueLight.DEFAULT_LEVEL;
     private LinearLayout setBlueSliderRow;
     private SeekBar setBlueSeek;
@@ -822,6 +852,19 @@ public class MainActivity extends Activity {
                 prefs.edit().putString("watch_queue", json).apply();
             }
         });
+        newEpStore = new NewEpisodes.AlertStore(new SeriesMemory.Storage() {
+            @Override
+            public String load() {
+                return prefs.getString("new_episode_alerts", null);
+            }
+
+            @Override
+            public void save(String json) {
+                prefs.edit().putString("new_episode_alerts", json).apply();
+            }
+        });
+        countdownOn = prefs.getBoolean(KEY_COUNTDOWN, true);
+        newEpOn = prefs.getBoolean(KEY_NEW_EP, true);
         playbackSpeed = prefs.getFloat(KEY_PLAYBACK_SPEED, 1.0f);
         ytBgPlayEnabled = prefs.getBoolean(KEY_YT_BG_PLAY, true);
         autoNext = prefs.getBoolean(KEY_AUTO_NEXT, true);
@@ -899,6 +942,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        maybeCheckNewEpisodes(false);
         usageSample();
         if (UpdatePolicy.shouldRecheck(System.currentTimeMillis(), prefs.getLong(KEY_UPDATE_LAST_CHECK, 0),
                 UpdatePolicy.RECHECK_INTERVAL_MS)) {
@@ -1811,6 +1855,11 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams bannerParams = new LinearLayout.LayoutParams(-1, -2);
         bannerParams.topMargin = dp(10);
         screen.addView(updateBanner, bannerParams);
+
+        // Thẻ báo tập mới của phim đang xem dở (hiện khi có)
+        newEpBox = column(this);
+        newEpBox.setVisibility(View.GONE);
+        screen.addView(newEpBox, new LinearLayout.LayoutParams(-1, -2));
 
         // Hàng 2: 3 Tab chuyển đổi Facebook / YouTube / Web
         LinearLayout tabRow = row(this);
@@ -4002,10 +4051,82 @@ public class MainActivity extends Activity {
                     : "Hết video. Chưa có video tiếp theo để tự phát");
             return false;
         }
+        if (AutoNextCountdown.shouldCount(countdownOn, resumed, inBackgroundMode, miniMode)) {
+            if (plan.hasGap()) toast(gapMessage(plan));
+            startAutoNextCountdown(next);
+            return true;
+        }
         toast(plan.hasGap() ? gapMessage(plan) : "Tự phát tiếp: " + FbExtractor.cleanTitle(next.title));
         autoNextOpening = fullscreen;
         skipNext(true);
         return true;
+    }
+
+    /** Hiện thanh "Tự phát tập N sau 5s" kèm Hủy và Phát ngay trên khung video. */
+    private void startAutoNextCountdown(FbExtractor.RelatedItem next) {
+        if (autoNextBar == null) buildAutoNextBar();
+        handler.removeCallbacks(countdownTick);
+        countdownItem = next;
+        countdownLeft = AutoNextCountdown.SECONDS;
+        autoNextBarText.setText(AutoNextCountdown.label(FbExtractor.cleanTitle(next.title), countdownLeft));
+        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) autoNextBar.getLayoutParams();
+        // Xem dọc: sát đáy video. Toàn màn hình: trên giữa, để không đè hàng điều khiển nổi ở đáy
+        params.gravity = (fullscreen ? Gravity.TOP : Gravity.BOTTOM) | Gravity.CENTER_HORIZONTAL;
+        params.topMargin = fullscreen ? dp(56) : 0;
+        params.bottomMargin = fullscreen ? 0 : dp(12);
+        autoNextBar.setLayoutParams(params);
+        autoNextBar.setVisibility(View.VISIBLE);
+        handler.postDelayed(countdownTick, 1000);
+    }
+
+    private void buildAutoNextBar() {
+        autoNextBar = row(this);
+        autoNextBar.setBackground(round(this, 0xE60B0F20, 16));
+        autoNextBar.setPadding(dp(16), dp(8), dp(8), dp(8));
+        autoNextBar.setGravity(Gravity.CENTER_VERTICAL);
+        autoNextBar.setClickable(true); // nuốt chạm, không để lọt xuống lớp cử chỉ của video
+        autoNextBarText = label(this, "", 14, TEXT);
+        autoNextBar.addView(autoNextBarText, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView cancel = pill(this, "Hủy", PANEL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                finishAutoNextCountdown(false);
+            }
+        });
+        cancel.setPadding(dp(14), 0, dp(14), 0);
+        LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(-2, dp(36));
+        cancelParams.leftMargin = dp(10);
+        autoNextBar.addView(cancel, cancelParams);
+        TextView now = pill(this, "Phát ngay", ACCENT, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                finishAutoNextCountdown(true);
+            }
+        });
+        now.setPadding(dp(14), 0, dp(14), 0);
+        LinearLayout.LayoutParams nowParams = new LinearLayout.LayoutParams(-2, dp(36));
+        nowParams.leftMargin = dp(6);
+        autoNextBar.addView(now, nowParams);
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        params.bottomMargin = dp(12);
+        autoNextBar.setVisibility(View.GONE);
+        stage.addView(autoNextBar, params);
+    }
+
+    /** Dừng đếm ngược; play thì sang tập tiếp luôn, không thì ở lại cuối tập này. */
+    private void finishAutoNextCountdown(boolean play) {
+        boolean wasCounting = countdownItem != null;
+        cancelAutoNextCountdown();
+        if (play && wasCounting && currentId != null) {
+            autoNextOpening = fullscreen;
+            skipNext(true);
+        }
+    }
+
+    private void cancelAutoNextCountdown() {
+        handler.removeCallbacks(countdownTick);
+        countdownItem = null;
+        if (autoNextBar != null) autoNextBar.setVisibility(View.GONE);
     }
 
     /**
@@ -4418,6 +4539,18 @@ public class MainActivity extends Activity {
         });
         playCard.addView(setAutoNextRow);
         playCard.addView(settingsDivider());
+        setCountdownSwitch = new ToggleSwitch(this);
+        setCountdownRow = settingsRow("Đếm ngược trước khi sang tập", "Hết tập thì đếm 5 giây, có nút Hủy, rồi mới tự phát tập sau. Chạy nền hoặc tắt màn hình thì chuyển luôn.", setCountdownSwitch, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                countdownOn = !countdownOn;
+                prefs.edit().putBoolean(KEY_COUNTDOWN, countdownOn).apply();
+                if (!countdownOn) cancelAutoNextCountdown();
+                refreshSettings();
+            }
+        });
+        playCard.addView(setCountdownRow);
+        playCard.addView(settingsDivider());
         setBgSwitch = new ToggleSwitch(this);
         setBgRow = settingsRow("Chạy nền YouTube", null, setBgSwitch, new View.OnClickListener() {
             @Override
@@ -4440,6 +4573,26 @@ public class MainActivity extends Activity {
             }
         });
         libraryCard.addView(setGroupRow);
+        libraryCard.addView(settingsDivider());
+        setNewEpSwitch = new ToggleSwitch(this);
+        setNewEpRow = settingsRow("Báo tập mới của phim đang xem dở", "Mở app thì tự tìm tập mới của vài bộ bạn xem gần đây (tối đa mỗi 6 giờ một lần, có dùng mạng).", setNewEpSwitch, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                newEpOn = !newEpOn;
+                prefs.edit().putBoolean(KEY_NEW_EP, newEpOn).apply();
+                renderNewEpisodes();
+                if (newEpOn) maybeCheckNewEpisodes(false);
+                refreshSettings();
+            }
+        });
+        libraryCard.addView(setNewEpRow);
+        libraryCard.addView(settingsDivider());
+        libraryCard.addView(settingsRow("Kiểm tra tập mới ngay", null, label(this, "›", 15, DIM), new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                maybeCheckNewEpisodes(true);
+            }
+        }));
         content.addView(libraryCard, settingsCardParams());
 
         content.addView(settingsSection("ỨNG DỤNG"));
@@ -4944,6 +5097,8 @@ public class MainActivity extends Activity {
         setAutoNextSwitch.setChecked(autoNext);
         setBgSwitch.setChecked(ytBgPlayEnabled);
         setGroupSwitch.setChecked(libraryGroupEnabled);
+        if (setCountdownSwitch != null) setCountdownSwitch.setChecked(countdownOn);
+        if (setNewEpSwitch != null) setNewEpSwitch.setChecked(newEpOn);
         if (setWarmSwitch != null) setWarmSwitch.setChecked(ytWarmEnabled);
         if (setBgLowSwitch != null) setBgLowSwitch.setChecked(ytBgLowEnabled);
         if (setBlueSwitch != null) setBlueSwitch.setChecked(blueLightOn);
@@ -4962,6 +5117,8 @@ public class MainActivity extends Activity {
         describeSwitchRow(setAutoNextRow, "Tự phát video tiếp theo", autoNext);
         describeSwitchRow(setBgRow, "Chạy nền YouTube", ytBgPlayEnabled);
         describeSwitchRow(setGroupRow, "Gộp các tập cùng bộ phim", libraryGroupEnabled);
+        if (setCountdownRow != null) describeSwitchRow(setCountdownRow, "Đếm ngược trước khi sang tập", countdownOn);
+        if (setNewEpRow != null) describeSwitchRow(setNewEpRow, "Báo tập mới của phim đang xem dở", newEpOn);
         boolean ytLoggedIn = YtExtractor.isLoggedIn();
         setYtAccountValue.setText((ytLoggedIn ? "Đã đăng nhập" : "Chưa đăng nhập") + "   ›");
         setYtAccountValue.setTextColor(ytLoggedIn ? 0xFF5CD68A : DIM);
@@ -4974,6 +5131,131 @@ public class MainActivity extends Activity {
 
     private static void describeSwitchRow(View row, String title, boolean on) {
         row.setContentDescription(title + (on ? ", đang bật" : ", đang tắt"));
+    }
+
+    // ---------------------------------------------------------------- báo tập mới của phim đang xem dở
+
+    /** Lịch sử xem trong thư viện, kèm nền tảng (YouTube hay Facebook) suy từ link. */
+    private List<NewEpisodes.Watched> watchedHistory() {
+        List<NewEpisodes.Watched> out = new ArrayList<NewEpisodes.Watched>();
+        for (Store.Item it : store.list()) {
+            if (it.title == null || it.url == null) continue;
+            out.add(new NewEpisodes.Watched(YtExtractor.findLink(it.url) != null ? "yt" : "fb", it.id, it.url, it.title,
+                    it.updated));
+        }
+        return out;
+    }
+
+    /**
+     * Kiểm tra tập mới của vài bộ phim đang xem dở. Tự động thì tối đa mỗi 6 giờ một lần và chỉ khi bật trong Cài đặt;
+     * force (nút "Kiểm tra tập mới ngay") thì chạy luôn và báo kết quả.
+     */
+    private void maybeCheckNewEpisodes(final boolean force) {
+        if (newEpStore == null || store == null) return;
+        if (!newEpOn && !force) return;
+        if (newEpChecking) {
+            if (force) toast("Đang kiểm tra, đợi một chút…");
+            return;
+        }
+        final long now = System.currentTimeMillis();
+        if (!force && !NewEpisodes.due(prefs.getLong(KEY_NEW_EP_LAST, 0), now)) {
+            renderNewEpisodes();
+            return;
+        }
+        final List<NewEpisodes.Followed> followed = NewEpisodes.followed(watchedHistory(), now, NewEpisodes.MAX_SERIES);
+        if (followed.isEmpty()) {
+            prefs.edit().putLong(KEY_NEW_EP_LAST, now).apply();
+            renderNewEpisodes();
+            if (force) toast("Chưa có bộ phim nào đang xem dở (cần xem video có ghi số tập trong vòng 30 ngày)");
+            return;
+        }
+        newEpChecking = true;
+        if (force) toast("Đang kiểm tra " + followed.size() + " bộ phim…");
+        new Thread() {
+            @Override
+            public void run() {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                int ok = 0;
+                for (NewEpisodes.Followed f : followed) {
+                    List<FbExtractor.RelatedItem> found = "yt".equals(f.platform) ? YtExtractor.findNewer(f.title)
+                            : FbExtractor.findNewer(f.title);
+                    if (found == null) continue; // lỗi mạng: giữ nguyên thẻ cũ, không coi là hết tập mới
+                    newEpStore.record(f.key, NewEpisodes.evaluate(f, found, now));
+                    ok++;
+                }
+                final int checked = ok;
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        newEpChecking = false;
+                        if (checked > 0) prefs.edit().putLong(KEY_NEW_EP_LAST, now).apply(); // lỗi hết thì lần mở sau thử lại
+                        if (isFinishing()) return;
+                        renderNewEpisodes();
+                        if (force) {
+                            int n = newEpStore.visible(followed).size();
+                            toast(checked == 0 ? "Không kiểm tra được, xem lại kết nối mạng"
+                                    : n > 0 ? "Có tập mới ở " + n + " bộ phim, xem ở trang chủ" : "Chưa có tập mới");
+                        }
+                    }
+                });
+            }
+        }.start();
+    }
+
+    /** Vẽ các thẻ "Phim X có tập N mới" ở trang chủ từ các thẻ đã lưu (bỏ thẻ đã xem hoặc đã ẩn). */
+    private void renderNewEpisodes() {
+        if (newEpBox == null || newEpStore == null || store == null) return;
+        newEpBox.removeAllViews();
+        if (!newEpOn) {
+            newEpBox.setVisibility(View.GONE);
+            return;
+        }
+        List<NewEpisodes.Followed> followed = NewEpisodes.followed(watchedHistory(), System.currentTimeMillis(),
+                NewEpisodes.MAX_SERIES);
+        List<NewEpisodes.Alert> alerts = newEpStore.visible(followed);
+        newEpBox.setVisibility(alerts.isEmpty() ? View.GONE : View.VISIBLE);
+        for (final NewEpisodes.Alert a : alerts) {
+            LinearLayout card = row(this);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setPadding(dp(14), dp(10), dp(8), dp(10));
+            card.setBackground(pressable(this, PANEL, 14));
+            card.setClickable(true);
+            card.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    openEpisodeNow(a.nextUrl, a.nextTitle);
+                }
+            });
+            LinearLayout texts = column(this);
+            TextView head = label(this, a.message(), 14, TEXT);
+            head.setTypeface(Typeface.DEFAULT_BOLD);
+            texts.addView(head);
+            texts.addView(label(this, "Bấm để xem tập " + a.nextEpisode, 12, DIM));
+            card.addView(texts, new LinearLayout.LayoutParams(0, -2, 1));
+            TextView hide = pill(this, "✕", Color.TRANSPARENT, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    newEpStore.dismiss(a.key);
+                    renderNewEpisodes();
+                }
+            });
+            hide.setContentDescription("Ẩn thông báo này");
+            card.addView(hide, size(this, -2, 36, 4));
+            newEpBox.addView(card, spaced(6));
+        }
+    }
+
+    /** Mở một tập theo link của nó (YouTube hay Facebook). */
+    private void openEpisodeNow(String url, String title) {
+        if (url == null || url.isEmpty()) return;
+        String yt = YtExtractor.findLink(url);
+        if (yt != null) {
+            activeTab = "yt";
+            updateTabVisuals();
+            openYouTubeNow(yt, title);
+        } else {
+            openLink(url);
+        }
     }
 
     private void toggleLibraryGroup() {
@@ -5630,6 +5912,7 @@ public class MainActivity extends Activity {
     }
 
     private void showHome() {
+        cancelAutoNextCountdown();
         abortMiniAnim();
         if (miniMode) leaveMiniLayout();
         savePosition();
@@ -5649,6 +5932,7 @@ public class MainActivity extends Activity {
         homeScreen.setVisibility(View.VISIBLE);
         updateMiniUi();
         refreshLibrary();
+        renderNewEpisodes();
         updateLoginVisuals();
     }
 
@@ -6568,6 +6852,7 @@ public class MainActivity extends Activity {
         boolean stayFullscreen = autoNextOpening; // tự phát tiếp: đang xem toàn màn hình thì xem tiếp toàn màn hình
         autoNextOpening = false;
         if (fullscreen && !stayFullscreen) setFullscreen(false);
+        cancelAutoNextCountdown();
         openSequence++;
         sourceSequence++;
         cancelRelatedWait();
@@ -7622,6 +7907,7 @@ public class MainActivity extends Activity {
     }
 
     private void togglePlay() {
+        cancelAutoNextCountdown();
         idleTouch();
         if (!ready) return;
         if (usingYtWeb) {

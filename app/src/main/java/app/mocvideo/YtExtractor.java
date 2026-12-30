@@ -238,6 +238,23 @@ public final class YtExtractor {
         }
     }
 
+    /**
+     * Báo tập mới: tìm trên YouTube "tên phim + tập kế tiếp" của tiêu đề đã xem, một lần gọi. Trả null khi lỗi mạng (để
+     * không nhầm là không có tập mới), danh sách rỗng khi tìm được mà không có gì.
+     */
+    public static List<FbExtractor.RelatedItem> findNewer(String watchedTitle) {
+        List<FbExtractor.RelatedItem> out = new ArrayList<FbExtractor.RelatedItem>();
+        String query = SeriesQueries.nextEpisodeQuery(watchedTitle);
+        if (query == null) return out;
+        try {
+            SearchPage page = search(query, null);
+            addSeriesMatches(page.items, watchedTitle, EpisodeTitle.parse(watchedTitle), new HashSet<String>(), out);
+            return out;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     /** Số mục tối đa giữ lại sau khi quét (phim dài có thể cả chục tập trước và sau). */
     static final int SCAN_CAP = 60;
 

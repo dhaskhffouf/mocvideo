@@ -421,6 +421,23 @@ public final class FbExtractor {
     }
 
     /**
+     * Báo tập mới: tìm trên Facebook "tên phim + tập kế tiếp" của tiêu đề đã xem. Trả null khi lỗi mạng (để không nhầm
+     * là không có tập mới), danh sách rỗng khi tìm được mà không có gì.
+     */
+    public static List<RelatedItem> findNewer(String watchedTitle) {
+        String query = SeriesQueries.nextEpisodeQuery(watchedTitle);
+        if (query == null) return new ArrayList<RelatedItem>();
+        try {
+            List<RelatedItem> batch = new ArrayList<RelatedItem>();
+            Http.Page page = Http.getPage("https://www.facebook.com/watch/search/?q=" + URLEncoder.encode(query, "UTF-8"));
+            parseCandidatesFromHtml(page.body, watchedTitle, new HashSet<String>(), batch);
+            return batch;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
      * Xếp kết quả quét: các phần tiếp theo (theo mùa rồi số tập tăng dần) lên đầu, rồi các video liên quan khác.
      * Cắt còn {@code cap} mục.
      */
