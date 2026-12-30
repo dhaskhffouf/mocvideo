@@ -1991,10 +1991,26 @@ public class MainActivity extends Activity {
             }
         });
         ScrollView scroll = new ScrollView(this) {
+            private float downX, downY;
+
             @Override
             public boolean dispatchTouchEvent(MotionEvent ev) {
                 tabSwipeDetector.onTouchEvent(ev);
                 return super.dispatchTouchEvent(ev);
+            }
+
+            /** Ngón đã đi ngang rõ rệt thì giành cử chỉ khỏi thẻ video, để thả tay không bị tính là bấm vào thẻ. */
+            @Override
+            public boolean onInterceptTouchEvent(MotionEvent ev) {
+                if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    downX = ev.getX();
+                    downY = ev.getY();
+                } else if (ev.getActionMasked() == MotionEvent.ACTION_MOVE) {
+                    float dx = Math.abs(ev.getX() - downX);
+                    float dy = Math.abs(ev.getY() - downY);
+                    if (dx > MainActivity.this.touchSlop && dx > dy * 1.5f) return true;
+                }
+                return super.onInterceptTouchEvent(ev);
             }
         };
         libraryBox = column(this);
