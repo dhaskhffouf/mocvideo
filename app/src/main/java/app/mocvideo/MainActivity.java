@@ -6133,6 +6133,8 @@ public class MainActivity extends Activity {
     /** animate: khung video trượt từ góc ra đầy màn hình; không thì đổi ngay. */
     private void exitMini(boolean animate) {
         if (!miniMode) return;
+        // Phóng to khung nổi thì trang chủ phía sau về đúng tab của video đang phát (Facebook hay YouTube)
+        if (!browserOpen()) switchTab(currentIsYoutube ? "yt" : "fb");
         cancelMiniAnim();
         leaveMiniLayout();
         sizeStage();
