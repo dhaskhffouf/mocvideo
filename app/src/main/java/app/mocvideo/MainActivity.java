@@ -3674,7 +3674,7 @@ public class MainActivity extends Activity {
     private final Runnable hideControlsRunnable = new Runnable() {
         @Override
         public void run() {
-            if (ready && isPlayingNow() && !dragging && !episodesOpen) {
+            if (ControlsHide.shouldHide(ready, isPlayingNow(), showingPause, dragging, episodesOpen)) {
                 setStageOverlayVisible(false);
                 if (fullscreen) {
                     setControlsVisible(false);
@@ -3701,12 +3701,17 @@ public class MainActivity extends Activity {
     }
 
     private void syncPlayState(boolean isPlaying, boolean showOverlay) {
+        boolean wasPlaying = showingPause;
         showingPause = isPlaying;
         playButton.setImageResource(isPlaying ? R.drawable.ic_pause : R.drawable.ic_play);
         centerPlayButton.setImageResource(isPlaying ? R.drawable.ic_pause : R.drawable.ic_play);
         if (miniPlayButton != null) miniPlayButton.setImageResource(isPlaying ? R.drawable.ic_pause : R.drawable.ic_play);
         if (showOverlay) {
             showControlsTemporarily(isPlaying);
+        } else if (ControlsHide.scheduleOnStateChange(wasPlaying, isPlaying, centerOverlay != null && centerOverlay.getVisibility() == View.VISIBLE)) {
+            // Nút nổi hiện ra lúc video chưa phát (mới mở, đang đệm) rồi mới bắt đầu phát: hẹn giờ ẩn, kẻo nằm đó mãi
+            handler.removeCallbacks(hideControlsRunnable);
+            handler.postDelayed(hideControlsRunnable, ControlsHide.DELAY_MS);
         }
         updateMediaSessionState(isPlaying);
     }
