@@ -280,7 +280,8 @@ public class MainActivity extends Activity {
             countdownLeft--;
             // Hết giờ, hoặc app vừa rời màn hình (không ai nhìn để bấm Hủy): sang tập sau
             if (countdownLeft <= 0 || !resumed || inBackgroundMode || miniMode) {
-                finishAutoNextCountdown(true);
+                // Video không được chạy nền (Facebook) mà app đã rời màn hình: chỉ hủy đếm, không phát tập sau
+                finishAutoNextCountdown(BackgroundPolicy.mayAutoNext(resumed, canKeepPlayingInBackground()));
             } else {
                 autoNextBarText.setText(AutoNextCountdown.label(FbExtractor.cleanTitle(countdownItem.title), countdownLeft));
                 handler.postDelayed(this, 1000);
@@ -1028,9 +1029,13 @@ public class MainActivity extends Activity {
                 ytWebPlaying = false;
                 syncPlayState(false, false);
                 ytWebPlayer.onPause();
-            } else if (exoPlayer != null && exoPlayer.isPlaying()) {
-                exoPlayer.pause();
-                syncPlayState(false, false);
+            } else if (exoPlayer != null) {
+                // Facebook không chạy nền: dừng cả khi đang đệm dở (đã đặt sẵn "phát khi đủ dữ liệu") để tải xong không tự phát
+                if (BackgroundPolicy.mustPauseOnLeave(exoPlayer.isPlaying(), exoPlayer.getPlayWhenReady())) {
+                    exoPlayer.pause();
+                    syncPlayState(false, false);
+                }
+                autoPlay = false;
             }
             PlaybackService.stop(this);
         }
@@ -4057,6 +4062,11 @@ public class MainActivity extends Activity {
      * Video đang xem vừa hết. Hẹn giờ "hết video" thì dừng; bật tự phát thì mở phần tiếp theo (không có thì video
      * liên quan đầu tiên). Trả về true nếu đã dừng hoặc đã chuyển video.
      */
+    /** Video đang xem có được phát tiếp khi app ra nền không (chỉ YouTube khi bật chạy nền). */
+    private boolean canKeepPlayingInBackground() {
+        return BackgroundPolicy.canKeepPlaying(currentIsYoutube, ytBgPlayEnabled);
+    }
+
     private boolean onVideoEnded() {
         if (currentId == null || loopEnabled) return false;
         if (sleepMode == SLEEP_END) {
@@ -4064,6 +4074,7 @@ public class MainActivity extends Activity {
             return true;
         }
         if (!autoNext || currentId.equals(autoNextDoneFor)) return false;
+        if (!BackgroundPolicy.mayAutoNext(resumed, canKeepPlayingInBackground())) return false; // Facebook hết tập lúc ở nền
         autoNextDoneFor = currentId;
         SeriesMemory.NextPlan plan = nextPlan();
         FbExtractor.RelatedItem next = plan.item;
@@ -7834,10 +7845,11 @@ public class MainActivity extends Activity {
                         timeTotal.setText(time((int) duration));
                     }
                     applyPlaybackSpeed();
-                    if (autoPlay) {
+                    if (BackgroundPolicy.autoPlayOnReady(autoPlay, resumed, canKeepPlayingInBackground())) {
                         exoPlayer.play();
                         syncPlayState(true, true);
                     } else {
+                        if (autoPlay && exoPlayer.getPlayWhenReady()) exoPlayer.pause(); // đang ở nền: đứng yên chờ quay lại
                         syncPlayState(exoPlayer.isPlaying(), false);
                     }
                     autoPlay = false;
